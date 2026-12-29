@@ -1,0 +1,19 @@
+{
+  "name": "farolingo",
+  "version": "2.1.0",
+  "private": true,
+  "type": "module",
+  "description": "Farolingo — Plataforma de estudo ativo e repetição espaçada (Web, Windows .exe, Linux .deb/.tar.gz e Android .apk)",
+  "scripts": {
+    "test": "node tests/run-tests.mjs",
+    "verify": "npm run build:fallback && node scripts/verify-integrity.mjs && npm test",
+    "build:fallback": "node scripts/build-file-fallback.mjs",
+    "build:exe": "node desktop/windows/build-exe.mjs",
+    "build:linux": "node desktop/linux/build-linux.mjs",
+    "build:apk": "node mobile/android/build-apk.mjs",
+    "build:all": "npm run build:fallback && npm run build:exe && npm run build:linux && npm run build:apk && npm run verify"
+  },
+  "devDependencies": {
+    "esbuild": "^0.28.2"
+  }
+}

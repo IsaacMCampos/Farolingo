@@ -1,0 +1,57 @@
+{
+  "id": "./index.html",
+  "name": "Farolingo — Estudo e Revisão Inteligente",
+  "short_name": "Farolingo",
+  "description": "Flashcards, repetição espaçada FSRS-5, oclusão de imagem e organização de revisões 100% offline e na nuvem.",
+  "lang": "pt-BR",
+  "start_url": "./index.html",
+  "scope": "./",
+  "display": "standalone",
+  "background_color": "#f8fafc",
+  "theme_color": "#4f46e5",
+  "orientation": "any",
+  "categories": ["education", "productivity"],
+  "icons": [
+    {
+      "src": "./icons/icon-192.png",
+      "sizes": "192x192",
+      "type": "image/png",
+      "purpose": "any maskable"
+    },
+    {
+      "src": "./icons/icon-512.png",
+      "sizes": "512x512",
+      "type": "image/png",
+      "purpose": "any maskable"
+    },
+    {
+      "src": "./icons/icon.svg",
+      "sizes": "any",
+      "type": "image/svg+xml",
+      "purpose": "any"
+    }
+  ],
+  "shortcuts": [
+    {
+      "name": "Estudar Hoje",
+      "short_name": "Estudar",
+      "description": "Iniciar revisões pendentes de hoje",
+      "url": "./index.html#hoje",
+      "icons": [{ "src": "./icons/icon-192.png", "sizes": "192x192", "type": "image/png" }]
+    },
+    {
+      "name": "Meus Baralhos",
+      "short_name": "Baralhos",
+      "description": "Gerenciar pastas, baralhos e criar cartões",
+      "url": "./index.html#baralhos",
+      "icons": [{ "src": "./icons/icon-192.png", "sizes": "192x192", "type": "image/png" }]
+    },
+    {
+      "name": "Meus Materiais",
+      "short_name": "Materiais",
+      "description": "Abrir resumos, PDFs e páginas HTML",
+      "url": "./index.html#materiais",
+      "icons": [{ "src": "./icons/icon-192.png", "sizes": "192x192", "type": "image/png" }]
+    }
+  ]
+}

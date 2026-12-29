@@ -1,0 +1,9 @@
+# Dependências locais do Node (reinstaláveis com `npm install`)
+node_modules/
+
+# Arquivos temporários de sistema
+.DS_Store
+Thumbs.db
+*.swp
+*~
+Farolingo-Android.apk.idsig

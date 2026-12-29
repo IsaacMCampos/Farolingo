@@ -2465,6 +2465,34 @@
       align-items: center;
     }
   }
+  .font-normal {
+    --tw-font-weight: var(--font-weight-normal, 400);
+    font-weight: var(--font-weight-normal, 400);
+  }
+  .ml-1 {
+    margin-left: calc(var(--spacing) * 1);
+  }
+  .pb-3\.5 {
+    padding-bottom: calc(var(--spacing) * 3.5);
+  }
+  .bg-indigo-50\/30 {
+    background-color: color-mix(in oklab, var(--color-indigo-50) 30%, transparent);
+  }
+  .border-slate-200\/70 {
+    border-color: color-mix(in oklab, var(--color-slate-200) 70%, transparent);
+  }
+  .hover\:bg-sky-700 {
+    &:hover {
+      @media (hover: hover) {
+        background-color: var(--color-sky-700);
+      }
+    }
+  }
+  @media (width >= 40rem) {
+    .sm\:pt-5 {
+      padding-top: calc(var(--spacing) * 5);
+    }
+  }
 }
 @property --tw-translate-x {
   syntax: "*";

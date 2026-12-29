@@ -1,104 +1,136 @@
-(function (AG) {
-  'use strict';
+import { mergeAccountStatesBidirectional } from '../../core/state-merge.js';
+import { addRoute } from '../router.js';
+import { jsonResponse, saveStateAsync } from '../storage.js';
 
-  const { addRoute, jsonResponse, saveStateAsync } = AG;
+function safeParseJson(raw, fallback) {
+  if (raw === undefined || raw === null || raw === '') return fallback;
+  if (typeof raw === 'object') return raw;
+  try {
+    const parsed = JSON.parse(String(raw));
+    return parsed ?? fallback;
+  } catch {
+    return fallback;
+  }
+}
 
-  addRoute(
-    ({ pathname, method }) => pathname === '/api/sync/export' && method === 'GET',
-    async ({ nowMs, state }) => {
-      return jsonResponse({
-        format: 'farolingo-sync-v1',
-        exportedAt: nowMs,
-        profile: state.profile,
-        decks: state.decks,
-        cards: state.cards,
-        revlog: state.revlog,
-      });
-    },
-  );
+function normalizeImportedSnapshot(payload = {}) {
+  const incDecks = Array.isArray(payload.decks) ? payload.decks : [];
+  const incCards = (Array.isArray(payload.cards) ? payload.cards : []).map((c) => ({
+    ...c,
+    suspended: Boolean(c.suspended),
+    distractors: Array.isArray(c.distractors)
+      ? c.distractors
+      : safeParseJson(c.distractors_json, []),
+    word_bank:
+      c.word_bank && typeof c.word_bank === 'object'
+        ? c.word_bank
+        : safeParseJson(c.word_bank_json, {}),
+    tags: Array.isArray(c.tags) ? c.tags : safeParseJson(c.tags_json, []),
+  }));
+  return {
+    ...payload,
+    decks: incDecks,
+    cards: incCards,
+    revlog: Array.isArray(payload.revlog) ? payload.revlog : [],
+    materials: Array.isArray(payload.materials) ? payload.materials : [],
+    materialFolders: Array.isArray(payload.materialFolders) ? payload.materialFolders : [],
+    examPlans: payload.examPlans && typeof payload.examPlans === 'object' ? payload.examPlans : {},
+    folderMeta: payload.folderMeta && typeof payload.folderMeta === 'object' ? payload.folderMeta : {},
+    vacation: payload.vacation && typeof payload.vacation === 'object' ? payload.vacation : undefined,
+    trash:
+      payload.trash && typeof payload.trash === 'object'
+        ? payload.trash
+        : { decks: [], cards: [], materials: [] },
+  };
+}
 
-  addRoute(
-    ({ pathname, method }) => pathname === '/api/sync/import' && method === 'POST',
-    async ({ body, nowMs, state }) => {
-      const payload = body.snapshot || body || {};
-      const mode = body.mode || 'merge';
-      const incDecks = Array.isArray(payload.decks) ? payload.decks : [];
-      const incCards = Array.isArray(payload.cards) ? payload.cards : [];
+addRoute(
+  ({ pathname, method }) => pathname === '/api/sync/export' && method === 'GET',
+  async ({ nowMs, state }) => {
+    return jsonResponse({
+      format: 'farolingo-sync-v1',
+      exportedAt: nowMs,
+      profile: state.profile,
+      decks: state.decks,
+      cards: state.cards,
+      revlog: state.revlog,
+      materials: state.materials || [],
+      materialFolders: state.materialFolders || [],
+      materialFolderCreatedAt: state.materialFolderCreatedAt || {},
+      deletedMaterialFolders: state.deletedMaterialFolders || {},
+      examPlans: state.examPlans || {},
+      deletedExamPlans: state.deletedExamPlans || {},
+      folderMeta: state.folderMeta || {},
+      vacation: state.vacation || { active: false },
+      trash: state.trash || { decks: [], cards: [], materials: [] },
+      restoredTrashLog: state.restoredTrashLog || {},
+      purgedTrashLog: state.purgedTrashLog || {},
+      deletedRevlogSigs: state.deletedRevlogSigs || {},
+    });
+  },
+);
 
-      if (mode === 'replace') {
-        state.decks = [];
-        state.cards = [];
-        state.revlog = Array.isArray(payload.revlog) ? payload.revlog : [];
-        if (payload.profile) state.profile = { ...state.profile, ...payload.profile };
-      } else if (payload.profile) {
-        state.profile.xp_total = Math.max(
-          state.profile.xp_total || 0,
-          Number(payload.profile.xp_total || 0),
-        );
-        state.profile.streak_days = Math.max(
-          state.profile.streak_days || 0,
-          Number(payload.profile.streak_days || 0),
-        );
+addRoute(
+  ({ pathname, method }) => pathname === '/api/sync/import' && method === 'POST',
+  async ({ body, nowMs, state }) => {
+    const rawPayload = body.snapshot || body || {};
+    if (!rawPayload || typeof rawPayload !== 'object') {
+      return jsonResponse({ error: 'Arquivo de backup inválido.' }, 400);
+    }
+    const mode = body.mode || 'merge';
+    const normalized = normalizeImportedSnapshot(rawPayload);
+
+    if (mode === 'replace') {
+      state.decks = [];
+      state.cards = [];
+      state.revlog = [];
+      state.materials = [];
+      state.materialFolders = [];
+      state.materialFolderCreatedAt = {};
+      state.deletedMaterialFolders = {};
+      state.examPlans = {};
+      state.deletedExamPlans = {};
+      state.folderMeta = {};
+      state.trash = { decks: [], cards: [], materials: [] };
+      state.restoredTrashLog = {};
+      state.purgedTrashLog = {};
+      state.deletedRevlogSigs = {};
+      state.workloadHistory = null;
+      state.nextDeckId = 1;
+      state.nextCardId = 1;
+      state.nextMaterialId = 1;
+      if (normalized.profile && typeof normalized.profile === 'object') {
+        state.profile = {
+          ...state.profile,
+          ...normalized.profile,
+          updated_at_ms: Math.max(nowMs, Number(normalized.profile.updated_at_ms || 0)),
+        };
+      } else {
+        state.profile = {
+          ...state.profile,
+          xp_total: 0,
+          xp_today: 0,
+          streak_days: 0,
+          last_study_date: '',
+          updated_at_ms: nowMs,
+        };
       }
-
-      const deckMap = {};
-      for (const d of incDecks) {
-        const existing =
-          mode === 'merge'
-            ? state.decks.find((x) => x.slug === d.slug || x.title === d.title)
-            : null;
-        if (existing) {
-          deckMap[d.id] = existing.id;
-          existing.crowns = Math.max(existing.crowns || 0, Number(d.crowns || 0));
-        } else {
-          const newId = state.nextDeckId++;
-          deckMap[d.id] = newId;
-          state.decks.push({ ...d, id: newId });
-        }
+      if (normalized.vacation) {
+        state.vacation = { ...normalized.vacation };
+      } else {
+        state.vacation = { active: false, updatedAtMs: nowMs };
       }
+    }
 
-      for (const c of incCards) {
-        const targetDeckId = deckMap[c.deck_id] || state.decks[0]?.id || 1;
-        const existing =
-          mode === 'merge'
-            ? state.cards.find((x) => x.deck_id === targetDeckId && x.front === c.front)
-            : null;
-        if (existing) {
-          if (Number(c.last_review_ms || 0) >= Number(existing.last_review_ms || 0)) {
-            Object.assign(existing, {
-              taught: Boolean(c.taught),
-              suspended: Boolean(c.suspended),
-              state: c.state || existing.state,
-              stability: Number(c.stability || 0),
-              difficulty: Number(c.difficulty || 5),
-              ease_factor: Number(c.ease_factor || 2.5),
-              interval_days: Number(c.interval_days || 0),
-              due_ms: Number(c.due_ms || nowMs),
-              last_review_ms: Number(c.last_review_ms || 0),
-              reps: Number(c.reps || 0),
-              lapses: Number(c.lapses || 0),
-              image_url: c.image_url || existing.image_url || '',
-            });
-          }
-        } else {
-          state.cards.push({
-            ...c,
-            id: state.nextCardId++,
-            deck_id: targetDeckId,
-            suspended: Boolean(c.suspended),
-            distractors: Array.isArray(c.distractors)
-              ? c.distractors
-              : JSON.parse(c.distractors_json || '[]'),
-            word_bank:
-              c.word_bank && typeof c.word_bank === 'object'
-                ? c.word_bank
-                : JSON.parse(c.word_bank_json || '{}'),
-            tags: Array.isArray(c.tags) ? c.tags : JSON.parse(c.tags_json || '[]'),
-          });
-        }
-      }
-      await saveStateAsync(state);
-      return jsonResponse({ ok: true, syncedDecks: incDecks.length, syncedCards: incCards.length });
-    },
-  );
-})((window.AG = window.AG || {}));
+    mergeAccountStatesBidirectional(state, normalized);
+
+    await saveStateAsync(state);
+    return jsonResponse({
+      ok: true,
+      syncedDecks: normalized.decks.length,
+      syncedCards: normalized.cards.length,
+      syncedMaterials: normalized.materials.length,
+      syncedRevlog: normalized.revlog.length,
+    });
+  },
+);

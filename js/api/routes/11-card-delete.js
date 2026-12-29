@@ -1,15 +1,16 @@
-(function (AG) {
-  'use strict';
+import { moveCardsToTrash } from '../../core/trash-bin.js';
+import { addRoute } from '../router.js';
+import { jsonResponse, saveStateAsync } from '../storage.js';
 
-  const { addRoute, jsonResponse, saveStateAsync } = AG;
-
-  addRoute(
-    ({ pathname, method }) => pathname.startsWith('/api/cards/') && method === 'DELETE',
-    async ({ pathname, state }) => {
-      const cardId = Number(pathname.split('/')[3]);
-      state.cards = state.cards.filter((c) => c.id !== cardId);
-      await saveStateAsync(state);
-      return jsonResponse({ ok: true });
-    },
-  );
-})((window.AG = window.AG || {}));
+addRoute(
+  ({ pathname, method }) =>
+    pathname.startsWith('/api/cards/') &&
+    !pathname.startsWith('/api/cards/batch') &&
+    method === 'DELETE',
+  async ({ pathname, nowMs, state }) => {
+    const cardId = Number(pathname.split('/')[3]);
+    const moved = moveCardsToTrash(state, [cardId], nowMs);
+    await saveStateAsync(state);
+    return jsonResponse({ ok: true, movedToTrash: moved > 0 });
+  },
+);

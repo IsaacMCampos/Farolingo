@@ -4,3 +4,27 @@
   }
 }
 
+/* Correções de alinhamento vertical estável para ícones em inputs */
+.-translate-y-1\/2 {
+  transform: translateY(-50%) !important;
+}
+.inset-y-0 {
+  top: 0px;
+  bottom: 0px;
+}
+.left-0 {
+  left: 0px;
+}
+.right-0 {
+  right: 0px;
+}
+.pl-3\.5 {
+  padding-left: 0.875rem;
+}
+.pr-3 {
+  padding-right: 0.75rem;
+}
+
+
+
+

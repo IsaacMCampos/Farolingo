@@ -1,37 +1,43 @@
-(function (AG) {
-  'use strict';
+import { React, jsx, registerOnAG } from '../env.js';
+import { getCanonicalAccountId, setStorageUser } from '../api/storage.js';
+import { App } from '../app.js';
+import { authService } from '../services/auth.js';
+import { autoPullAndMergeFromCloudOnBoot } from '../services/cloud-sync.js';
+import { LoginView } from '../views/login-view.js';
 
-  const jsx = htm.bind(React.createElement);
-  const { useEffect, useState } = React;
-  const { App, LoginView, authService, autoPullAndMergeFromCloudOnBoot, setStorageUser } = AG;
+const { useEffect, useState } = React;
 
-  /** Mostra a tela de login até existir um usuário; só então abre o app com os dados dele. */
-  function AuthGate() {
-    const [uid, setUid] = useState(undefined); // undefined = verificando, null = deslogado
+/**
+ * Mostra a tela de login até existir um usuário autenticado e unifica
+ * automaticamente contas do mesmo e-mail (Google + E-mail/Senha) em um só perfil.
+ */
+function AuthGate() {
+  const [accountKey, setAccountKey] = useState(undefined); // undefined = verificando, null = deslogado
 
-    useEffect(() => {
-      let activeUid = null;
-      return authService.onChange(async (user) => {
-        // Saiu ou trocou de conta: recarrega para não sobrar nada do usuário anterior na memória.
-        if (activeUid && user?.uid !== activeUid) {
-          window.location.reload();
-          return;
-        }
-        if (user) {
-          activeUid = user.uid;
-          await setStorageUser(user.uid);
-          // Traz o progresso salvo na conta antes de abrir o app (vale para qualquer aparelho).
-          await autoPullAndMergeFromCloudOnBoot();
-        }
-        setUid(user ? user.uid : null);
-      });
-    }, []);
+  useEffect(() => {
+    let activeCanonicalKey = null;
+    return authService.onChange(async (user) => {
+      const nextCanonicalKey = user ? getCanonicalAccountId(user.uid, user.email) : null;
 
-    if (uid === undefined) {
-      return jsx`<div className="min-h-screen flex items-center justify-center bg-slate-50 font-medium text-slate-600">Carregando seu progresso...</div>`;
-    }
-    return uid ? jsx`<${App} key=${uid} />` : jsx`<${LoginView} />`;
+      // Só recarrega se a pessoa saiu ou trocou para um e-mail diferente
+      if (activeCanonicalKey && nextCanonicalKey !== activeCanonicalKey) {
+        window.location.reload();
+        return;
+      }
+      if (user) {
+        activeCanonicalKey = nextCanonicalKey;
+        await setStorageUser(user.uid, user.email || '');
+        await autoPullAndMergeFromCloudOnBoot();
+      }
+      setAccountKey(nextCanonicalKey);
+    });
+  }, []);
+
+  if (accountKey === undefined) {
+    return jsx`<div className="min-h-screen flex items-center justify-center bg-slate-50 font-medium text-slate-600">Carregando seu progresso...</div>`;
   }
+  return accountKey ? jsx`<${App} key=${accountKey} />` : jsx`<${LoginView} />`;
+}
 
-  AG.AuthGate = AuthGate;
-})((window.AG = window.AG || {}));
+export { AuthGate };
+registerOnAG({ AuthGate });

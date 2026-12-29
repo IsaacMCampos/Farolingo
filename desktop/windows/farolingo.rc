@@ -1,0 +1,29 @@
+#include <windows.h>
+
+1 ICON "../../icons/farolingo.ico"
+1 RT_MANIFEST "app.manifest"
+
+VS_VERSION_INFO VERSIONINFO
+FILEVERSION     2,1,0,0
+PRODUCTVERSION  2,1,0,0
+FILEOS          VOS_NT_WINDOWS32
+FILETYPE        VFT_APP
+BEGIN
+  BLOCK "StringFileInfo"
+  BEGIN
+    BLOCK "041604B0"
+    BEGIN
+      VALUE "CompanyName",      "Farolingo"
+      VALUE "FileDescription",  "Farolingo Desktop"
+      VALUE "FileVersion",      "2.1.0"
+      VALUE "InternalName",     "Farolingo-Desktop"
+      VALUE "OriginalFilename", "Farolingo-Desktop.exe"
+      VALUE "ProductName",      "Farolingo — Estudo e Revisao Inteligente"
+      VALUE "ProductVersion",   "2.1.0"
+    END
+  END
+  BLOCK "VarFileInfo"
+  BEGIN
+    VALUE "Translation", 0x0416, 1200
+  END
+END

@@ -1,13 +1,12 @@
-(function (AG) {
-  'use strict';
+import { registerOnAG } from '../env.js';
 
-  function normDeckPath(raw = '') {
-    return String(raw || '')
-      .split('::')
-      .map((s) => s.trim())
-      .filter(Boolean)
-      .join('::');
-  }
+function normDeckPath(raw = '') {
+  return String(raw || '')
+    .split('::')
+    .map((s) => s.trim())
+    .filter(Boolean)
+    .join('::');
+}
 
-  Object.assign(AG, { normDeckPath });
-})((window.AG = window.AG || {}));
+registerOnAG({ normDeckPath });
+export { normDeckPath };
