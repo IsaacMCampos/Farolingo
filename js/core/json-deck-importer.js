@@ -61,10 +61,11 @@ function joinDeckHierarchyPaths(parentPath = '', childPath = '') {
   const cleanChild = normalizeHierarchyPath(childPath);
   if (!cleanParent) return cleanChild;
   if (!cleanChild) return cleanParent;
-  const lowerParent = cleanParent.toLowerCase();
-  const lowerChild = cleanChild.toLowerCase();
-  if (lowerChild === lowerParent) return cleanChild;
-  if (lowerChild.startsWith(`${lowerParent}::`)) return cleanChild;
+  // Não use lowerCase para decidir se o filho já contém o pai: "Foo" e
+  // "foo" podem ser baralhos distintos. Só reutilizamos o prefixo quando a
+  // grafia exata indica que ele foi repetido pelo formato de entrada.
+  if (cleanChild === cleanParent) return cleanChild;
+  if (cleanChild.startsWith(`${cleanParent}::`)) return cleanChild;
   return `${cleanParent}::${cleanChild}`;
 }
 
@@ -210,15 +211,24 @@ function normalizeDeckCardList(rawCards = [], deckTitle = '') {
 
   // Mantém `explanation` vazia se o JSON original era um flashcard puro Frente/Verso sem explicação extra,
   // evitando repetir a resposta inteira num bloco redundante!
+  const preservedFields = [
+    'uid', 'cardUid', 'card_uid', 'note_id', 'deck_id', 'deckUid', 'deck_uid',
+    'legacyDeckId', 'sourceDeckId', 'state', 'stability', 'difficulty', 'ease_factor', 'interval_days',
+    'due_ms', 'scheduled_new_ms', 'last_review_ms', 'fsrs_updated_at_ms', 'reps', 'lapses',
+    'leeched', 'taught', 'suspended', 'buried_until_day', 'flag', 'card_ord', 'cloze_ord',
+    'is_reversed_sibling', 'created_at_ms', 'updated_at_ms',
+  ];
   return pack.cards.map((normCard, idx) => {
-    const src = coerced[idx];
-    if (src && !src._hadExplicitExplanation) {
-      return {
-        ...normCard,
-        explanation: '',
-      };
+    const src = pack.cards.length === coerced.length ? coerced[idx] : null;
+    const preserved = {};
+    if (src) {
+      for (const key of preservedFields) {
+        if (src[key] !== undefined) preserved[key] = src[key];
+      }
     }
-    return normCard;
+    const normalized = { ...normCard, ...preserved };
+    if (src && !src._hadExplicitExplanation) normalized.explanation = '';
+    return normalized;
   });
 }
 
@@ -266,7 +276,10 @@ function resolveNodeOwnPath(node = {}) {
  * Faz o parse de qualquer JSON de baralhos (string ou objeto) e devolve a lista estruturada
  * de baralhos/subpastas preservando toda a hierarquia `Pasta::Subpasta::Baralho`.
  */
-function parseHierarchicalDecksJson(rawInput, { rootPrefix = '', fallbackDeckTitle = 'Baralho Importado' } = {}) {
+function parseHierarchicalDecksJson(
+  rawInput,
+  { rootPrefix = '', fallbackDeckTitle = 'Baralho Importado', validateReferences = false } = {},
+) {
   let parsed = rawInput;
   if (typeof rawInput === 'string') {
     const trimmed = rawInput.trim();
@@ -305,17 +318,54 @@ function parseHierarchicalDecksJson(rawInput, { rootPrefix = '', fallbackDeckTit
 
   const cleanRootPrefix = normalizeHierarchyPath(rootPrefix, { allowSlashSplit: true });
   const deckBucketByPath = new Map();
+  const caseInsensitivePaths = new Map();
+  const deckIdentityPaths = new Map();
+  const warnings = [];
+  const referenceErrors = [];
+  const addReferenceError = (message) => {
+    if (!referenceErrors.includes(message)) referenceErrors.push(message);
+  };
 
   function ensureDeckBucket(rawFullPath, meta = {}) {
     const finalPath =
       joinDeckHierarchyPaths(cleanRootPrefix, rawFullPath) ||
       joinDeckHierarchyPaths(cleanRootPrefix, fallbackDeckTitle) ||
       'Baralho Importado';
-    const key = finalPath.toLowerCase();
+    // UID é a identidade canônica quando está presente. O caminho exato é o
+    // fallback para JSON legado; nunca se usa capitalização como identidade.
+    const importedUid = String(meta.uid || meta.deckUid || meta.deck_uid || '').trim();
+    const legacyDeckId = String(meta.legacyDeckId || meta.sourceDeckId || '').trim();
+    const identity = importedUid
+      ? `uid:${importedUid}`
+      : legacyDeckId
+        ? `legacy:${legacyDeckId}`
+        : '';
+    // O caminho faz parte da chave interna para não concatenar dois nós que
+    // declaram o mesmo UID em caminhos diferentes. A API estrita rejeita
+    // esse conflito; o parser não destrói nenhum dos registros.
+    const key = identity ? `${identity}::path:${finalPath}` : `path:${finalPath}`;
+    if (identity) {
+      const paths = deckIdentityPaths.get(identity) || new Set();
+      paths.add(finalPath);
+      deckIdentityPaths.set(identity, paths);
+      if (paths.size > 1) {
+        addReferenceError(`Identidade ${identity} aparece em caminhos conflitantes.`);
+      }
+    }
+    const foldedKey = finalPath.toLocaleLowerCase('pt-BR');
+    const previousPath = caseInsensitivePaths.get(foldedKey);
+    if (previousPath && previousPath !== finalPath) {
+      const warning = `Caminhos ${previousPath} e ${finalPath} diferem apenas por capitalização; ambos foram preservados.`;
+      if (!warnings.includes(warning)) warnings.push(warning);
+    } else {
+      caseInsensitivePaths.set(foldedKey, finalPath);
+    }
     if (!deckBucketByPath.has(key)) {
       const segments = finalPath.split('::');
       deckBucketByPath.set(key, {
         path: finalPath,
+        ...(importedUid ? { uid: importedUid } : {}),
+        ...(legacyDeckId ? { legacyDeckId } : {}),
         leafName: segments[segments.length - 1] || finalPath,
         folderSegments: segments.slice(0, -1),
         description: String(meta.description || meta.desc || '').trim(),
@@ -404,9 +454,13 @@ function parseHierarchicalDecksJson(rawInput, { rootPrefix = '', fallbackDeckTit
     const hasChildNodes = childCollections.some((arr) => arr.length > 0);
     const nestedMeta =
       node.deck && typeof node.deck === 'object' && !Array.isArray(node.deck) ? node.deck : {};
+    const nodeUid = node.uid || node.deckUid || node.deck_uid || nestedMeta.uid || nestedMeta.deckUid || '';
+    const nodeLegacyDeckId = node.legacyDeckId || node.sourceDeckId || nestedMeta.legacyDeckId || '';
 
     if (directCards.length > 0) {
       const bucket = ensureDeckBucket(currentPath || fallbackDeckTitle, {
+        uid: nodeUid,
+        legacyDeckId: nodeLegacyDeckId,
         description: node.description || node.desc || nestedMeta.description,
         icon: node.icon || nestedMeta.icon,
         color: node.color || nestedMeta.color,
@@ -429,6 +483,8 @@ function parseHierarchicalDecksJson(rawInput, { rootPrefix = '', fallbackDeckTit
     } else if (!hasChildNodes && currentPath) {
       // Folha explícita na árvore (mesmo com 0 cartões ainda, como pastas preparadas no Anki!)
       ensureDeckBucket(currentPath, {
+        uid: nodeUid,
+        legacyDeckId: nodeLegacyDeckId,
         description: node.description || node.desc,
         icon: node.icon,
         color: node.color,
@@ -449,35 +505,70 @@ function parseHierarchicalDecksJson(rawInput, { rootPrefix = '', fallbackDeckTit
     }
   }
 
-  // Caso especial 1: Snapshot Relacional (`{ decks: [...], cards: [...] }` onde cartões usam `deck_id`)
+  // Caso especial 1: Snapshot Relacional (`{ decks: [...], cards: [...] }`).
+  // `deck_id` e `deck_uid` são referências tipadas; nunca se escolhe uma delas
+  // por similaridade quando as duas existem.
+  const hasDeckIdRef = (card) =>
+    card && (card.deck_id !== undefined && card.deck_id !== null || card.deckId !== undefined && card.deckId !== null);
+  const hasDeckUidRef = (card) =>
+    card && (card.deck_uid !== undefined && card.deck_uid !== null || card.deckUid !== undefined && card.deckUid !== null);
   if (
     !Array.isArray(parsed) &&
     Array.isArray(parsed.decks) &&
     Array.isArray(parsed.cards) &&
-    parsed.cards.some((c) => c && (c.deck_id !== undefined || c.deckId !== undefined))
+    parsed.cards.some((c) => hasDeckIdRef(c) || hasDeckUidRef(c))
   ) {
-    const pathByDeckId = new Map();
+    const bucketByDeckId = new Map();
+    const bucketByDeckUid = new Map();
+    const registerReference = (map, ref, bucket, label) => {
+      if (ref === undefined || ref === null || String(ref).trim() === '') return;
+      const key = String(ref);
+      const previous = map.get(key);
+      if (previous && previous !== bucket) {
+        addReferenceError(`Referência ${label} ambígua: ${key}.`);
+      } else {
+        map.set(key, bucket);
+      }
+    };
     for (const d of parsed.decks) {
       if (!d || typeof d !== 'object') continue;
       const dPath = resolveNodeOwnPath(d) || `Baralho ${d.id || ''}`.trim();
-      if (d.id !== undefined) pathByDeckId.set(String(d.id), dPath);
+      const deckUid = d.uid || d.deckUid || d.deck_uid || '';
       const bucket = ensureDeckBucket(dPath, {
+        uid: deckUid,
         description: d.description,
         icon: d.icon,
         color: d.color,
         explicitEmptyAllowed: true,
       });
+      if (d.id !== undefined && d.id !== null) registerReference(bucketByDeckId, d.id, bucket, 'deck_id');
+      if (deckUid) registerReference(bucketByDeckUid, deckUid, bucket, 'deck_uid');
       if (Array.isArray(d.cards) && d.cards.length > 0) {
         bucket.rawCards.push(...d.cards);
       }
     }
     for (const c of parsed.cards) {
       if (!c || typeof c !== 'object') continue;
-      const refId = c.deck_id ?? c.deckId;
-      const mappedPath =
-        (refId !== undefined && pathByDeckId.get(String(refId))) ||
-        resolveNodeOwnPath(c) ||
-        fallbackDeckTitle;
+      const hasId = hasDeckIdRef(c);
+      const hasUid = hasDeckUidRef(c);
+      const idRef = c.deck_id ?? c.deckId;
+      const uidRef = c.deck_uid ?? c.deckUid;
+      const byId = hasId ? bucketByDeckId.get(String(idRef)) : null;
+      const byUid = hasUid ? bucketByDeckUid.get(String(uidRef)) : null;
+      if (hasId && !byId) addReferenceError(`Cartão referencia deck_id inexistente: ${idRef}.`);
+      if (hasUid && !byUid) addReferenceError(`Cartão referencia deck_uid inexistente: ${uidRef}.`);
+      if (byId && byUid && byId !== byUid) {
+        addReferenceError(`Cartão tem deck_id e deck_uid apontando para baralhos diferentes.`);
+      }
+      const targetBucket = byId || byUid;
+      if (targetBucket) {
+        targetBucket.rawCards.push(c);
+        continue;
+      }
+      // Sem validação estrita, mantém o comportamento de migração legada e
+      // preserva o cartão em um caminho explícito/fallback. A rota estrita
+      // rejeita o documento antes de chamar esta etapa de committing.
+      const mappedPath = resolveNodeOwnPath(c) || fallbackDeckTitle;
       ensureDeckBucket(mappedPath).rawCards.push(c);
     }
   } else if (
@@ -492,11 +583,13 @@ function parseHierarchicalDecksJson(rawInput, { rootPrefix = '', fallbackDeckTit
   ) {
     const baseDeckPath = resolveNodeOwnPath(parsed.deck) || fallbackDeckTitle;
     ensureDeckBucket(baseDeckPath, {
+      uid: parsed.deck.uid || parsed.deck.deckUid || parsed.deck.deck_uid,
       description: parsed.deck.description,
       icon: parsed.deck.icon,
       color: parsed.deck.color,
     });
     appendCardsWithOptionalSubpath(parsed.cards, baseDeckPath, {
+      uid: parsed.deck.uid || parsed.deck.deckUid || parsed.deck.deck_uid,
       description: parsed.deck.description,
       icon: parsed.deck.icon,
       color: parsed.deck.color,
@@ -520,6 +613,8 @@ function parseHierarchicalDecksJson(rawInput, { rootPrefix = '', fallbackDeckTit
     if (firstSeg) topFoldersSet.add(firstSeg);
     finalizedDecks.push({
       path: bucket.path,
+      ...(bucket.uid ? { uid: bucket.uid } : {}),
+      ...(bucket.legacyDeckId ? { legacyDeckId: bucket.legacyDeckId } : {}),
       leafName: bucket.leafName,
       folderSegments: bucket.folderSegments,
       description:
@@ -538,6 +633,9 @@ function parseHierarchicalDecksJson(rawInput, { rootPrefix = '', fallbackDeckTit
     a.path.localeCompare(b.path, 'pt-BR', { numeric: true, sensitivity: 'base' }),
   );
 
+  if (validateReferences && referenceErrors.length > 0) {
+    return { ok: false, error: referenceErrors[0], details: referenceErrors };
+  }
   if (finalizedDecks.length === 0) {
     return {
       ok: false,
@@ -552,6 +650,8 @@ function parseHierarchicalDecksJson(rawInput, { rootPrefix = '', fallbackDeckTit
     totalDecks: finalizedDecks.length,
     totalCards,
     topFolders: Array.from(topFoldersSet),
+    warnings,
+    ...(referenceErrors.length ? { referenceErrors } : {}),
   };
 }
 
@@ -570,45 +670,39 @@ function exportHierarchicalDecksJson(decks = [], cards = [], { folderPrefix = ''
 
   const cardsByDeckId = new Map();
   for (const c of cards || []) {
-    const list = cardsByDeckId.get(c.deck_id) || [];
-    list.push({
-      front: c.front,
-      back: c.back,
-      ...(c.is_mental_speed ? { is_mental_speed: true } : {}),
-      ...(c.mental_answer ? { mental_answer: c.mental_answer } : {}),
-      ...(Array.isArray(c.mental_steps) && c.mental_steps.length > 0
-        ? { mental_steps: c.mental_steps }
-        : {}),
-      ...(c.quiz_answer ? { quiz_answer: c.quiz_answer } : {}),
-      ...(c.explanation ? { explanation: c.explanation } : {}),
-      ...(c.mnemonic ? { mnemonic: c.mnemonic } : {}),
-      ...(c.hint ? { hint: c.hint } : {}),
-      ...(c.card_type && c.card_type !== 'guided_concept' ? { card_type: c.card_type } : {}),
-      ...(c.cloze_sentence ? { cloze_sentence: c.cloze_sentence } : {}),
-      ...(c.cloze_target ? { cloze_target: c.cloze_target } : {}),
-      ...(Array.isArray(c.distractors) && c.distractors.length > 0
-        ? { distractors: c.distractors }
-        : {}),
-      ...(c.word_bank ? { word_bank: c.word_bank } : {}),
-      ...(Array.isArray(c.variants) && c.variants.length > 0 ? { variants: c.variants } : {}),
-      ...(c.mindmap ? { mindmap: c.mindmap } : {}),
-      ...(c.molecule_3d ? { molecule_3d: c.molecule_3d } : {}),
-      ...(c.image_url ? { image_url: c.image_url } : {}),
-      ...(c.image_caption ? { image_caption: c.image_caption } : {}),
-      ...(c.html_content ? { html_content: c.html_content } : {}),
-      ...(Array.isArray(c.tags) && c.tags.length > 0 ? { tags: c.tags } : {}),
-    });
-    cardsByDeckId.set(c.deck_id, list);
+    if (!c || typeof c !== 'object' || c.deck_id === undefined || c.deck_id === null) continue;
+    const deckKey = String(c.deck_id);
+    const list = cardsByDeckId.get(deckKey) || [];
+    // O formato portátil deve transportar UID, note_id e FSRS, não apenas o
+    // par frente/verso. O backup completo fica disponível em outro endpoint.
+    list.push({ ...c, front: c.front, back: c.back });
+    cardsByDeckId.set(deckKey, list);
   }
 
-  // Constrói árvore recursiva legível (`name`, `subfolders`, `cards`)
+  // Constrói árvore recursiva legível (`name`, `subfolders`, `cards`).
+  // Chaves exatas evitam a fusão de "Foo" e "foo"; IDs são normalizados como
+  // strings para não perder cartões quando um importador usar tipo diferente.
   const rootMap = new Map();
-  for (const d of selectedDecks) {
+  const exportWarnings = [];
+  for (const [deckIndex, d] of selectedDecks.entries()) {
     const segments = normalizeHierarchyPath(d.title).split('::').filter(Boolean);
     let currentMap = rootMap;
     let currentNode = null;
-    for (const seg of segments) {
-      const key = seg.toLowerCase();
+    for (let segmentIndex = 0; segmentIndex < segments.length; segmentIndex += 1) {
+      const seg = segments[segmentIndex];
+      const isLeaf = segmentIndex === segments.length - 1;
+      // Pastas comuns podem ser reutilizadas; folhas são identités independentes.
+      // A chave interna não aparece no JSON e permite nós com o mesmo nome.
+      const deckIdentity = d.uid ? `uid:${d.uid}` : `item:${deckIndex}`;
+      const key = isLeaf ? `${seg}\u0000${deckIdentity}` : seg;
+      const foldedKey = seg.toLocaleLowerCase('pt-BR');
+      const sibling = Array.from(currentMap.values()).find(
+        (node) => node.name.toLocaleLowerCase('pt-BR') === foldedKey,
+      );
+      if (sibling && sibling.name !== seg) {
+        const warning = `Nomes ${sibling.name} e ${seg} diferem apenas por capitalização; ambos foram preservados.`;
+        if (!exportWarnings.includes(warning)) exportWarnings.push(warning);
+      }
       if (!currentMap.has(key)) {
         currentMap.set(key, {
           name: seg,
@@ -616,17 +710,33 @@ function exportHierarchicalDecksJson(decks = [], cards = [], { folderPrefix = ''
           color: '#6366f1',
           description: '',
           cards: [],
+          deckIds: [],
           childrenMap: new Map(),
+          ...(isLeaf
+            ? {
+                isDeck: true,
+                deckUid: String(d.uid || ''),
+                // Sem UID canônico, mantemos uma identidade apenas dentro deste
+                // documento para não concatenar dois itens legados.
+                legacyDeckId: `export-${deckIndex}`,
+              }
+            : {}),
         });
       }
       currentNode = currentMap.get(key);
+      if (isLeaf) {
+        currentNode.isDeck = true;
+        currentNode.deckUid = String(d.uid || '');
+        currentNode.legacyDeckId = `export-${deckIndex}`;
+      }
       currentMap = currentNode.childrenMap;
     }
-    if (currentNode) {
+    if (currentNode?.isDeck) {
       currentNode.icon = d.icon || currentNode.icon;
       currentNode.color = d.color || currentNode.color;
       currentNode.description = d.description || currentNode.description;
-      currentNode.cards = cardsByDeckId.get(d.id) || [];
+      currentNode.deckIds = Array.from(new Set([...(currentNode.deckIds || []), String(d.id)]));
+      currentNode.cards.push(...(cardsByDeckId.get(String(d.id)) || []));
     }
   }
 
@@ -637,7 +747,10 @@ function exportHierarchicalDecksJson(decks = [], cards = [], { folderPrefix = ''
     const out = {
       name: node.name,
     };
+    if (node.deckUid) out.uid = node.deckUid;
+    if (node.legacyDeckId) out.legacyDeckId = node.legacyDeckId;
     if (node.description) out.description = node.description;
+    if (node.deckIds?.length) out.deckIds = node.deckIds;
     if (node.icon) out.icon = node.icon;
     if (node.color) out.color = node.color;
     if (node.cards.length > 0 || subfolders.length === 0) {
@@ -658,6 +771,7 @@ function exportHierarchicalDecksJson(decks = [], cards = [], { folderPrefix = ''
     exported_at: new Date().toISOString(),
     root_folder: cleanPrefix || null,
     tree,
+    warnings: exportWarnings,
   };
 }
 

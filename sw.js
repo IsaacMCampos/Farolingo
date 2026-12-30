@@ -36,6 +36,9 @@ const PRECACHE_URLS = [
   './js/vendor/libs.js',
   './js/vendor/katex-css.js',
   './js/vendor/firebase.js',
+  './js/theme-bootstrap.js',
+  './js/bootstrap-loader.js',
+  './js/google-auth-bridge.js',
   './js/vendor/pdfjs/pdf.min.js',
   './js/vendor/pdfjs/pdf.worker.min.js',
   './js/env.js',
@@ -67,6 +70,7 @@ const PRECACHE_URLS = [
   './js/apkg/apkg-import.js',
   './js/apkg/apkg-utils.js',
   './js/core/ai-pack-parser.js',
+  './js/core/backup.js',
   './js/core/anki-compat.js',
   './js/core/anki-power-features.js',
   './js/core/autogenerator.js',
@@ -74,12 +78,14 @@ const PRECACHE_URLS = [
   './js/core/document-extractor.js',
   './js/core/exam-planner.js',
   './js/core/fsrs.js',
+  './js/core/identity.js',
   './js/core/json-deck-importer.js',
   './js/core/master-prompt.js',
   './js/core/materials-tree.js',
   './js/core/math-text.js',
   './js/core/mental-speed-engine.js',
   './js/core/smart-hints.js',
+  './js/core/state-integrity.js',
   './js/core/state-merge.js',
   './js/core/study-analytics.js',
   './js/core/trash-bin.js',
@@ -105,6 +111,7 @@ const PRECACHE_URLS = [
   './js/utils/occlusion-card-html.js',
   './js/utils/pwa.js',
   './js/utils/speech.js',
+  './js/utils/sandbox-message.js',
   './js/components/auth-gate.js',
   './js/components/card-editor-modal.js',
   './js/components/card-preview-modal.js',
@@ -144,19 +151,53 @@ const PRECACHE_URLS = [
   './js/views/stats-view.js',
 ];
 
+function hashPrecacheManifest(urls) {
+  let hash = 2166136261;
+  for (const url of urls) {
+    for (let index = 0; index < url.length; index += 1) {
+      hash ^= url.charCodeAt(index);
+      hash = Math.imul(hash, 16777619);
+    }
+    hash ^= 0x1f;
+    hash = Math.imul(hash, 16777619);
+  }
+  return (hash >>> 0).toString(36);
+}
+
+const ACTIVE_CACHE_NAME = `${CACHE_NAME}-${hashPrecacheManifest(PRECACHE_URLS)}-atomic-v2`;
+// A instalação usa um cache pendente; somente após sucesso ele se torna atual.
+let currentCacheName = ACTIVE_CACHE_NAME;
+
+const PRECACHE_PATHS = new Set(
+  PRECACHE_URLS.map((url) => new URL(url, self.location.origin).pathname),
+);
+
 self.addEventListener('install', (event) => {
+  const pendingCacheName = `${ACTIVE_CACHE_NAME}-pending-${Date.now().toString(36)}-${Math.random()
+    .toString(36)
+    .slice(2, 8)}`;
   event.waitUntil(
-    caches
-      .open(CACHE_NAME)
-      .then((cache) => Promise.allSettled(PRECACHE_URLS.map((u) => cache.add(u))))
-      .then(() => {
-        // Primeira instalação sem controlador anterior ativa na hora;
-        // em atualizações, aguarda confirmação do usuário (`SKIP_WAITING`) para não interromper sessão!
-        if (!self.registration.active) {
-          return self.skipWaiting();
-        }
-        return undefined;
-      }),
+    (async () => {
+      const cache = await caches.open(pendingCacheName);
+      const additions = PRECACHE_URLS.map((url) => cache.add(url));
+      try {
+        // Falha na instalação se qualquer recurso essencial estiver ausente;
+        // o cache pendente nunca é promovido com uma instalação parcial.
+        await Promise.all(additions);
+      } catch (err) {
+        // Espera as escritas pendentes terminarem antes de remover o cache;
+        // assim uma falha não deixa um conjunto parcial parecer válido.
+        await Promise.allSettled(additions);
+        await caches.delete(pendingCacheName);
+        throw err;
+      }
+      currentCacheName = pendingCacheName;
+      // Primeira instalação sem controlador anterior ativa na hora;
+      // em atualizações, aguarda confirmação do usuário (`SKIP_WAITING`) para não interromper sessão!
+      if (!self.registration.active) {
+        await self.skipWaiting();
+      }
+    })(),
   );
 });
 
@@ -171,7 +212,12 @@ self.addEventListener('activate', (event) => {
     caches
       .keys()
       .then((keys) =>
-        Promise.all(keys.filter((k) => k !== CACHE_NAME).map((k) => caches.delete(k))),
+        Promise.all(
+          keys
+            .filter((key) => key === CACHE_NAME || key.startsWith(`${CACHE_NAME}-`))
+            .filter((key) => key !== currentCacheName)
+            .map((key) => caches.delete(key)),
+        ),
       )
       .then(() => self.clients.claim()),
   );
@@ -186,19 +232,27 @@ self.addEventListener('fetch', (event) => {
   if (url.pathname.startsWith('/__farolingo_') || url.pathname.startsWith('/api/')) return;
 
   event.respondWith(
-    fetch(request, { cache: 'no-cache' })
-      .then((response) => {
+    (async () => {
+      const cache = await caches.open(currentCacheName);
+      // O precache é lido como um conjunto versionado; a rede só preenche
+      // recursos não versionados ou ausentes, nunca misturando versões antigas.
+      if (PRECACHE_PATHS.has(url.pathname)) {
+        const cached = await cache.match(request, { ignoreSearch: true });
+        if (cached) return cached;
+      }
+      try {
+        const response = await fetch(request, { cache: 'no-cache' });
         if (response && response.ok && response.type === 'basic') {
-          const copy = response.clone();
-          caches.open(CACHE_NAME).then((cache) => cache.put(request, copy));
+          await cache.put(request, response.clone());
         }
         return response;
-      })
-      .catch(async () => {
-        const cached = await caches.match(request, { ignoreSearch: request.mode === 'navigate' });
+      } catch {
+        const cached = await cache.match(request, {
+          ignoreSearch: request.mode === 'navigate',
+        });
         if (cached) return cached;
         if (request.mode === 'navigate') {
-          const appShell = await caches.match('./index.html');
+          const appShell = await cache.match('./index.html');
           if (appShell) return appShell;
         }
         return new Response('Offline', {
@@ -206,6 +260,7 @@ self.addEventListener('fetch', (event) => {
           statusText: 'Service Unavailable',
           headers: { 'Content-Type': 'text/plain; charset=utf-8' },
         });
-      }),
+      }
+    })(),
   );
 });

@@ -13,6 +13,7 @@
  */
 
 import { addRoute } from '../router.js';
+import { generateStableId } from '../../core/identity.js';
 import { hydrateLocalCard, jsonResponse, shuffleList } from '../storage.js';
 import { filterCardsByAnkiQuery, isCardBuriedToday } from '../../core/anki-power-features.js';
 import {
@@ -784,6 +785,7 @@ addRoute(
               : singleDeckTitle || 'Sessão de estudo';
 
     return jsonResponse({
+      sessionId: generateStableId('session'),
       deckTitle: sessionTitle,
       blindExam,
       weakOnly,

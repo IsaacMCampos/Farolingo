@@ -536,21 +536,27 @@ static int write_buffer_to_file_atomic(const char *dest_path, const char *data, 
   return 1;
 }
 
+static int is_valid_oauth_sid(const char *sid) {
+  if (!sid) return 0;
+  size_t len = strlen(sid);
+  if (len < 24 || len > 80 || strncmp(sid, "sid-", 4) != 0) return 0;
+  if (strcmp(sid, "sid-latest") == 0 || strcmp(sid, "sid-default") == 0) return 0;
+  for (size_t i = 4; i < len; i++) {
+    unsigned char ch = (unsigned char)sid[i];
+    int ascii_alpha_numeric =
+        (ch >= 'a' && ch <= 'z') || (ch >= 'A' && ch <= 'Z') ||
+        (ch >= '0' && ch <= '9');
+    if (!ascii_alpha_numeric && ch != '-') return 0;
+  }
+  return 1;
+}
+
 static void store_oauth_bridge_payload(const char *sid, const char *body, size_t body_len) {
-  if (!sid || !body || body_len == 0) return;
+  if (!is_valid_oauth_sid(sid) || !body || body_len == 0) return;
   char *copy = (char *)malloc(body_len + 1);
   if (!copy) return;
   memcpy(copy, body, body_len);
   copy[body_len] = '\0';
-
-  char *latest_copy = NULL;
-  if (strcmp(sid, "latest") != 0) {
-    latest_copy = (char *)malloc(body_len + 1);
-    if (latest_copy) {
-      memcpy(latest_copy, body, body_len);
-      latest_copy[body_len] = '\0';
-    }
-  }
 
   pthread_mutex_lock(&g_bridge_mutex);
   int stored = 0;
@@ -569,29 +575,11 @@ static void store_oauth_bridge_payload(const char *sid, const char *body, size_t
     snprintf(g_oauth_slots[idx].sid, sizeof(g_oauth_slots[idx].sid), "%s", sid);
     g_oauth_slots[idx].payload = copy;
   }
-  if (latest_copy) {
-    int lat_stored = 0;
-    for (size_t i = 0; i < OAUTH_SLOTS; i++) {
-      if (strcmp(g_oauth_slots[i].sid, "latest") == 0) {
-        free(g_oauth_slots[i].payload);
-        g_oauth_slots[i].payload = latest_copy;
-        lat_stored = 1;
-        break;
-      }
-    }
-    if (!lat_stored) {
-      size_t idx = g_oauth_next_idx % OAUTH_SLOTS;
-      g_oauth_next_idx++;
-      free(g_oauth_slots[idx].payload);
-      strcpy(g_oauth_slots[idx].sid, "latest");
-      g_oauth_slots[idx].payload = latest_copy;
-    }
-  }
   pthread_mutex_unlock(&g_bridge_mutex);
 }
 
 static char *take_oauth_bridge_payload(const char *sid) {
-  if (!sid) return NULL;
+  if (!is_valid_oauth_sid(sid)) return NULL;
   char *found = NULL;
   pthread_mutex_lock(&g_bridge_mutex);
   for (size_t i = 0; i < OAUTH_SLOTS; i++) {
@@ -689,13 +677,69 @@ static char *read_full_http_request(
   return buf;
 }
 
-static int contains_host_127(const char *headers, size_t hlen) {
+static void trim_http_header_value(const char **value, size_t *value_len) {
+  while (*value_len > 0 && (**value == ' ' || **value == '\t')) {
+    (*value)++;
+    (*value_len)--;
+  }
+  while (*value_len > 0) {
+    char last = (*value)[*value_len - 1];
+    if (last != '\r' && last != ' ' && last != '\t') break;
+    (*value_len)--;
+  }
+}
+
+static int http_header_value_equals(const char *value, size_t value_len, const char *expected) {
+  size_t expected_len = strlen(expected);
+  return value_len == expected_len && strncasecmp(value, expected, expected_len) == 0;
+}
+
+static int is_loopback_authority(const char *value, size_t value_len, int bound_port) {
+  char localhost[64], loopback[64], ipv6[64];
+  snprintf(localhost, sizeof(localhost), "localhost:%d", bound_port);
+  snprintf(loopback, sizeof(loopback), "127.0.0.1:%d", bound_port);
+  snprintf(ipv6, sizeof(ipv6), "[::1]:%d", bound_port);
+  return http_header_value_equals(value, value_len, localhost) ||
+         http_header_value_equals(value, value_len, loopback) ||
+         http_header_value_equals(value, value_len, ipv6);
+}
+
+static int is_allowed_host_header(const char *headers, size_t hlen, int bound_port) {
+  const char *p = headers;
+  const char *end = headers + hlen;
+  int found = 0;
+  while (p < end) {
+    const char *eol = memchr(p, '\n', (size_t)(end - p));
+    size_t line_len = eol ? (size_t)(eol - p) : (size_t)(end - p);
+    if (line_len >= 5 && strncasecmp(p, "Host:", 5) == 0) {
+      /* HTTP/1.1 exige um Host; duplicidades são ambiguas e são recusadas. */
+      if (found) return 0;
+      found = 1;
+      const char *value = p + 5;
+      size_t value_len = line_len - 5;
+      trim_http_header_value(&value, &value_len);
+      if (!is_loopback_authority(value, value_len, bound_port)) return 0;
+    }
+    if (!eol) break;
+    p = eol + 1;
+  }
+  return found;
+}
+
+static int contains_host_127(const char *headers, size_t hlen, int bound_port) {
+  char expected[64];
+  snprintf(expected, sizeof(expected), "127.0.0.1:%d", bound_port);
   const char *p = headers;
   const char *end = headers + hlen;
   while (p < end) {
     const char *eol = memchr(p, '\n', (size_t)(end - p));
     size_t line_len = eol ? (size_t)(eol - p) : (size_t)(end - p);
-    if (line_len >= 15 && strncasecmp(p, "Host: 127.0.0.1", 15) == 0) return 1;
+    if (line_len >= 5 && strncasecmp(p, "Host:", 5) == 0) {
+      const char *value = p + 5;
+      size_t value_len = line_len - 5;
+      trim_http_header_value(&value, &value_len);
+      return http_header_value_equals(value, value_len, expected);
+    }
     if (!eol) break;
     p = eol + 1;
   }
@@ -710,71 +754,40 @@ static int is_allowed_internal_origin(const char *headers, size_t hlen, int boun
 
   const char *p = headers;
   const char *end = headers + hlen;
+  int origin_ok = 0;
+  int fetch_same_origin = 0;
+  int origin_seen = 0;
+  int fetch_seen = 0;
   while (p < end) {
     const char *eol = memchr(p, '\n', (size_t)(end - p));
     size_t line_len = eol ? (size_t)(eol - p) : (size_t)(end - p);
-    while (line_len > 0 && (p[line_len - 1] == '\r' || p[line_len - 1] == ' ' || p[line_len - 1] == '\t')) {
-      line_len--;
-    }
     if (line_len >= 7 && strncasecmp(p, "Origin:", 7) == 0) {
-      const char *val = p + 7;
-      size_t vlen = line_len - 7;
-      while (vlen > 0 && (*val == ' ' || *val == '\t')) {
-        val++;
-        vlen--;
-      }
-      if ((vlen == strlen(ok1) && strncasecmp(val, ok1, vlen) == 0) ||
-          (vlen == strlen(ok2) && strncasecmp(val, ok2, vlen) == 0) ||
-          (vlen == strlen(ok3) && strncasecmp(val, ok3, vlen) == 0)) {
-        return 1;
-      }
-      return 0;
-    }
-    if (line_len >= 15 && strncasecmp(p, "Sec-Fetch-Site:", 15) == 0) {
-      const char *val = p + 15;
-      size_t vlen = line_len - 15;
-      while (vlen > 0 && (*val == ' ' || *val == '\t')) {
-        val++;
-        vlen--;
-      }
-      if ((vlen == 10 && strncasecmp(val, "cross-site", 10) == 0) ||
-          (vlen == 9 && strncasecmp(val, "same-site", 9) == 0)) {
+      if (origin_seen) return 0;
+      origin_seen = 1;
+      const char *value = p + 7;
+      size_t value_len = line_len - 7;
+      trim_http_header_value(&value, &value_len);
+      if (!(http_header_value_equals(value, value_len, ok1) ||
+            http_header_value_equals(value, value_len, ok2) ||
+            http_header_value_equals(value, value_len, ok3))) {
         return 0;
       }
+      origin_ok = 1;
+    } else if (line_len >= 15 && strncasecmp(p, "Sec-Fetch-Site:", 15) == 0) {
+      if (fetch_seen) return 0;
+      fetch_seen = 1;
+      const char *value = p + 15;
+      size_t value_len = line_len - 15;
+      trim_http_header_value(&value, &value_len);
+      /* Nenhum outro valor comprova que a requisição veio da mesma origem. */
+      if (!http_header_value_equals(value, value_len, "same-origin")) return 0;
+      fetch_same_origin = 1;
     }
     if (!eol) break;
     p = eol + 1;
   }
-  return 1;
-}
-
-static int is_allowed_host_header(const char *headers, size_t hlen) {
-  const char *p = headers;
-  const char *end = headers + hlen;
-  while (p < end) {
-    const char *eol = memchr(p, '\n', (size_t)(end - p));
-    size_t line_len = eol ? (size_t)(eol - p) : (size_t)(end - p);
-    while (line_len > 0 && (p[line_len - 1] == '\r' || p[line_len - 1] == ' ' || p[line_len - 1] == '\t')) {
-      line_len--;
-    }
-    if (line_len >= 5 && strncasecmp(p, "Host:", 5) == 0) {
-      const char *val = p + 5;
-      size_t vlen = line_len - 5;
-      while (vlen > 0 && (*val == ' ' || *val == '\t')) {
-        val++;
-        vlen--;
-      }
-      if ((vlen >= 9 && strncasecmp(val, "localhost", 9) == 0 && (vlen == 9 || val[9] == ':')) ||
-          (vlen >= 9 && strncasecmp(val, "127.0.0.1", 9) == 0 && (vlen == 9 || val[9] == ':')) ||
-          (vlen >= 5 && strncasecmp(val, "[::1]", 5) == 0 && (vlen == 5 || val[5] == ':'))) {
-        return 1;
-      }
-      return 0;
-    }
-    if (!eol) break;
-    p = eol + 1;
-  }
-  return 1;
+  /* Navegadores antigos podem enviar só Origin; navegadores novos, só Fetch Metadata. */
+  return origin_ok || fetch_same_origin;
 }
 
 static int has_dangerous_encoded_sequence(const char *raw) {
@@ -821,7 +834,7 @@ static void *client_worker_thread(void *arg) {
     return NULL;
   }
 
-  if (!is_allowed_host_header(req, header_len)) {
+  if (!is_allowed_host_header(req, header_len, g_bound_port)) {
     send_json_str(client, 403, "Forbidden", "{\"error\":\"forbidden_host\"}");
     free(req);
     close(client);
@@ -872,7 +885,7 @@ static void *client_worker_thread(void *arg) {
   }
 
   /* Se acessado por 127.0.0.1 no navegador, redireciona para localhost preservando path + query */
-  if (contains_host_127(req, header_len) && strncmp(raw_url, "/__", 3) != 0) {
+  if (contains_host_127(req, header_len, g_bound_port) && strncmp(raw_url, "/__", 3) != 0) {
     char redir_hdr[1536];
     int hlen = snprintf(
         redir_hdr,
@@ -1043,7 +1056,12 @@ static void *client_worker_thread(void *arg) {
   if (strcmp(raw_url, "/__farolingo_open_external_oauth") == 0 && strcasecmp(method, "POST") == 0) {
     char sid[96] = {0};
     extract_query_param(raw_query, "sid", sid, sizeof(sid));
-    if (!sid[0]) strcpy(sid, "default");
+    if (!is_valid_oauth_sid(sid)) {
+      send_json_str(client, 400, "Bad Request", "{\"error\":\"invalid_sid\"}");
+      free(req);
+      close(client);
+      return NULL;
+    }
 
     char safe_sid[96] = {0};
     sanitize_file_token(sid, safe_sid, sizeof(safe_sid));
@@ -1070,7 +1088,12 @@ static void *client_worker_thread(void *arg) {
   if (strcmp(raw_url, "/__farolingo_oauth_bridge") == 0) {
     char sid[96] = {0};
     extract_query_param(raw_query, "sid", sid, sizeof(sid));
-    if (!sid[0]) strcpy(sid, "default");
+    if (!is_valid_oauth_sid(sid)) {
+      send_json_str(client, 403, "Forbidden", "{\"error\":\"invalid_sid\"}");
+      free(req);
+      close(client);
+      return NULL;
+    }
 
     if (strcasecmp(method, "POST") == 0) {
       store_oauth_bridge_payload(sid, body_ptr, body_len);
@@ -1777,6 +1800,16 @@ static int simple_loopback_request(const char *raw_req, char *out_resp, size_t o
   return total > 0;
 }
 
+static int self_test_request(char *resp, size_t resp_sz, const char *fmt, ...) {
+  char request[4096];
+  va_list ap;
+  va_start(ap, fmt);
+  int len = vsnprintf(request, sizeof(request), fmt, ap);
+  va_end(ap);
+  if (len < 0 || (size_t)len >= sizeof(request)) return 0;
+  return simple_loopback_request(request, resp, resp_sz);
+}
+
 static int run_embedded_self_test(void) {
   init_app_directories();
   if (!start_local_http_server()) {
@@ -1791,74 +1824,111 @@ static int run_embedded_self_test(void) {
   }
 
   char resp[8192];
-  if (!simple_loopback_request(
-          "GET /index.html HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n", resp, sizeof(resp)) ||
+  if (!self_test_request(
+          resp,
+          sizeof(resp),
+          "GET /index.html HTTP/1.1\r\nHost: localhost:%d\r\nSec-Fetch-Site: same-origin\r\nConnection: close\r\n\r\n",
+          g_bound_port) ||
       strstr(resp, "200 OK") == NULL || strstr(resp, "Farolingo") == NULL) {
     fprintf(stderr, "Falha ao servir /index.html em localhost.\n");
     stop_local_http_server();
     return 1;
   }
 
-  /* Verifica ponte OAuth (POST + GET) */
-  const char *post_req =
-      "POST /__farolingo_oauth_bridge?sid=test123 HTTP/1.1\r\n"
-      "Host: localhost\r\n"
-      "Content-Type: application/json\r\n"
-      "Content-Length: 27\r\n"
-      "Connection: close\r\n\r\n"
-      "{\"sid\":\"test123\",\"ok\":true}";
-  if (!simple_loopback_request(post_req, resp, sizeof(resp)) || strstr(resp, "\"ok\":true") == NULL) {
-    fprintf(stderr, "Falha no POST /__farolingo_oauth_bridge.\n");
+  /* O POST same-origin do bridge OAuth continua aceito com Origin e Fetch Metadata. */
+  if (!self_test_request(
+          resp,
+          sizeof(resp),
+          "POST /__farolingo_oauth_bridge?sid=sid-abcdefghijklmnopqrstuv HTTP/1.1\r\n"
+          "Host: localhost:%d\r\n"
+          "Origin: http://localhost:%d\r\n"
+          "Sec-Fetch-Site: same-origin\r\n"
+          "Content-Type: application/json\r\n"
+          "Content-Length: 27\r\n"
+          "Connection: close\r\n\r\n"
+          "{\"sid\":\"test123\",\"ok\":true}",
+          g_bound_port,
+          g_bound_port) ||
+      strstr(resp, "\"ok\":true") == NULL) {
+    fprintf(stderr, "Falha no POST same-origin /__farolingo_oauth_bridge.\n");
     stop_local_http_server();
     return 1;
   }
 
-  if (!simple_loopback_request(
-          "GET /__farolingo_oauth_bridge?sid=test123 HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n",
+  if (!self_test_request(
           resp,
-          sizeof(resp)) ||
+          sizeof(resp),
+          "GET /__farolingo_oauth_bridge?sid=sid-abcdefghijklmnopqrstuv HTTP/1.1\r\n"
+          "Host: localhost:%d\r\nSec-Fetch-Site: same-origin\r\nConnection: close\r\n\r\n",
+          g_bound_port) ||
       strstr(resp, "\"sid\":\"test123\"") == NULL) {
-    fprintf(stderr, "Falha no GET /__farolingo_oauth_bridge.\n");
+    fprintf(stderr, "Falha no GET same-origin /__farolingo_oauth_bridge.\n");
     stop_local_http_server();
     return 1;
   }
 
-  if (!simple_loopback_request(
-          "GET /__farolingo_oauth_bridge?sid=latest HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n",
+  if (!self_test_request(
           resp,
-          sizeof(resp)) ||
-      strstr(resp, "\"sid\":\"test123\"") == NULL) {
-    fprintf(stderr, "Falha no slot sid=latest da ponte OAuth.\n");
+          sizeof(resp),
+          "GET /__farolingo_oauth_bridge?sid=latest HTTP/1.1\r\nHost: localhost:%d\r\nSec-Fetch-Site: same-origin\r\nConnection: close\r\n\r\n",
+          g_bound_port) ||
+      strstr(resp, "403 Forbidden") == NULL) {
+    fprintf(stderr, "A ponte OAuth aceitou um SID sem vínculo (latest).\n");
     stop_local_http_server();
     return 1;
   }
 
-  if (!simple_loopback_request(
-          "GET /__farolingo_machine_auth HTTP/1.1\r\nHost: localhost\r\nOrigin: https://evil.example\r\nConnection: close\r\n\r\n",
+  if (!self_test_request(
           resp,
-          sizeof(resp)) ||
+          sizeof(resp),
+          "GET /__farolingo_machine_auth HTTP/1.1\r\nHost: localhost:%d\r\nOrigin: https://evil.example\r\nConnection: close\r\n\r\n",
+          g_bound_port) ||
       strstr(resp, "403 Forbidden") == NULL) {
     fprintf(stderr, "Falha na protecao anti-CORS de /__farolingo_machine_auth.\n");
     stop_local_http_server();
     return 1;
   }
 
-  if (!simple_loopback_request(
-          "GET /%5f__farolingo_machine_auth HTTP/1.1\r\nHost: localhost\r\nOrigin: https://evil.example\r\nConnection: close\r\n\r\n",
+  /* Sem Origin e sem Fetch Metadata a rota sensível deve ser recusada. */
+  if (!self_test_request(
           resp,
-          sizeof(resp)) ||
+          sizeof(resp),
+          "GET /__farolingo_machine_auth HTTP/1.1\r\nHost: localhost:%d\r\nConnection: close\r\n\r\n",
+          g_bound_port) ||
+      strstr(resp, "403 Forbidden") == NULL) {
+    fprintf(stderr, "A rota sensible aceitou requisicao sem prova de mesma origem.\n");
+    stop_local_http_server();
+    return 1;
+  }
+
+  if (!self_test_request(
+          resp,
+          sizeof(resp),
+          "GET /%%5f__farolingo_machine_auth HTTP/1.1\r\nHost: localhost:%d\r\nOrigin: https://evil.example\r\nConnection: close\r\n\r\n",
+          g_bound_port) ||
       strstr(resp, "403 Forbidden") == NULL) {
     fprintf(stderr, "Falha no bloqueio de path codificado /%%5f__farolingo_machine_auth.\n");
     stop_local_http_server();
     return 1;
   }
 
-  if (!simple_loopback_request(
-          "GET /__desktop_ping HTTP/1.1\r\nHost: evil-rebinding.example\r\nConnection: close\r\n\r\n",
+  if (!self_test_request(
           resp,
-          sizeof(resp)) ||
+          sizeof(resp),
+          "GET /__desktop_ping HTTP/1.1\r\nHost: evil-rebinding.example\r\nSec-Fetch-Site: same-origin\r\nConnection: close\r\n\r\n") ||
       strstr(resp, "403 Forbidden") == NULL) {
     fprintf(stderr, "Falha no bloqueio de DNS rebinding por Host header.\n");
+    stop_local_http_server();
+    return 1;
+  }
+
+  /* Host válido exige a porta real, não apenas o nome do loopback. */
+  if (!self_test_request(
+          resp,
+          sizeof(resp),
+          "GET /__desktop_ping HTTP/1.1\r\nHost: localhost:1\r\nSec-Fetch-Site: same-origin\r\nConnection: close\r\n\r\n") ||
+      strstr(resp, "403 Forbidden") == NULL) {
+    fprintf(stderr, "Falha no bloqueio de Host com porta divergente.\n");
     stop_local_http_server();
     return 1;
   }

@@ -119,6 +119,23 @@ fs.writeFileSync(HEADER_ASSETS, assetHeaderLines.join('\n'), 'utf8');
 
 const tmpWork = fs.mkdtempSync(path.join(os.tmpdir(), 'farolingo-linux-build-'));
 const binOut = path.join(tmpWork, 'farolingo');
+let requiredGlibc = 'desconhecida';
+
+function detectRequiredGlibc(binary) {
+  const versionInfo = execFileSync('readelf', ['--version-info', binary], { encoding: 'utf8' });
+  const versions = new Map();
+  for (const match of versionInfo.matchAll(/GLIBC_(\d+)\.(\d+)(?:\.(\d+))?/g)) {
+    const parts = [Number(match[1]), Number(match[2]), Number(match[3] || 0)];
+    const key = parts.join('.');
+    versions.set(key, parts);
+  }
+  if (versions.size === 0) throw new Error('Não foi possível determinar a versão mínima de GLIBC.');
+  const sorted = [...versions.values()].sort((a, b) => {
+    for (let i = 0; i < 3; i++) if (a[i] !== b[i]) return a[i] - b[i];
+    return 0;
+  });
+  return sorted.at(-1).join('.');
+}
 
 try {
   execFileSync(
@@ -134,6 +151,7 @@ try {
   if (!selfTestOut.includes('FAROLINGO_LINUX_SELF_TEST_OK')) {
     throw new Error(`Self-test do binário Linux falhou: ${selfTestOut}`);
   }
+  requiredGlibc = detectRequiredGlibc(binOut);
 
   // 1) Monta pacote .deb (Ubuntu / Mint / Debian / Pop!_OS / Zorin)
   const debRoot = path.join(tmpWork, 'deb-pkg');
@@ -181,7 +199,7 @@ try {
     'Architecture: amd64',
     `Installed-Size: ${installedKb}`,
     'Maintainer: Farolingo <suporte@farolingo.app>',
-    'Depends: libc6 (>= 2.17)',
+    `Depends: libc6 (>= ${requiredGlibc})`,
     'Recommends: libwebkit2gtk-4.1-0 | libwebkit2gtk-4.0-37, libgtk-3-0',
     'Description: Farolingo - Estudo ativo e repeticao espacada (FSRS + Anki)',
     ' Aplicativo nativo de flashcards, repeticao espacada FSRS, oclusao de imagem,',
@@ -276,5 +294,5 @@ try {
 const debMb = (fs.statSync(OUT_DEB).size / (1024 * 1024)).toFixed(2);
 const tarMb = (fs.statSync(OUT_TAR).size / (1024 * 1024)).toFixed(2);
 console.log(
-  `✓ Aplicativos Linux gerados: Farolingo-Linux.deb (${debMb} MB) e Farolingo-Linux-x86_64.tar.gz (${tarMb} MB, ${assets.length} arquivos)!`,
+  `✓ Aplicativos Linux gerados: Farolingo-Linux.deb (${debMb} MB) e Farolingo-Linux-x86_64.tar.gz (${tarMb} MB, ${assets.length} arquivos; GLIBC >= ${requiredGlibc})!`,
 );

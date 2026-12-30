@@ -1,4 +1,5 @@
 import { buildExamPlanKey } from '../../core/exam-planner.js';
+import { generateUniqueStableId } from '../../core/identity.js';
 import { moveDecksToTrash } from '../../core/trash-bin.js';
 import { normDeckPath } from '../helpers.js';
 import { addRoute } from '../router.js';
@@ -74,9 +75,11 @@ addRoute(
   async ({ body, nowMs, state }) => {
     const cleanTitle = normDeckPath(body.title || '');
     if (!cleanTitle) return jsonResponse({ error: 'Informe o nome da pasta ou baralho.' }, 400);
+    const deckUid = generateUniqueStableId('deck', state.decks, 'uid');
+    const deckSlug = generateUniqueStableId('deck', state.decks, 'slug');
     const newDeck = {
       id: state.nextDeckId++,
-      slug: `deck-${nowMs}`,
+      slug: deckSlug,
       title: cleanTitle,
       description: body.description || 'Baralho organizado em pastas estilo Anki.',
       category: cleanTitle.includes('::')
@@ -89,7 +92,7 @@ addRoute(
       crowns: 0,
       created_at: nowMs,
       updated_at_ms: nowMs,
-      uid: `deck-${nowMs}-${state.decks.length + 1}`,
+      uid: deckUid,
     };
     state.decks.push(newDeck);
     await saveStateAsync(state);
@@ -145,8 +148,10 @@ addRoute(
         };
       }
       // Se também existir um baralho direto exatamente nesse caminho, mantém sincronizado
-      const directDeck = state.decks.find((d) => normDeckPath(d.title) === prefix);
-      if (directDeck) {
+      // Metadados de pasta são baseados no caminho; atualiza todos os baralhos com o
+      // mesmo caminho exato, sem escolher arbitrariamente um UID.
+      for (const directDeck of state.decks) {
+        if (normDeckPath(directDeck.title) !== prefix) continue;
         if (body?.reset) {
           directDeck.icon = '📁';
           directDeck.color = '#4f46e5';

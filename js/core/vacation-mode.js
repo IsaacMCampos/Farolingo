@@ -25,9 +25,17 @@ export function isVacationActive(state, nowMs = Date.now()) {
  * Ativa o Modo Férias por `days` dias (1 a 30).
  */
 export function pauseStudyQueue(state, days = 3, nowMs = Date.now()) {
-  const safeDays = Math.min(30, Math.max(1, Math.round(Number(days || 3))));
+  const numericDays = Number(days);
+  if (!Number.isFinite(numericDays) || !Number.isInteger(numericDays) || numericDays < 1 || numericDays > 30) {
+    throw new RangeError('A pausa de férias deve ter uma quantidade inteira de 1 a 30 dias.');
+  }
+  if (typeof nowMs !== 'number' || !Number.isFinite(nowMs)) {
+    throw new RangeError('Timestamp de férias inválido.');
+  }
+  const safeDays = numericDays;
   const base = new Date(nowMs);
   const untilDate = new Date(base.getFullYear(), base.getMonth(), base.getDate() + safeDays, 8, 0, 0, 0);
+  if (!Number.isFinite(untilDate.getTime())) throw new RangeError('Prazo de férias fora do intervalo suportado.');
 
   state.vacation = {
     active: true,
@@ -47,15 +55,23 @@ export function pauseStudyQueue(state, days = 3, nowMs = Date.now()) {
  * pelo período efetivamente pausado para evitar acúmulo injusto.
  */
 export function resumeStudyQueue(state, nowMs = Date.now()) {
+  if (typeof nowMs !== 'number' || !Number.isFinite(nowMs)) {
+    throw new RangeError('Timestamp de retomada inválido.');
+  }
   const vac = state?.vacation;
   if (!vac || !vac.active) {
     return { resumed: false, shiftedCards: 0, shiftedDays: 0 };
   }
 
-  const effectiveEndMs = Math.min(nowMs, Number(vac.untilMs || nowMs));
-  const rawPausedMs = Math.max(0, effectiveEndMs - Number(vac.startedAtMs || nowMs));
+  const startedAtMs = vac.startedAtMs ? Number(vac.startedAtMs) : nowMs;
+  const untilMs = vac.untilMs ? Number(vac.untilMs) : nowMs;
+  if (!Number.isFinite(startedAtMs) || !Number.isFinite(untilMs)) {
+    throw new RangeError('Datas do modo Férias inválidas.');
+  }
+  const effectiveEndMs = Math.min(nowMs, untilMs);
+  const rawPausedMs = Math.max(0, effectiveEndMs - startedAtMs);
   // Desloca pelo menos 1 dia se pausou de um dia para o outro, ou o tempo exato se maior
-  const startedDay = getLocalDateKey(Number(vac.startedAtMs || nowMs));
+  const startedDay = getLocalDateKey(startedAtMs);
   const currentDay = getLocalDateKey(nowMs);
   const crossedMidnight = startedDay !== currentDay;
   const shiftMs = crossedMidnight ? Math.max(DAY_MS, rawPausedMs) : rawPausedMs;

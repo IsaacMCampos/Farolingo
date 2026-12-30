@@ -9,6 +9,10 @@ import {
   buildReverseSiblingCard,
   expandMultiClozeSiblings,
 } from '../../core/anki-power-features.js';
+import { generateUniqueStableId } from '../../core/identity.js';
+import { createFullStateBackup, parseFullStateBackup } from '../../core/backup.js';
+import { ensureStableSyncIds, mergeAccountStatesBidirectional } from '../../core/state-merge.js';
+import { validateStateIntegrity } from '../../core/state-integrity.js';
 import {
   exportHierarchicalDecksJson,
   normalizeHierarchyPath,
@@ -24,13 +28,53 @@ import {
   saveStateAsync,
 } from '../storage.js';
 
+function cardDataWithoutImportReferences(card) {
+  const data = { ...card };
+  for (const key of ['deck_id', 'deckId', 'deck_uid', 'deckUid', 'cardUid', 'card_uid']) {
+    delete data[key];
+  }
+  return data;
+}
+
+function assertUniqueImportedCardUids(parsed, nowMs) {
+  const seen = new Set();
+  for (const deck of parsed.decks || []) {
+    for (const card of deck.cards || []) {
+      const expanded = expandMultiClozeSiblings(card, nowMs, []);
+      for (const sibling of expanded) {
+        const uid = String(sibling?.uid || sibling?.cardUid || sibling?.card_uid || '').trim();
+        if (!uid) continue;
+        if (seen.has(uid)) {
+          const error = new Error(`UID de cartão duplicado no documento de importação: ${uid}.`);
+          error.code = 'STATE_INTEGRITY_ERROR';
+          throw error;
+        }
+        seen.add(uid);
+      }
+    }
+  }
+}
+
 function commitParsedHierarchicalDecks(state, parsed, { nowMs = Date.now(), mergeExisting = true } = {}) {
-  const existingDeckByLowerPath = new Map();
+  // Validação de identidade antes de criar baralho, cartão ou snapshot de diff.
+  assertUniqueImportedCardUids(parsed, nowMs);
+  const existingDeckByPath = new Map();
+  const existingDeckByUid = new Map();
+  const parsedPathCounts = new Map();
+  for (const entry of parsed.decks || []) {
+    const clean = normalizeHierarchyPath(entry.path);
+    if (clean) parsedPathCounts.set(clean, (parsedPathCounts.get(clean) || 0) + 1);
+  }
   if (mergeExisting) {
     for (const d of state.decks || []) {
       const clean = normalizeHierarchyPath(d.title);
-      if (clean) {
-        existingDeckByLowerPath.set(clean.toLowerCase(), d);
+      if (!clean) continue;
+      // Caminhos exatos duplicados são ambíguos: não escolhem arbitrariamente
+      // qual baralho Receberá os cartões importados.
+      existingDeckByPath.set(clean, existingDeckByPath.has(clean) ? null : d);
+      if (d.uid) {
+        const uid = String(d.uid);
+        existingDeckByUid.set(uid, existingDeckByUid.has(uid) ? null : d);
       }
     }
   }
@@ -41,19 +85,70 @@ function commitParsedHierarchicalDecks(state, parsed, { nowMs = Date.now(), merg
   let updatedCardsCount = 0;
   let skippedDuplicatesCount = 0;
   const touchedDeckIds = [];
+  const existingCardByUid = new Map();
+  for (const card of state.cards || []) {
+    if (!card?.uid) continue;
+    const uid = String(card.uid);
+    existingCardByUid.set(uid, existingCardByUid.has(uid) ? null : card);
+  }
+
+  const rejectAmbiguousImport = (message) => {
+    const error = new Error(message);
+    error.code = 'STATE_INTEGRITY_ERROR';
+    throw error;
+  };
+  for (const entry of parsed.decks || []) {
+    const importedUid = String(entry.uid || entry.deckUid || entry.deck_uid || '').trim();
+    const cleanPath = normalizeHierarchyPath(entry.path);
+    if (mergeExisting && importedUid && existingDeckByUid.get(importedUid) === null) {
+      rejectAmbiguousImport(`UID de baralho ambíguo no estado: ${importedUid}.`);
+    }
+    if (
+      mergeExisting &&
+      !importedUid &&
+      (parsedPathCounts.get(cleanPath) || 0) === 1 &&
+      existingDeckByPath.has(cleanPath) &&
+      !existingDeckByPath.get(cleanPath)
+    ) {
+      rejectAmbiguousImport(`Caminho de baralho ambíguo no estado: ${cleanPath}.`);
+    }
+    for (const card of entry.cards || []) {
+      const expanded = expandMultiClozeSiblings(card, nowMs, []);
+      for (const sibling of expanded) {
+        const uid = String(sibling.uid || sibling.cardUid || sibling.card_uid || '').trim();
+        if (mergeExisting && uid && existingCardByUid.get(uid) === null) {
+          rejectAmbiguousImport(`UID de cartão ambíguo no estado: ${uid}.`);
+        }
+      }
+    }
+  }
 
   for (let dIdx = 0; dIdx < parsed.decks.length; dIdx++) {
     const entry = parsed.decks[dIdx];
     const cleanPath = normalizeHierarchyPath(entry.path);
-    const lowerKey = cleanPath.toLowerCase();
+    const importedUid = entry.uid || entry.deckUid || entry.deck_uid || '';
 
-    let targetDeck = mergeExisting ? existingDeckByLowerPath.get(lowerKey) : null;
+    let targetDeck = null;
+    if (mergeExisting && importedUid) {
+      // UID canônico prevalece sobre o caminho; um UID diferente nunca é
+      // silenciosamente fundido com um baralho de mesmo título.
+      targetDeck = existingDeckByUid.get(String(importedUid)) || null;
+    } else if (
+      mergeExisting &&
+      existingDeckByPath.has(cleanPath) &&
+      (parsedPathCounts.get(cleanPath) || 0) === 1
+    ) {
+      targetDeck = existingDeckByPath.get(cleanPath) || null;
+    }
     if (!targetDeck) {
       const newDeckId = state.nextDeckId++;
       targetDeck = {
         id: newDeckId,
-        uid: `deck-${nowMs}-${newDeckId}-${dIdx}`,
-        slug: `json-deck-${nowMs}-${dIdx}`,
+        uid:
+          importedUid && !existingDeckByUid.has(String(importedUid))
+            ? String(importedUid)
+            : generateUniqueStableId('deck', state.decks, 'uid'),
+        slug: generateUniqueStableId('deck', state.decks, 'slug'),
         title: cleanPath,
         description: entry.description || 'Baralho organizado em pastas estilo Anki.',
         category: cleanPath.includes('::') ? cleanPath.split('::')[0] : 'Personalizado',
@@ -65,7 +160,10 @@ function commitParsedHierarchicalDecks(state, parsed, { nowMs = Date.now(), merg
         updated_at_ms: nowMs,
       };
       state.decks.push(targetDeck);
-      existingDeckByLowerPath.set(lowerKey, targetDeck);
+      if (mergeExisting) {
+        existingDeckByPath.set(cleanPath, targetDeck);
+        if (targetDeck.uid) existingDeckByUid.set(String(targetDeck.uid), targetDeck);
+      }
       createdDecksCount++;
     } else {
       reusedDecksCount++;
@@ -96,19 +194,27 @@ function commitParsedHierarchicalDecks(state, parsed, { nowMs = Date.now(), merg
     }
 
     const expandedEntryCards = entry.cards.flatMap((rawC) =>
-      expandMultiClozeSiblings(rawC, nowMs),
+      expandMultiClozeSiblings(rawC, nowMs, state.cards),
     );
 
     for (let cIdx = 0; cIdx < expandedEntryCards.length; cIdx++) {
       const c = expandedEntryCards[cIdx];
       const sig = `${String(c.front || '').trim()}|||${String(c.back || '').trim()}|||${String(c.quiz_answer || '').trim()}|||${JSON.stringify(c.distractors || [])}|||${String(c.image_url || '').slice(0, 120)}`;
-      if (mergeExisting && existingSignatures.has(sig)) {
+      const importedCardUid = String(c.uid || c.cardUid || c.card_uid || '').trim();
+      const existingUidCard = importedCardUid
+        ? existingCardByUid.get(importedCardUid) || null
+        : null;
+      if (!importedCardUid && mergeExisting && existingSignatures.has(sig)) {
         skippedDuplicatesCount++;
         continue;
       }
 
       const fk = normalizeFrontKey(c);
-      const existingSameFront = mergeExisting ? existingByFrontKey.get(fk) : null;
+      const existingSameFront = importedCardUid
+        ? existingUidCard
+        : mergeExisting
+          ? existingByFrontKey.get(fk)
+          : null;
       if (existingSameFront) {
         // Atualiza conteúdo revisado/aprofundado preservando 100% do histórico FSRS do cartão!
         existingSameFront.title = c.title || existingSameFront.title;
@@ -148,6 +254,12 @@ function commitParsedHierarchicalDecks(state, parsed, { nowMs = Date.now(), merg
             new Set([...(existingSameFront.tags || []), ...c.tags]),
           );
         }
+        if (importedCardUid) {
+          existingSameFront.deck_id = targetDeck.id;
+          for (const key of ['deckId', 'deck_uid', 'deckUid', 'cardUid', 'card_uid']) {
+            delete existingSameFront[key];
+          }
+        }
         existingSameFront.updated_at_ms = nowMs;
         existingSignatures.add(sig);
         updatedCardsCount++;
@@ -157,9 +269,12 @@ function commitParsedHierarchicalDecks(state, parsed, { nowMs = Date.now(), merg
       existingSignatures.add(sig);
       const cardId = state.nextCardId++;
       const inserted = {
-        ...c,
+        ...cardDataWithoutImportReferences(c),
         id: cardId,
-        uid: `card-${nowMs}-${cardId}`,
+        uid:
+          importedCardUid && !existingCardByUid.has(importedCardUid)
+            ? importedCardUid
+            : generateUniqueStableId('card', state.cards, 'uid'),
         deck_id: targetDeck.id,
         position: cIdx,
         state: 'new',
@@ -177,6 +292,9 @@ function commitParsedHierarchicalDecks(state, parsed, { nowMs = Date.now(), merg
         leeched: false,
       };
       state.cards.push(inserted);
+      if (importedCardUid && !existingCardByUid.has(importedCardUid)) {
+        existingCardByUid.set(importedCardUid, inserted);
+      }
       importedCardsCount++;
 
       if (c.reverse === true || c.note_type === 'basic_reversed') {
@@ -187,7 +305,7 @@ function commitParsedHierarchicalDecks(state, parsed, { nowMs = Date.now(), merg
         );
         if (rev) {
           const revId = state.nextCardId++;
-          state.cards.push({ ...rev, id: revId, uid: `card-${nowMs}-${revId}` });
+          state.cards.push({ ...rev, id: revId, uid: generateUniqueStableId('card', state.cards, 'uid') });
           importedCardsCount++;
         }
       }
@@ -212,6 +330,7 @@ addRoute(
     const parsed = parseHierarchicalDecksJson(rawSource, {
       rootPrefix: body?.rootPrefix || '',
       fallbackDeckTitle: body?.fallbackDeckTitle || 'Baralho Importado',
+      validateReferences: true,
     });
     if (!parsed.ok) {
       return jsonResponse({ error: parsed.error }, 400);
@@ -245,6 +364,7 @@ addRoute(
       totalDecks: parsed.totalDecks,
       totalCards: parsed.totalCards,
       topFolders: parsed.topFolders,
+      warnings: parsed.warnings || [],
       createdDecksCount: diff.createdDecksCount,
       mergedDecksCount: diff.reusedDecksCount,
       importedCardsCount: diff.importedCardsCount,
@@ -277,6 +397,7 @@ addRoute(
     const parsed = parseHierarchicalDecksJson(rawSource, {
       rootPrefix: body?.rootPrefix || '',
       fallbackDeckTitle: body?.fallbackDeckTitle || 'Baralho Importado',
+      validateReferences: true,
     });
     if (!parsed.ok) {
       return jsonResponse({ error: parsed.error }, 400);
@@ -298,6 +419,7 @@ addRoute(
       totalDecksInJson: parsed.totalDecks,
       totalCardsInJson: parsed.totalCards,
       topFolders: parsed.topFolders,
+      warnings: parsed.warnings || [],
       safetySnapshotId: safetySnapshot?.id || null,
     });
   },
@@ -337,6 +459,48 @@ addRoute(
 );
 
 addRoute(
+  ({ pathname, method }) => pathname === '/api/backup/export' && method === 'GET',
+  async ({ state, nowMs }) => jsonResponse(createFullStateBackup(state, nowMs)),
+);
+
+addRoute(
+  ({ pathname, method }) => pathname === '/api/backup/import' && method === 'POST',
+  async ({ body, nowMs, state }) => {
+    let imported;
+    try {
+      imported = parseFullStateBackup(body.snapshot || body);
+    } catch (err) {
+      return jsonResponse({ error: err.message || 'Backup completo inválido.' }, 400);
+    }
+    const mode = body.mode === 'merge' ? 'merge' : 'replace';
+    const initialErrors = validateStateIntegrity(imported);
+    if (initialErrors.length) {
+      return jsonResponse({ error: `Backup contém referências inválidas: ${initialErrors[0]}`, details: initialErrors }, 400);
+    }
+    ensureStableSyncIds(imported, nowMs);
+    const errors = validateStateIntegrity(imported);
+    if (errors.length) {
+      return jsonResponse({ error: `Backup contém referências inválidas: ${errors[0]}`, details: errors }, 400);
+    }
+    if (mode === 'replace') {
+      for (const key of Object.keys(state)) delete state[key];
+      Object.assign(state, imported);
+    } else {
+      mergeAccountStatesBidirectional(state, imported);
+    }
+    await saveStateAsync(state);
+    return jsonResponse({
+      ok: true,
+      mode,
+      syncedDecks: imported.decks?.length || 0,
+      syncedCards: imported.cards?.length || 0,
+      syncedMaterials: imported.materials?.length || 0,
+      syncedRevlog: imported.revlog?.length || 0,
+    });
+  },
+);
+
+addRoute(
   ({ pathname, method }) => pathname === '/api/export/json-decks' && method === 'GET',
   async ({ url, state }) => {
     const prefix = url.searchParams.get('prefix') || '';
@@ -347,4 +511,8 @@ addRoute(
   },
 );
 
-export { commitParsedHierarchicalDecks };
+export {
+  assertUniqueImportedCardUids,
+  cardDataWithoutImportReferences,
+  commitParsedHierarchicalDecks,
+};

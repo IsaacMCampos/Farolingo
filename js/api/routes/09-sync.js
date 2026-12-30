@@ -14,6 +14,9 @@ function safeParseJson(raw, fallback) {
 }
 
 function normalizeImportedSnapshot(payload = {}) {
+  if (payload?.format === 'farolingo-backup-v1' && payload.state) {
+    payload = payload.state;
+  }
   const incDecks = Array.isArray(payload.decks) ? payload.decks : [];
   const incCards = (Array.isArray(payload.cards) ? payload.cards : []).map((c) => ({
     ...c,

@@ -7,3 +7,9 @@ Thumbs.db
 *.swp
 *~
 Farolingo-Android.apk.idsig
+
+# Chaves de assinatura nunca devem ser versionadas
+*.jks
+*.keystore
+*.p12
+*.pfx

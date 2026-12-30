@@ -52,6 +52,8 @@ const NAMED_ENTITIES = {
  * Decodifica entidades HTML (nomeadas, decimais e hexadecimais, mesmo sem `;` final)
  * e remove caracteres de controle ASCII (<= 0x20) para inspecionar esquemas reais.
  */
+export const SANDBOX_CSP_META = `<meta http-equiv="Content-Security-Policy" content="default-src 'none'; script-src 'unsafe-inline'; worker-src 'none'; style-src 'unsafe-inline'; img-src data: blob:; media-src data: blob:; font-src data:; connect-src 'none'; frame-src 'none'; object-src 'none'; base-uri 'none'; form-action 'none'">`;
+
 export function decodeEntitiesAndStripControls(raw = '') {
   let s = String(raw ?? '');
   for (let pass = 0; pass < 3; pass++) {
@@ -81,7 +83,7 @@ export function decodeEntitiesAndStripControls(raw = '') {
  */
 export function isSafeUrlScheme(
   rawUrl = '',
-  { allowDataImage = true, allowDataAudio = true, allowExternalHttp = true } = {},
+  { allowDataImage = true, allowDataAudio = true, allowExternalHttp = true, allowBlob = false } = {},
 ) {
   const trimmed = String(rawUrl ?? '').trim();
   if (!trimmed) return true;
@@ -89,7 +91,7 @@ export function isSafeUrlScheme(
   const normalized = decodeEntitiesAndStripControls(trimmed).toLowerCase();
   if (!normalized) return true;
 
-  // Âncoras locais e caminhos relativos simples (sem protocolo nem // externo disfarçado)
+  // Âncoras locais e caminhos relativos simples (sem protocolo nem // externo disfarçado).
   if (normalized.startsWith('#')) return true;
   if (
     !normalized.includes(':') &&
@@ -108,28 +110,48 @@ export function isSafeUrlScheme(
     ) {
       return true;
     }
-    if (
-      allowDataImage &&
-      normalized.startsWith('data:image/svg+xml')
-    ) {
-      // Só permite data:image/svg+xml se o payload decodificado não contiver script/event/foreignObject
+    if (allowDataImage && /^data:image\/svg\+xml(?:(?:;charset=[a-z0-9-]+)|(?:;utf8))?(?:;base64)?,/i.test(trimmed)) {
+      // SVG em Data URI é um contexto especialmente perigoso: valida o
+      // conteúdo decodificado e proíbe qualquer referência externa ou aktif.
       try {
         const commaIdx = trimmed.indexOf(',');
-        if (commaIdx === -1) return false;
         const meta = trimmed.slice(0, commaIdx).toLowerCase();
-        const payload = trimmed.slice(commaIdx + 1);
+        const rawPayload = trimmed.slice(commaIdx + 1);
+        const payload = decodeURIComponent(rawPayload);
         const decodedSvg = meta.includes(';base64')
           ? typeof atob === 'function'
-            ? atob(payload)
-            : Buffer.from(payload, 'base64').toString('utf8')
-          : decodeURIComponent(payload);
-        const check = decodeEntitiesAndStripControls(decodedSvg).toLowerCase();
+            ? atob(payload.replace(/\s/g, ''))
+            : Buffer.from(payload.replace(/\s/g, ''), 'base64').toString('utf8')
+          : payload;
+        const rawCheck = decodeEntitiesAndStripControls(decodedSvg).toLowerCase();
         if (
+          rawCheck.includes('<script') ||
+          rawCheck.includes('<iframe') ||
+          rawCheck.includes('<foreignobject') ||
+          rawCheck.includes('<image') ||
+          rawCheck.includes('javascript:') ||
+          rawCheck.includes('data:text/html') ||
+          rawCheck.includes('blob:') ||
+          /<[a-z][^>]*\bon[a-z]+\s*=/i.test(decodedSvg) ||
+          /(?:href|src)\s*=\s*["']\s*(?:https?:|\/\/|data:|blob:)/i.test(decodedSvg) ||
+          /(?:url|image-set)\s*\(/i.test(decodedSvg)
+        ) {
+          return false;
+        }
+        const cleanSvg = sanitizeSvgMarkup(decodedSvg);
+        const check = decodeEntitiesAndStripControls(cleanSvg).toLowerCase();
+        if (
+          !check.includes('<svg') ||
           check.includes('<script') ||
+          check.includes('<iframe') ||
+          check.includes('<foreignobject') ||
+          check.includes('<image') ||
           check.includes('javascript:') ||
           check.includes('data:text/html') ||
-          check.includes('foreignobject') ||
-          /<[a-z][^>]*\bon[a-z]+\s*=/i.test(decodedSvg)
+          check.includes('blob:') ||
+          /<[a-z][^>]*\bon[a-z]+\s*=/i.test(cleanSvg) ||
+          /(?:href|src)\s*=\s*["']\s*(?:https?:|\/\/|data:|blob:)/i.test(cleanSvg) ||
+          /(?:url|image-set)\s*\(/i.test(cleanSvg)
         ) {
           return false;
         }
@@ -147,58 +169,105 @@ export function isSafeUrlScheme(
     return false;
   }
 
-  if (normalized.startsWith('blob:')) {
-    return true;
-  }
+  // Blob URLs são origin-bound, mas não devem ser aceitos genericamente em
+  // HTML importado. Chamadas que realmente precisam deles devem opt-in
+  // explicitamente e validar a origem do objeto.
+  if (normalized.startsWith('blob:')) return allowBlob;
 
   if (allowExternalHttp && (normalized.startsWith('https://') || normalized.startsWith('http://'))) {
     return true;
   }
 
-  if (normalized.startsWith('mailto:')) {
-    return true;
-  }
+  if (normalized.startsWith('mailto:')) return true;
 
   return false;
+}
+
+function sanitizeSrcset(rawValue = '') {
+  const candidates = String(rawValue ?? '').split(',');
+  const safe = [];
+  for (const candidate of candidates) {
+    const match = /^\s*(\S+)(?:\s+(\d+(?:\.\d+)?[wx]))?\s*$/.exec(candidate);
+    if (!match) continue;
+    const [, url, descriptor] = match;
+    if (!isSafeUrlScheme(url, { allowExternalHttp: false, allowBlob: false })) continue;
+    if (descriptor && !/^(?:\d+(?:\.\d+)?[wx])$/.test(descriptor)) continue;
+    safe.push(`${url}${descriptor ? ` ${descriptor}` : ''}`);
+  }
+  return safe.join(', ');
 }
 
 /**
  * Sanitiza declarações CSS inline (`style="..."`), bloqueando `url(...)`,
  * `expression(...)`, `@import`, `-moz-binding` e `behavior:`.
  */
+function splitCssDeclarations(input = '') {
+  const declarations = [];
+  let start = 0;
+  let quote = '';
+  let depth = 0;
+  let comment = false;
+  for (let i = 0; i < input.length; i++) {
+    const ch = input[i];
+    const next = input[i + 1] || '';
+    if (comment) {
+      if (ch === '*' && next === '/') {
+        comment = false;
+        i++;
+      }
+      continue;
+    }
+    if (quote) {
+      if (ch === '\\' && next) i++;
+      else if (ch === quote) quote = '';
+      continue;
+    }
+    if (ch === '/' && next === '*') {
+      comment = true;
+      i++;
+      continue;
+    }
+    if (ch === '"' || ch === "'") {
+      quote = ch;
+      continue;
+    }
+    if (ch === '(') depth++;
+    else if (ch === ')' && depth > 0) depth--;
+    else if (ch === ';' && depth === 0) {
+      declarations.push(input.slice(start, i));
+      start = i + 1;
+    }
+  }
+  declarations.push(input.slice(start));
+  return declarations;
+}
+
+function cssDeclIsDangerous(value = '') {
+  const inspected = decodeEntitiesAndStripControls(value).toLowerCase();
+  return (
+    /(?:url|image-set|image|src|expression|binding|behavior)\s*\(/.test(inspected) ||
+    /@import\b/.test(inspected) ||
+    /(?:javascript|vbscript|data\s*:\s*text\/|data\s*:\s*image\/svg|blob\s*:|file\s*:|https?\s*:|\/\/)/.test(inspected) ||
+    /<\/?(?:style|script)\b/i.test(inspected) ||
+    /-moz-binding\s*:/.test(inspected) ||
+    /behavior\s*:/.test(inspected)
+  );
+}
+
 export function sanitizeInlineCss(rawStyle = '') {
   const s = String(rawStyle ?? '').trim();
   if (!s) return '';
-  const inspected = decodeEntitiesAndStripControls(s).toLowerCase();
-  if (
-    inspected.includes('expression(') ||
-    inspected.includes('javascript:') ||
-    inspected.includes('vbscript:') ||
-    inspected.includes('@import') ||
-    inspected.includes('-moz-binding') ||
-    inspected.includes('behavior:') ||
-    inspected.includes('url(')
-  ) {
-    // Mantém apenas propriedades seguras sem url/expression
-    return s
-      .split(';')
-      .map((decl) => decl.trim())
-      .filter((decl) => {
-        if (!decl) return false;
-        const low = decodeEntitiesAndStripControls(decl).toLowerCase();
-        return (
-          !low.includes('url(') &&
-          !low.includes('expression(') &&
-          !low.includes('javascript:') &&
-          !low.includes('vbscript:') &&
-          !low.includes('@import') &&
-          !low.includes('-moz-binding') &&
-          !low.includes('behavior:')
-        );
-      })
-      .join('; ');
-  }
-  return s;
+  return splitCssDeclarations(s)
+    .map((decl) => decl.trim())
+    .filter((decl) => {
+      if (!decl) return false;
+      const colon = decl.indexOf(':');
+      if (colon <= 0) return false;
+      const property = decl.slice(0, colon).trim().toLowerCase();
+      if (!/^-?[a-z][a-z0-9-]*$/.test(property) || property.startsWith('--')) return false;
+      return !cssDeclIsDangerous(decl.slice(colon + 1));
+    })
+    .join('; ');
 }
 
 /**
@@ -206,15 +275,18 @@ export function sanitizeInlineCss(rawStyle = '') {
  * bloqueando exfiltração externa (`@import`, `url(http...)`), `expression()` e fechamento `</style>`.
  */
 export function sanitizeThemeCss(rawCss = '') {
-  const s = String(rawCss ?? '');
-  if (!s) return '';
-  return s
+  let s = String(rawCss ?? '')
+    .replace(/\/\*[\s\S]*?(?:\*\/|$)/g, '')
+    .replace(/<script\b[^>]*>[\s\S]*?<\/script>/gi, '')
     .replace(/<\/style/gi, '')
-    .replace(/@import\b[^;]*;?/gi, '')
-    .replace(/expression\s*\([^)]*\)/gi, 'none')
-    .replace(/-moz-binding\s*:[^;\}]+;?/gi, '')
-    .replace(/behavior\s*:[^;\}]+;?/gi, '')
-    .replace(/url\s*\(\s*(['"]?)\s*(?:javascript:|vbscript:|data:text\/|https?:|\/\/)[^)]*\1\s*\)/gi, 'none');
+    .replace(/@import\b[^;]*;?/gi, '');
+  if (!s.trim()) return '';
+  // Folha de tema é fail-closed: se qualquer declaração ou recurso
+  // externo/suspeito estiver presente, descartamos a folha inteira em vez de
+  // tentar reparar CSS malformado com regex incompleto.
+  if (cssDeclIsDangerous(s)) return '';
+  s = s.replace(/<[^>]*>/g, '');
+  return s;
 }
 
 // Tags cujos blocos inteiros (inclusive conteúdo interno) devem ser descartados
@@ -369,8 +441,17 @@ function sanitizeSingleAttribute(tagLower, rawName, rawValue, hasValue) {
     return `${lower}="${escapeHtmlAttr(rawValue.trim())}"`;
   }
 
+  if ((lower === 'srcset' || lower === 'imagesrcset') && (tagLower === 'img' || tagLower === 'source')) {
+    const cleanSrcset = sanitizeSrcset(rawValue);
+    return cleanSrcset ? `${lower}="${escapeHtmlAttr(cleanSrcset)}"` : null;
+  }
+  if (lower === 'srcset' || lower === 'imagesrcset') return null;
+
   if (URL_ATTRS.has(lower)) {
-    if (!isSafeUrlScheme(rawValue)) {
+    const isResourceUrl =
+      (tagLower === 'img' || tagLower === 'source' || tagLower === 'audio' || tagLower === 'video' || tagLower === 'track') &&
+      (lower === 'src' || lower === 'poster');
+    if (!isSafeUrlScheme(rawValue, { allowExternalHttp: !isResourceUrl, allowBlob: false })) {
       return `${lower}="#"`;
     }
     const extraTargetRel =

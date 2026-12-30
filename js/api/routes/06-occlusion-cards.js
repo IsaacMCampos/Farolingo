@@ -1,4 +1,5 @@
 import { addRoute } from '../router.js';
+import { generateUniqueStableId } from '../../core/identity.js';
 import { jsonResponse, saveStateAsync } from '../storage.js';
 
 addRoute(
@@ -8,15 +9,20 @@ addRoute(
     if (incoming.length === 0) {
       return jsonResponse({ error: 'Desenhe pelo menos 1 caixa de oclusão.' }, 400);
     }
-    const rawDeckId = body.deckId && body.deckId !== '__new__' ? Number(body.deckId) : null;
-    let deckId = Number.isFinite(rawDeckId) && rawDeckId > 0 ? rawDeckId : null;
-    if (!deckId) {
+    const wantsNewDeck =
+      body.deckId === undefined || body.deckId === null || body.deckId === '' || body.deckId === '__new__';
+    const rawDeckId = wantsNewDeck ? null : Number(body.deckId);
+    if (!wantsNewDeck && (!Number.isSafeInteger(rawDeckId) || rawDeckId <= 0)) {
+      return jsonResponse({ error: 'Identificador de baralho inválido.' }, 400);
+    }
+    let deckId = wantsNewDeck ? null : rawDeckId;
+    if (deckId === null) {
       deckId = state.nextDeckId++;
       const cleanDeckTitle = String(body.newDeckTitle || '').trim() || 'Oclusão de Imagem Interativa';
       state.decks.push({
         id: deckId,
-        uid: `deck-${nowMs}-${deckId}`,
-        slug: `occlusion-${nowMs}`,
+        uid: generateUniqueStableId('deck', state.decks, 'uid'),
+        slug: generateUniqueStableId('deck', state.decks, 'slug'),
         title: cleanDeckTitle,
         description: 'Cartões visuais gerados com Oclusão de Imagem',
         category: cleanDeckTitle.includes('::') ? cleanDeckTitle.split('::')[0].trim() : 'Oclusão de Imagem',
@@ -28,12 +34,15 @@ addRoute(
         updated_at_ms: nowMs,
       });
     }
+    if (!state.decks.some((d) => d.id === deckId)) {
+      return jsonResponse({ error: 'Baralho de destino não encontrado.' }, 404);
+    }
     const createdCards = [];
     for (const c of incoming) {
       const cardId = state.nextCardId++;
       const inserted = {
         id: cardId,
-        uid: `card-${nowMs}-${cardId}`,
+        uid: generateUniqueStableId('card', state.cards, 'uid'),
         deck_id: deckId,
         card_type: 'html_interactive',
         title: c.title || 'Oclusão de Imagem',

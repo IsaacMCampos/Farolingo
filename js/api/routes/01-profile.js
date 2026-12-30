@@ -531,14 +531,15 @@ addRoute(
 addRoute(
   ({ pathname, method }) => pathname === '/api/profile' && method === 'POST',
   async ({ body, nowMs, state }) => {
-    const nextDailyMinutes = Math.max(
-      5,
-      Math.min(180, Number(body.daily_minutes || state.profile.daily_minutes || 10)),
-    );
+    const requestedMinutes = Number(body.daily_minutes ?? state.profile.daily_minutes ?? 10);
+    const nextDailyMinutes = Number.isFinite(requestedMinutes)
+      ? Math.max(5, Math.min(180, Math.round(requestedMinutes)))
+      : 10;
+    const requestedCardLimit = Number(body.daily_card_limit);
     const nextDailyCardLimit =
       body.daily_card_limit !== undefined
-        ? Number(body.daily_card_limit) >= 10
-          ? Math.min(300, Math.round(Number(body.daily_card_limit)))
+        ? Number.isFinite(requestedCardLimit) && requestedCardLimit >= 10
+          ? Math.min(300, Math.round(requestedCardLimit))
           : 0
         : state.profile.daily_card_limit || 0;
 
@@ -554,9 +555,21 @@ addRoute(
     const resolvedGoal =
       incomingGoal || state.profile.study_goal || 'Aprender com clareza e constância';
 
+    // Preferências são attribution-safe: o cliente nunca pode gravar XP, ofensiva,
+    // datas de estudo, coroas, papéis administrativos ou timestamps do servidor.
+    const profilePatch = {};
+    for (const key of [
+      'auto_grade_enabled',
+      'auto_pace_workload',
+      'cognitive_progression',
+      'bury_siblings',
+      'relaxed_mode',
+    ]) {
+      if (body[key] !== undefined) profilePatch[key] = Boolean(body[key]);
+    }
     state.profile = {
       ...state.profile,
-      ...body,
+      ...profilePatch,
       name: resolvedName,
       study_goal: resolvedGoal,
       daily_minutes: nextDailyMinutes,

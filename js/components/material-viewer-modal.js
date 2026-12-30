@@ -808,7 +808,8 @@ export function MaterialViewerModal({ materialId, onClose, onUpdated }) {
                     title=${material.title}
                     allow="fullscreen"
                     allowFullScreen=${true}
-                    sandbox="allow-scripts allow-modals allow-forms"
+                    sandbox="allow-scripts"
+                    referrerpolicy="no-referrer"
                     srcDoc=${preparedHtmlDoc}
                     className="block flex-1 w-full h-full min-h-0 border-0 m-0 p-0 bg-white" />`
                 : material.kind === 'pdf'

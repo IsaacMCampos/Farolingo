@@ -12,6 +12,7 @@
  */
 
 import { addRoute } from '../router.js';
+import { generateUniqueStableId } from '../../core/identity.js';
 import { hydrateLocalCard, jsonResponse, saveStateAsync } from '../storage.js';
 import { buildReverseSiblingCard, buryCardToday } from '../../core/anki-power-features.js';
 import { buildCompleteWordBankBlocks, extractCoreAnswerOnly } from '../../core/card-fields.js';
@@ -19,6 +20,7 @@ import {
   applyExamCountdownSchedule,
   buildExamPlanKey,
   evaluateAllExamPlans,
+  parseLocalIsoDateMs,
 } from '../../core/exam-planner.js';
 import { proposeCardSplit } from '../../core/study-analytics.js';
 import { moveCardsToTrash } from '../../core/trash-bin.js';
@@ -44,6 +46,13 @@ addRoute(
       state.deletedExamPlans[key] = nowMs;
       await saveStateAsync(state);
       return jsonResponse({ ok: true, removed: true, examPlans: evaluateAllExamPlans(state, nowMs) });
+    }
+
+    if (parseLocalIsoDateMs(body.examDateIso) === null) {
+      return jsonResponse({ error: 'Data de prova inválida; use YYYY-MM-DD com uma data civil real.' }, 400);
+    }
+    if (scopeType === 'deck' && !state.decks.some((d) => d.id === targetRef)) {
+      return jsonResponse({ error: 'Baralho do plano não encontrado.' }, 404);
     }
 
     delete state.deletedExamPlans[key];
@@ -91,7 +100,7 @@ addRoute(
 addRoute(
   ({ pathname, method }) => pathname === '/api/vacation/pause' && method === 'POST',
   async ({ body, nowMs, state }) => {
-    const days = Number(body.days || 3);
+    const days = body.days === undefined || body.days === null || body.days === '' ? 3 : Number(body.days);
     const vacation = pauseStudyQueue(state, days, nowMs);
     await saveStateAsync(state);
     return jsonResponse({ ok: true, vacation });
@@ -151,8 +160,8 @@ addRoute(
     const newCard = {
       ...original,
       id: secondId,
-      uid: `card-${nowMs}-${secondId}`,
-      note_id: `note-split-${nowMs}-${secondId}`,
+      uid: generateUniqueStableId('card', state.cards, 'uid'),
+      note_id: generateUniqueStableId('note', state.cards, 'note_id'),
       card_ord: 0,
       is_reversed_sibling: false,
       title: String(second.title || original.title).trim(),
@@ -224,6 +233,13 @@ addRoute(
     const action = String(body.action || '');
     let affected = 0;
 
+    if (action === 'move') {
+      const targetDeckId = Number(body.targetDeckId);
+      if (!Number.isSafeInteger(targetDeckId) || !state.decks.some((d) => d.id === targetDeckId)) {
+        return jsonResponse({ error: 'Baralho de destino não encontrado.' }, 404);
+      }
+    }
+
     if (action === 'delete') {
       affected = moveCardsToTrash(state, ids, nowMs);
       await saveStateAsync(state);
@@ -281,7 +297,7 @@ addRoute(
         const rev = buildReverseSiblingCard(card, deckCards, nowMs);
         if (rev) {
           const revId = state.nextCardId++;
-          state.cards.push({ ...rev, id: revId, uid: `card-${nowMs}-${revId}` });
+          state.cards.push({ ...rev, id: revId, uid: generateUniqueStableId('card', state.cards, 'uid') });
           affected += 1;
         }
       }

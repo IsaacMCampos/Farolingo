@@ -24,6 +24,7 @@ import {
 } from '../core/mental-speed-engine.js';
 import { formatFolderBreadcrumb } from '../utils/deck-tree.js';
 
+
 const { useCallback, useEffect, useMemo, useRef, useState } = React;
 const {
   ArrowLeft,
@@ -145,6 +146,7 @@ export function MentalSpeedView({ sessionData = {}, onExit }) {
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({
           cardId,
+          reviewId: `${sessionData.sessionId || 'mental-speed'}:${cardId}`,
           rating: correct ? 3 : 1,
           correct,
           mode: 'typing',
@@ -152,7 +154,7 @@ export function MentalSpeedView({ sessionData = {}, onExit }) {
         }),
       }).catch(() => {});
     },
-    [sessionData.freeReview],
+    [sessionData.freeReview, sessionData.sessionId],
   );
 
   const pullNextQuestion = useCallback(

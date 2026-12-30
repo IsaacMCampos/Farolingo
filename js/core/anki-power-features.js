@@ -20,6 +20,7 @@
  */
 
 import { registerOnAG } from '../env.js';
+import { generateUniqueStableId } from './identity.js';
 import { getLocalDateKey } from './fsrs.js';
 import {
   maskClozeAsBlank,
@@ -110,7 +111,7 @@ export function unburyCards(allCards = [], deckIdSet = null, nowMs = Date.now())
  */
 export function buildReverseSiblingCard(sourceCard, allCardsInDeck = [], nowMs = Date.now()) {
   if (!sourceCard || !sourceCard.front || !sourceCard.back) return null;
-  const noteId = sourceCard.note_id || `note-${sourceCard.uid || sourceCard.id}-${nowMs}`;
+  const noteId = sourceCard.note_id || generateUniqueStableId('note', allCardsInDeck, 'note_id');
   sourceCard.note_id = noteId;
   if (sourceCard.card_ord === undefined) sourceCard.card_ord = 0;
 
@@ -168,7 +169,7 @@ export function buildReverseSiblingCard(sourceCard, allCardsInDeck = [], nowMs =
  * em cartões irmãos separados compartilhando `note_id` — exatamente como o tipo Cloze do Anki!
  * Na lacuna ativa `cK`, mantém `{{c1::alvo}}` e nas demais lacunas `cJ (J != K)` revela o texto limpo.
  */
-export function expandMultiClozeSiblings(cardTemplate, nowMs = Date.now()) {
+export function expandMultiClozeSiblings(cardTemplate, nowMs = Date.now(), existingCards = []) {
   const tpl =
     typeof cardTemplate === 'string'
       ? { front: cardTemplate, cloze_sentence: cardTemplate }
@@ -187,8 +188,8 @@ export function expandMultiClozeSiblings(cardTemplate, nowMs = Date.now()) {
     return [tpl];
   }
 
-  const sharedNoteId =
-    tpl.note_id || `cloze-note-${nowMs}-${Math.random().toString(36).slice(2, 8)}`;
+  const sharedNoteId = tpl.note_id || generateUniqueStableId('note', existingCards, 'note_id');
+  const sourceCardUid = String(tpl.uid || tpl.cardUid || tpl.card_uid || '').trim();
 
   return sortedOrds.map((ord, idx) => {
     const activeAnswers = [];
@@ -207,7 +208,7 @@ export function expandMultiClozeSiblings(cardTemplate, nowMs = Date.now()) {
     const joinedTarget = activeAnswers.join(' · ') || tpl.cloze_target || '';
     const tags = Array.from(new Set([...(tpl.tags || []), 'modo-cloze', `c${ord}`]));
 
-    return {
+    const sibling = {
       ...tpl,
       note_id: sharedNoteId,
       note_type: 'cloze',
@@ -221,6 +222,8 @@ export function expandMultiClozeSiblings(cardTemplate, nowMs = Date.now()) {
       cloze_target: stripHtmlKeepMath(joinedTarget) || joinedTarget,
       tags,
     };
+    if (sourceCardUid) sibling.uid = `${sourceCardUid}::cloze-${ord}`;
+    return sibling;
   });
 }
 

@@ -365,18 +365,27 @@ static BOOL write_buffer_to_wfile_atomic(const wchar_t *target_path, const char 
   return TRUE;
 }
 
+static int is_valid_oauth_sid(const char *sid) {
+  if (!sid) return 0;
+  size_t len = strlen(sid);
+  if (len < 24 || len > 80 || strncmp(sid, "sid-", 4) != 0) return 0;
+  if (strcmp(sid, "sid-latest") == 0 || strcmp(sid, "sid-default") == 0) return 0;
+  for (size_t i = 4; i < len; i++) {
+    unsigned char ch = (unsigned char)sid[i];
+    int ascii_alpha_numeric =
+        (ch >= 'a' && ch <= 'z') || (ch >= 'A' && ch <= 'Z') ||
+        (ch >= '0' && ch <= '9');
+    if (!ascii_alpha_numeric && ch != '-') return 0;
+  }
+  return 1;
+}
+
 static void store_oauth_bridge_payload(const char *sid, const char *body, size_t body_len) {
-  if (!g_bridge_cs_ready || !sid || !body || body_len == 0) return;
+  if (!g_bridge_cs_ready || !is_valid_oauth_sid(sid) || !body || body_len == 0) return;
   char *copy = (char *)malloc(body_len + 1);
   if (!copy) return;
   memcpy(copy, body, body_len);
   copy[body_len] = '\0';
-
-  char *latest_copy = (char *)malloc(body_len + 1);
-  if (latest_copy) {
-    memcpy(latest_copy, body, body_len);
-    latest_copy[body_len] = '\0';
-  }
 
   EnterCriticalSection(&g_bridge_cs);
   int stored = 0;
@@ -395,31 +404,11 @@ static void store_oauth_bridge_payload(const char *sid, const char *body, size_t
     snprintf(g_oauth_slots[idx].sid, sizeof(g_oauth_slots[idx].sid), "%s", sid);
     g_oauth_slots[idx].payload = copy;
   }
-  if (latest_copy && strcmp(sid, "latest") != 0) {
-    int lat_stored = 0;
-    for (size_t i = 0; i < OAUTH_SLOTS; i++) {
-      if (strcmp(g_oauth_slots[i].sid, "latest") == 0) {
-        free(g_oauth_slots[i].payload);
-        g_oauth_slots[i].payload = latest_copy;
-        lat_stored = 1;
-        break;
-      }
-    }
-    if (!lat_stored) {
-      size_t idx = g_oauth_next_idx % OAUTH_SLOTS;
-      g_oauth_next_idx++;
-      free(g_oauth_slots[idx].payload);
-      strcpy(g_oauth_slots[idx].sid, "latest");
-      g_oauth_slots[idx].payload = latest_copy;
-    }
-  } else {
-    free(latest_copy);
-  }
   LeaveCriticalSection(&g_bridge_cs);
 }
 
 static char *take_oauth_bridge_payload(const char *sid) {
-  if (!g_bridge_cs_ready || !sid) return NULL;
+  if (!g_bridge_cs_ready || !is_valid_oauth_sid(sid)) return NULL;
   char *found = NULL;
   EnterCriticalSection(&g_bridge_cs);
   for (size_t i = 0; i < OAUTH_SLOTS; i++) {
@@ -654,6 +643,74 @@ static char *read_full_http_request(
   return buf;
 }
 
+static void trim_http_header_value(const char **value, size_t *value_len) {
+  while (*value_len > 0 && (**value == ' ' || **value == '\t')) {
+    (*value)++;
+    (*value_len)--;
+  }
+  while (*value_len > 0) {
+    char last = (*value)[*value_len - 1];
+    if (last != '\r' && last != ' ' && last != '\t') break;
+    (*value_len)--;
+  }
+}
+
+static BOOL http_header_value_equals(const char *value, size_t value_len, const char *expected) {
+  size_t expected_len = strlen(expected);
+  return value_len == expected_len && _strnicmp(value, expected, expected_len) == 0;
+}
+
+static BOOL is_loopback_authority(const char *value, size_t value_len, int bound_port) {
+  char localhost[64], loopback[64], ipv6[64];
+  snprintf(localhost, sizeof(localhost), "localhost:%d", bound_port);
+  snprintf(loopback, sizeof(loopback), "127.0.0.1:%d", bound_port);
+  snprintf(ipv6, sizeof(ipv6), "[::1]:%d", bound_port);
+  return http_header_value_equals(value, value_len, localhost) ||
+         http_header_value_equals(value, value_len, loopback) ||
+         http_header_value_equals(value, value_len, ipv6);
+}
+
+static BOOL is_allowed_host_header(const char *headers, size_t hlen, int bound_port) {
+  const char *p = headers;
+  const char *end = headers + hlen;
+  BOOL found = FALSE;
+  while (p < end) {
+    const char *eol = memchr(p, '\n', (size_t)(end - p));
+    size_t line_len = eol ? (size_t)(eol - p) : (size_t)(end - p);
+    if (line_len >= 5 && _strnicmp(p, "Host:", 5) == 0) {
+      if (found) return FALSE;
+      found = TRUE;
+      const char *value = p + 5;
+      size_t value_len = line_len - 5;
+      trim_http_header_value(&value, &value_len);
+      if (!is_loopback_authority(value, value_len, bound_port)) return FALSE;
+    }
+    if (!eol) break;
+    p = eol + 1;
+  }
+  return found;
+}
+
+static BOOL contains_host_127(const char *headers, size_t hlen, int bound_port) {
+  char expected[64];
+  snprintf(expected, sizeof(expected), "127.0.0.1:%d", bound_port);
+  const char *p = headers;
+  const char *end = headers + hlen;
+  while (p < end) {
+    const char *eol = memchr(p, '\n', (size_t)(end - p));
+    size_t line_len = eol ? (size_t)(eol - p) : (size_t)(end - p);
+    if (line_len >= 5 && _strnicmp(p, "Host:", 5) == 0) {
+      const char *value = p + 5;
+      size_t value_len = line_len - 5;
+      trim_http_header_value(&value, &value_len);
+      return http_header_value_equals(value, value_len, expected);
+    }
+    if (!eol) break;
+    p = eol + 1;
+  }
+  return FALSE;
+}
+
 static BOOL is_allowed_internal_origin(const char *headers, size_t hlen, int bound_port) {
   char ok1[64], ok2[64], ok3[64];
   snprintf(ok1, sizeof(ok1), "http://localhost:%d", bound_port);
@@ -662,84 +719,38 @@ static BOOL is_allowed_internal_origin(const char *headers, size_t hlen, int bou
 
   const char *p = headers;
   const char *end = headers + hlen;
+  BOOL origin_ok = FALSE;
+  BOOL fetch_same_origin = FALSE;
+  BOOL origin_seen = FALSE;
+  BOOL fetch_seen = FALSE;
   while (p < end) {
     const char *eol = memchr(p, '\n', (size_t)(end - p));
     size_t line_len = eol ? (size_t)(eol - p) : (size_t)(end - p);
-    while (line_len > 0 && (p[line_len - 1] == '\r' || p[line_len - 1] == ' ' || p[line_len - 1] == '\t')) {
-      line_len--;
-    }
     if (line_len >= 7 && _strnicmp(p, "Origin:", 7) == 0) {
-      const char *val = p + 7;
-      size_t vlen = line_len - 7;
-      while (vlen > 0 && (*val == ' ' || *val == '\t')) {
-        val++;
-        vlen--;
-      }
-      if ((vlen == strlen(ok1) && _strnicmp(val, ok1, vlen) == 0) ||
-          (vlen == strlen(ok2) && _strnicmp(val, ok2, vlen) == 0) ||
-          (vlen == strlen(ok3) && _strnicmp(val, ok3, vlen) == 0)) {
-        return TRUE;
-      }
-      return FALSE;
-    }
-    if (line_len >= 15 && _strnicmp(p, "Sec-Fetch-Site:", 15) == 0) {
-      const char *val = p + 15;
-      size_t vlen = line_len - 15;
-      while (vlen > 0 && (*val == ' ' || *val == '\t')) {
-        val++;
-        vlen--;
-      }
-      if ((vlen == 10 && _strnicmp(val, "cross-site", 10) == 0) ||
-          (vlen == 9 && _strnicmp(val, "same-site", 9) == 0)) {
+      if (origin_seen) return FALSE;
+      origin_seen = TRUE;
+      const char *value = p + 7;
+      size_t value_len = line_len - 7;
+      trim_http_header_value(&value, &value_len);
+      if (!(http_header_value_equals(value, value_len, ok1) ||
+            http_header_value_equals(value, value_len, ok2) ||
+            http_header_value_equals(value, value_len, ok3))) {
         return FALSE;
       }
+      origin_ok = TRUE;
+    } else if (line_len >= 15 && _strnicmp(p, "Sec-Fetch-Site:", 15) == 0) {
+      if (fetch_seen) return FALSE;
+      fetch_seen = TRUE;
+      const char *value = p + 15;
+      size_t value_len = line_len - 15;
+      trim_http_header_value(&value, &value_len);
+      if (!http_header_value_equals(value, value_len, "same-origin")) return FALSE;
+      fetch_same_origin = TRUE;
     }
     if (!eol) break;
     p = eol + 1;
   }
-  return TRUE;
-}
-
-static BOOL contains_host_127(const char *headers, size_t hlen) {
-  const char *p = headers;
-  const char *end = headers + hlen;
-  while (p < end) {
-    const char *eol = memchr(p, '\n', (size_t)(end - p));
-    size_t line_len = eol ? (size_t)(eol - p) : (size_t)(end - p);
-    if (line_len >= 15 && _strnicmp(p, "Host: 127.0.0.1", 15) == 0) return TRUE;
-    if (!eol) break;
-    p = eol + 1;
-  }
-  return FALSE;
-}
-
-static BOOL is_allowed_host_header(const char *headers, size_t hlen) {
-  const char *p = headers;
-  const char *end = headers + hlen;
-  while (p < end) {
-    const char *eol = memchr(p, '\n', (size_t)(end - p));
-    size_t line_len = eol ? (size_t)(eol - p) : (size_t)(end - p);
-    while (line_len > 0 && (p[line_len - 1] == '\r' || p[line_len - 1] == ' ' || p[line_len - 1] == '\t')) {
-      line_len--;
-    }
-    if (line_len >= 5 && _strnicmp(p, "Host:", 5) == 0) {
-      const char *val = p + 5;
-      size_t vlen = line_len - 5;
-      while (vlen > 0 && (*val == ' ' || *val == '\t')) {
-        val++;
-        vlen--;
-      }
-      if ((vlen >= 9 && _strnicmp(val, "localhost", 9) == 0 && (vlen == 9 || val[9] == ':')) ||
-          (vlen >= 9 && _strnicmp(val, "127.0.0.1", 9) == 0 && (vlen == 9 || val[9] == ':')) ||
-          (vlen >= 5 && _strnicmp(val, "[::1]", 5) == 0 && (vlen == 5 || val[5] == ':'))) {
-        return TRUE;
-      }
-      return FALSE;
-    }
-    if (!eol) break;
-    p = eol + 1;
-  }
-  return TRUE;
+  return origin_ok || fetch_same_origin;
 }
 
 static BOOL has_dangerous_encoded_sequence(const char *raw) {
@@ -783,7 +794,7 @@ static DWORD WINAPI client_worker_thread(LPVOID param) {
     return 0;
   }
 
-  if (!is_allowed_host_header(req, header_len)) {
+  if (!is_allowed_host_header(req, header_len, g_bound_port)) {
     send_json_str(client, 403, "Forbidden", "{\"error\":\"forbidden_host\"}");
     free(req);
     closesocket(client);
@@ -833,7 +844,7 @@ static DWORD WINAPI client_worker_thread(LPVOID param) {
     return 0;
   }
 
-  if (contains_host_127(req, header_len) && strncmp(raw_url, "/__", 3) != 0) {
+  if (contains_host_127(req, header_len, g_bound_port) && strncmp(raw_url, "/__", 3) != 0) {
     char redir_hdr[1536];
     int hlen = snprintf(
         redir_hdr,
@@ -890,7 +901,12 @@ static DWORD WINAPI client_worker_thread(LPVOID param) {
   if (strcmp(raw_url, "/__farolingo_open_external_oauth") == 0 && _stricmp(method, "POST") == 0) {
     char sid[96] = {0};
     extract_query_param(raw_query, "sid", sid, sizeof(sid));
-    if (!sid[0]) strcpy(sid, "default");
+    if (!is_valid_oauth_sid(sid)) {
+      send_json_str(client, 400, "Bad Request", "{\"error\":\"invalid_sid\"}");
+      free(req);
+      closesocket(client);
+      return 0;
+    }
 
     char safe_sid[96] = {0};
     size_t si = 0;
@@ -921,7 +937,12 @@ static DWORD WINAPI client_worker_thread(LPVOID param) {
   if (strcmp(raw_url, "/__farolingo_oauth_bridge") == 0) {
     char sid[96] = {0};
     extract_query_param(raw_query, "sid", sid, sizeof(sid));
-    if (!sid[0]) strcpy(sid, "default");
+    if (!is_valid_oauth_sid(sid)) {
+      send_json_str(client, 403, "Forbidden", "{\"error\":\"invalid_sid\"}");
+      free(req);
+      closesocket(client);
+      return 0;
+    }
 
     if (_stricmp(method, "POST") == 0) {
       store_oauth_bridge_payload(sid, body_ptr, body_len);

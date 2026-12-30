@@ -14,6 +14,12 @@
  */
 
 import { registerOnAG } from '../env.js';
+import { generateUniqueStableId } from './identity.js';
+import {
+  mergeQuarantineRecords,
+  quarantineOrphanCards,
+  quarantineOrphanRevlog,
+} from './state-integrity.js';
 
 const CARD_CONTENT_FIELDS = [
   'title',
@@ -76,14 +82,70 @@ const CARD_FSRS_FIELDS = [
 const TOMBSTONE_RETENTION_MS = 180 * 24 * 60 * 60 * 1000; // 180 dias
 
 function maxNextId(items, currentNext = 1) {
-  let maxVal = Math.max(1, Number(currentNext || 1));
+  const parsedCurrent = Number(currentNext);
+  let maxVal = Number.isSafeInteger(parsedCurrent) && parsedCurrent >= 1 ? parsedCurrent : 1;
   if (Array.isArray(items)) {
-    for (let i = 0; i < items.length; i++) {
-      const candidate = Number(items[i]?.id || 0) + 1;
-      if (candidate > maxVal) maxVal = candidate;
+    for (const item of items) {
+      const id = Number(item?.id);
+      if (!Number.isSafeInteger(id) || id < 0 || id >= Number.MAX_SAFE_INTEGER) continue;
+      maxVal = Math.max(maxVal, id + 1);
     }
   }
   return maxVal;
+}
+
+function stableHash(text = '') {
+  let hash = 2166136261;
+  for (let i = 0; i < text.length; i++) {
+    hash ^= text.charCodeAt(i);
+    hash = Math.imul(hash, 16777619);
+  }
+  return (hash >>> 0).toString(36);
+}
+
+function indexUniqueBy(items, getKey) {
+  const result = new Map();
+  for (const item of items || []) {
+    const key = getKey(item);
+    if (!key) continue;
+    if (result.has(key)) result.set(key, null);
+    else result.set(key, item);
+  }
+  return result;
+}
+
+// Título, slug, caminho e legacyUid são aliases de apresentação/migração, não
+// identidade. Só um UID canônico pode decidir se dois itens são o mesmo item.
+function canonicalItemKey(item) {
+  const uid = item?.uid;
+  return uid === undefined || uid === null || String(uid).trim() === ''
+    ? ''
+    : String(uid);
+}
+
+function trashItemKey(item, fallback = '') {
+  return canonicalItemKey(item) || (item?.trash_id ? `trash:${item.trash_id}` : fallback);
+}
+
+function looksLikeLegacyDeckUid(deck) {
+  const uid = String(deck.uid || '');
+  const slug = String(deck.slug || '');
+  return (
+    !uid ||
+    uid === slug ||
+    /^deck-\d+(?:-\d+)?$/.test(uid) ||
+    /^deck-\d+$/.test(slug)
+  );
+}
+
+function looksLikeLegacyCardUid(card) {
+  const uid = String(card.uid || '');
+  return !uid || uid.includes('::card-') || /^card-\d+(?:-\d+)?$/.test(uid);
+}
+
+function looksLikeLegacyMaterialUid(material) {
+  const uid = String(material.uid || '');
+  return !uid || /^mat-\d+(?:-\d+)?(?:-\d+)?$/.test(uid);
 }
 
 function pruneTimestampMap(mapObj, nowMs = Date.now(), maxEntries = 20000) {
@@ -109,6 +171,8 @@ export function ensureStableSyncIds(state, fallbackNowMs = Date.now()) {
   if (!Array.isArray(state.revlog)) state.revlog = [];
   if (!Array.isArray(state.materials)) state.materials = [];
   if (!Array.isArray(state.materialFolders)) state.materialFolders = [];
+  if (!Array.isArray(state.quarantinedCards)) state.quarantinedCards = [];
+  if (!Array.isArray(state.quarantinedRevlog)) state.quarantinedRevlog = [];
   if (!state.folderMeta || typeof state.folderMeta !== 'object') state.folderMeta = {};
   if (!state.deletedMaterialFolders || typeof state.deletedMaterialFolders !== 'object') {
     state.deletedMaterialFolders = {};
@@ -129,26 +193,67 @@ export function ensureStableSyncIds(state, fallbackNowMs = Date.now()) {
   if (!state.deletedRegistry.cards) state.deletedRegistry.cards = {};
   if (!state.deletedRegistry.materials) state.deletedRegistry.materials = {};
 
-  const deckUidById = {};
+  // Aliases legados são metadata de migração, não fallbacks de mesclagem para
+  // itens novos. Eles permitem reconciliar dispositivos antigos sem UID antes
+  // da escolha canônica por UID.
+  const deckAliasById = {};
+  const deckAliasCounts = new Map();
   for (const d of state.decks) {
-    if (!d.slug) d.slug = `deck-${d.created_at || fallbackNowMs}-${d.id}`;
-    if (!d.uid) d.uid = d.slug;
+    if (!d || typeof d !== 'object') continue;
+    const base = String(d.slug || d.title || '').trim();
+    if (!base) continue;
+    const occurrence = deckAliasCounts.get(base) || 0;
+    deckAliasCounts.set(base, occurrence + 1);
+    const alias = `legacy-deck:${base}:${occurrence}`;
+    if (looksLikeLegacyDeckUid(d) && !d.legacyUid) d.legacyUid = alias;
+    deckAliasById[d.id] = d.legacyUid ? `legacy:${d.legacyUid}` : d.uid ? `uid:${d.uid}` : `id:${d.id}`;
+  }
+
+  const cardAliasCounts = new Map();
+  for (const c of state.cards) {
+    if (!c || typeof c !== 'object' || !looksLikeLegacyCardUid(c)) continue;
+    const deckAlias = deckAliasById[c.deck_id] || `deck-id:${c.deck_id}`;
+    const content = [c.note_id || '', c.front || '', c.back || '', c.card_ord ?? c.cloze_ord ?? 0].join('::');
+    const base = `${deckAlias}::${content}`;
+    const occurrence = cardAliasCounts.get(base) || 0;
+    cardAliasCounts.set(base, occurrence + 1);
+    if (!c.legacyUid) c.legacyUid = `legacy-card:${stableHash(base)}:${occurrence}`;
+  }
+
+  const materialAliasCounts = new Map();
+  for (const m of state.materials) {
+    if (!m || typeof m !== 'object' || !looksLikeLegacyMaterialUid(m)) continue;
+    const base = [m.folder || '', m.title || '', m.kind || ''].join('::');
+    const occurrence = materialAliasCounts.get(base) || 0;
+    materialAliasCounts.set(base, occurrence + 1);
+    if (!m.legacyUid) m.legacyUid = `legacy-material:${stableHash(base)}:${occurrence}`;
+  }
+
+  const deckUidById = {};
+  const usedDeckUids = new Set();
+  const usedDeckSlugs = new Set();
+  for (const d of state.decks) {
+    if (!d || typeof d !== 'object') continue;
+    if (!d.uid || usedDeckUids.has(String(d.uid))) {
+      d.uid = generateUniqueStableId('deck', state.decks.filter((item) => item !== d), 'uid');
+    }
+    if (!d.slug || usedDeckSlugs.has(String(d.slug)) || String(d.slug) === String(d.uid)) {
+      d.slug = generateUniqueStableId('deck', state.decks.filter((item) => item !== d), 'slug');
+    }
+    usedDeckUids.add(String(d.uid));
+    usedDeckSlugs.add(String(d.slug));
     if (!d.updated_at_ms) d.updated_at_ms = Number(d.created_at || 1);
     deckUidById[d.id] = d.uid;
   }
 
   const cardUidById = {};
+  const usedCardUids = new Set();
   for (const c of state.cards) {
-    if (!c.uid) {
-      const dUid = deckUidById[c.deck_id] || `d${c.deck_id}`;
-      const baseText = `${c.front || ''}::${c.back || ''}::${c.cloze_ord || 0}`.slice(0, 100);
-      let hash = 2166136261;
-      for (let i = 0; i < baseText.length; i++) {
-        hash ^= baseText.charCodeAt(i);
-        hash = Math.imul(hash, 16777619);
-      }
-      c.uid = `${dUid}::card-${(hash >>> 0).toString(36)}-${c.id}`;
+    if (!c || typeof c !== 'object') continue;
+    if (!c.uid || usedCardUids.has(String(c.uid))) {
+      c.uid = generateUniqueStableId('card', state.cards.filter((item) => item !== c), 'uid');
     }
+    usedCardUids.add(String(c.uid));
     cardUidById[c.id] = c.uid;
     if (!c.updated_at_ms) {
       c.updated_at_ms = Number(c.last_review_ms || c.created_at_ms || 1);
@@ -164,9 +269,21 @@ export function ensureStableSyncIds(state, fallbackNowMs = Date.now()) {
     }
   }
 
+  const usedMaterialUids = new Set();
   for (const m of state.materials) {
-    if (!m.uid) m.uid = `mat-${m.created_at_ms || fallbackNowMs}-${m.id}`;
+    if (!m || typeof m !== 'object') continue;
+    if (!m.uid || usedMaterialUids.has(String(m.uid))) {
+      m.uid = generateUniqueStableId('material', state.materials.filter((item) => item !== m), 'uid');
+    }
+    usedMaterialUids.add(String(m.uid));
     if (!m.updated_at_ms) m.updated_at_ms = Number(m.created_at_ms || 1);
+  }
+
+  // Pastas vazias são parte do estado canônico, inclusive quando só existem no mapa de datas.
+  if (state.materialFolderCreatedAt && typeof state.materialFolderCreatedAt === 'object') {
+    for (const folder of Object.keys(state.materialFolderCreatedAt)) {
+      if (folder && !state.materialFolders.includes(folder)) state.materialFolders.push(folder);
+    }
   }
 
   for (let i = 0; i < state.revlog.length; i++) {
@@ -181,11 +298,22 @@ export function ensureStableSyncIds(state, fallbackNowMs = Date.now()) {
     }
   }
 
+  // Revisões sem cartão não devem alimentar estatísticas/XP; preservá-las em quarentena,
+  // em vez de manter referências órfãs na coleção ativa.
+  quarantineOrphanRevlog(state);
+
   // Sincroniza itens presentes na Lixeira com o registro compacto de tombstones (`deletedRegistry`),
   // impedindo ressurreição mesmo quando a Lixeira visual é limitada a 500 itens.
+  // Os IDs numéricos continuam sendo usados pelas rotas locais, mas o contador
+  // precisa sempre ficar após o maior ID persistido, inclusive em estados legados.
+  state.nextDeckId = maxNextId(state.decks, state.nextDeckId);
+  state.nextCardId = maxNextId(state.cards, state.nextCardId);
+  state.nextMaterialId = maxNextId(state.materials, state.nextMaterialId);
+  state.nextRevlogId = maxNextId(state.revlog, state.nextRevlogId);
+
   if (state.trash) {
     for (const b of state.trash.decks || []) {
-      const k = b?.deck?.uid || b?.deck?.slug;
+      const k = canonicalItemKey(b?.deck);
       const delMs = Number(b?.deleted_at_ms || 0);
       if (k && delMs > Number(state.deletedRegistry.decks[k] || 0)) {
         state.deletedRegistry.decks[k] = delMs;
@@ -222,6 +350,14 @@ export function mergeAccountStatesBidirectional(local, remote) {
 
   ensureStableSyncIds(local);
   ensureStableSyncIds(remote);
+  local.quarantinedCards = mergeQuarantineRecords(
+    local.quarantinedCards,
+    remote.quarantinedCards,
+  );
+  local.quarantinedRevlog = mergeQuarantineRecords(
+    local.quarantinedRevlog,
+    remote.quarantinedRevlog,
+  );
 
   // 1) Perfil e Preferências (vence o perfil editado mais recentemente + máximo de XP/ofensiva)
   const lp = local.profile || {};
@@ -334,19 +470,18 @@ export function mergeAccountStatesBidirectional(local, remote) {
   }
 
   const mergedDeckTrashMap = new Map();
-  for (const b of [...(lTrash.decks || []), ...(rTrash.decks || [])]) {
+  for (const [index, b] of [...(lTrash.decks || []), ...(rTrash.decks || [])].entries()) {
     if (!b?.deck) continue;
-    const key = b.deck.uid || b.deck.slug || b.trash_id || b.deck.title;
+    const canonicalKey = canonicalItemKey(b.deck);
+    const key = trashItemKey(b.deck, b.trash_id ? `trash:${b.trash_id}` : `unidentified-deck:${index}`);
     const delMs = Number(b.deleted_at_ms || 0);
-    if (key && delMs > Number(mergedDeletedDecks[key] || 0)) {
-      mergedDeletedDecks[key] = delMs;
+    if (canonicalKey && delMs > Number(mergedDeletedDecks[canonicalKey] || 0)) {
+      mergedDeletedDecks[canonicalKey] = delMs;
     }
     if (effectiveTrashEmptiedMs > 0 && delMs <= effectiveTrashEmptiedMs) continue;
     const purgeMs = Math.max(
       Number(purgedLog[`deck:${key}`] || 0),
-      b.deck.slug ? Number(purgedLog[`deck:${b.deck.slug}`] || 0) : 0,
       b.trash_id ? Number(purgedLog[`deck:${b.trash_id}`] || 0) : 0,
-      b.deck.title ? Number(purgedLog[`deck:${b.deck.title}`] || 0) : 0,
     );
     if (purgeMs >= delMs && purgeMs > 0) continue;
     if (Number(restoredLog[`deck:${key}`] || 0) > delMs) continue;
@@ -357,18 +492,17 @@ export function mergeAccountStatesBidirectional(local, remote) {
   }
 
   const mergedCardTrashMap = new Map();
-  for (const c of [...(lTrash.cards || []), ...(rTrash.cards || [])]) {
+  for (const [index, c] of [...(lTrash.cards || []), ...(rTrash.cards || [])].entries()) {
     if (!c) continue;
-    const key = c.uid || `${c.original_deck_title || ''}::${c.front || ''}`;
-    const sigKey = `${c.original_deck_title || ''}::${c.front || ''}`;
+    const canonicalKey = canonicalItemKey(c);
+    const key = trashItemKey(c, c.trash_card_id ? `trash:${c.trash_card_id}` : `unidentified-card:${index}`);
     const delMs = Number(c.deleted_at_ms || 0);
-    if (key && delMs > Number(mergedDeletedCards[key] || 0)) {
-      mergedDeletedCards[key] = delMs;
+    if (canonicalKey && delMs > Number(mergedDeletedCards[canonicalKey] || 0)) {
+      mergedDeletedCards[canonicalKey] = delMs;
     }
     if (effectiveTrashEmptiedMs > 0 && delMs <= effectiveTrashEmptiedMs) continue;
     const purgeMs = Math.max(
       Number(purgedLog[`card:${key}`] || 0),
-      Number(purgedLog[`card:${sigKey}`] || 0),
       c.trash_card_id ? Number(purgedLog[`card:${c.trash_card_id}`] || 0) : 0,
     );
     if (purgeMs >= delMs && purgeMs > 0) continue;
@@ -380,18 +514,17 @@ export function mergeAccountStatesBidirectional(local, remote) {
   }
 
   const mergedMatTrashMap = new Map();
-  for (const m of [...(lTrash.materials || []), ...(rTrash.materials || [])]) {
+  for (const [index, m] of [...(lTrash.materials || []), ...(rTrash.materials || [])].entries()) {
     if (!m) continue;
-    const key = m.uid || `${m.folder || ''}::${m.title || ''}`;
-    const sigKey = `${m.folder || ''}::${m.title || ''}`;
+    const canonicalKey = canonicalItemKey(m);
+    const key = trashItemKey(m, m.trash_material_id ? `trash:${m.trash_material_id}` : `unidentified-material:${index}`);
     const delMs = Number(m.deleted_at_ms || 0);
-    if (key && delMs > Number(mergedDeletedMaterials[key] || 0)) {
-      mergedDeletedMaterials[key] = delMs;
+    if (canonicalKey && delMs > Number(mergedDeletedMaterials[canonicalKey] || 0)) {
+      mergedDeletedMaterials[canonicalKey] = delMs;
     }
     if (effectiveTrashEmptiedMs > 0 && delMs <= effectiveTrashEmptiedMs) continue;
     const purgeMs = Math.max(
       Number(purgedLog[`mat:${key}`] || 0),
-      Number(purgedLog[`mat:${sigKey}`] || 0),
       m.trash_material_id ? Number(purgedLog[`mat:${m.trash_material_id}`] || 0) : 0,
     );
     if (purgeMs >= delMs && purgeMs > 0) continue;
@@ -423,31 +556,21 @@ export function mergeAccountStatesBidirectional(local, remote) {
 
   // Helper: verifica se um baralho foi apagado/expurgado mais recentemente do que sua última edição
   function isDeckTrashed(deck) {
-    const key = deck.uid || deck.slug || deck.title;
+    const key = canonicalItemKey(deck);
+    // Sem UID não há como afirmar que um registro de lixeira pertence a este
+    // baralho. Preservamos o item em vez de apagar por título/slug ambíguo.
+    if (!key) return false;
     const deckTs = Number(deck.updated_at_ms || deck.created_at || 0);
-    const purgeMs = Math.max(
-      Number(purgedLog[`deck:${key}`] || 0),
-      deck.slug ? Number(purgedLog[`deck:${deck.slug}`] || 0) : 0,
-      !deck.uid && deck.title ? Number(purgedLog[`deck:${deck.title}`] || 0) : 0,
-    );
+    const purgeMs = Number(purgedLog[`deck:${key}`] || 0);
     const restMs = Number(restoredLog[`deck:${key}`] || 0);
     if (purgeMs > 0 && purgeMs >= deckTs && purgeMs >= restMs) {
       return true;
     }
-    const regDelMs = Math.max(
-      Number(local.deletedRegistry.decks[key] || 0),
-      deck.slug ? Number(local.deletedRegistry.decks[deck.slug] || 0) : 0,
-    );
+    const regDelMs = Number(local.deletedRegistry.decks[key] || 0);
     if (regDelMs > 0 && regDelMs >= deckTs && regDelMs > restMs) {
       return true;
     }
-    const trashed =
-      mergedDeckTrashMap.get(key) ||
-      Array.from(mergedDeckTrashMap.values()).find(
-        (b) =>
-          (deck.slug && b.deck?.slug === deck.slug) ||
-          (b.deck?.title === deck.title && !deck.uid),
-      );
+    const trashed = mergedDeckTrashMap.get(key);
     if (!trashed) return false;
     return Number(trashed.deleted_at_ms || 0) >= deckTs && Number(trashed.deleted_at_ms || 0) > restMs;
   }
@@ -469,15 +592,17 @@ export function mergeAccountStatesBidirectional(local, remote) {
 
   // 3) Baralhos (suporta renomear baralho, mover para pasta/subpasta e atualizar ícone/modo prova)
   const remoteDeckIdToLocalId = {};
+  const localDeckByUid = indexUniqueBy(local.decks, (d) => d?.uid);
   for (const rd of remote.decks || []) {
     if (isDeckTrashed(rd)) continue;
-    const found =
-      local.decks.find((ld) => (rd.uid && ld.uid === rd.uid) || (rd.slug && ld.slug === rd.slug)) ||
-      local.decks.find((ld) => ld.title === rd.title);
+    // UID imutável é a única chave de mesclagem normal. Aliases legados ficam
+    // fora desta etapa: título/slug/alias podem pertencer a itens distintos.
+    const found = rd.uid ? localDeckByUid.get(rd.uid) : null;
 
     if (found) {
       remoteDeckIdToLocalId[rd.id] = found.id;
       found.uid = found.uid || rd.uid || found.slug;
+      if (rd.legacyUid && !found.legacyUid) found.legacyUid = rd.legacyUid;
       found.crowns = Math.max(Number(found.crowns || 0), Number(rd.crowns || 0));
       if (Number(rd.updated_at_ms || 0) > Number(found.updated_at_ms || 0)) {
         found.title = rd.title;
@@ -497,27 +622,20 @@ export function mergeAccountStatesBidirectional(local, remote) {
   }
 
   // 4) Cartões (suporta editar frente/verso/tags/suspensão, progresso FSRS e exclusão)
-  function isCardTrashed(card, deckTitle = '') {
+  function isCardTrashed(card) {
+    const key = canonicalItemKey(card);
+    if (!key) return false;
     const cardTs = Number(card.updated_at_ms || 0);
-    const sigKey = `${deckTitle}::${card.front || ''}`;
-    const purgeMs = Math.max(
-      card.uid ? Number(purgedLog[`card:${card.uid}`] || 0) : 0,
-      !card.uid ? Number(purgedLog[`card:${sigKey}`] || 0) : 0,
-    );
-    const restMs = Math.max(
-      card.uid ? Number(restoredLog[`card:${card.uid}`] || 0) : 0,
-      Number(restoredLog[`card:${sigKey}`] || 0),
-    );
+    const purgeMs = Number(purgedLog[`card:${key}`] || 0);
+    const restMs = Number(restoredLog[`card:${key}`] || 0);
     if (purgeMs > 0 && purgeMs >= cardTs && purgeMs >= restMs) {
       return true;
     }
-    const regDelMs = card.uid ? Number(local.deletedRegistry.cards[card.uid] || 0) : 0;
+    const regDelMs = Number(local.deletedRegistry.cards[key] || 0);
     if (regDelMs > 0 && regDelMs >= cardTs && regDelMs > restMs) {
       return true;
     }
-    const byUid = card.uid ? mergedCardTrashMap.get(card.uid) : null;
-    const bySig = !card.uid ? mergedCardTrashMap.get(sigKey) : null;
-    const trashed = byUid || bySig;
+    const trashed = mergedCardTrashMap.get(key);
     if (!trashed) return false;
     return Number(trashed.deleted_at_ms || 0) >= cardTs && Number(trashed.deleted_at_ms || 0) > restMs;
   }
@@ -528,39 +646,36 @@ export function mergeAccountStatesBidirectional(local, remote) {
   local.nextCardId = maxNextId(local.cards, local.nextCardId);
 
   // Índice O(1) por `uid` para evitar O(N^2) em baralhos grandes e nunca colapsar cartões com UIDs distintos
-  const localCardByUid = new Map();
+  const localCardByUid = indexUniqueBy(local.cards, (c) => c?.uid);
   const localCardById = new Map();
   for (const lc of local.cards) {
-    if (lc.uid) localCardByUid.set(lc.uid, lc);
     localCardById.set(lc.id, lc);
   }
 
   const remoteCardIdToLocalId = {};
   for (const rc of remote.cards || []) {
     const mappedDeckId = remoteDeckIdToLocalId[rc.deck_id];
-    if (!mappedDeckId) continue;
+    if (!mappedDeckId) {
+      // Não descarte dados remotos: preserve o registro em quarentena para
+      // revisão/migração explícita em vez de apagar silenciosamente o cartão.
+      local.quarantinedCards = mergeQuarantineRecords(local.quarantinedCards, [
+        {
+          ...rc,
+          quarantineReason: 'deck_not_found',
+          quarantinedAtMs: Date.now(),
+        },
+      ]);
+      continue;
+    }
     const dTitle = localDeckTitleById[mappedDeckId] || '';
     if (isCardTrashed(rc, dTitle)) continue;
 
-    // Se ambos possuem `uid`, compara EXCLUSIVAMENTE por `uid` (evita colapsar irmãos Cloze ou frentes iguais)
-    const found = rc.uid
-      ? localCardByUid.get(rc.uid) ||
-        local.cards.find(
-          (lc) =>
-            !lc.uid &&
-            lc.deck_id === mappedDeckId &&
-            lc.front === rc.front &&
-            (lc.back || '') === (rc.back || ''),
-        )
-      : local.cards.find(
-          (lc) =>
-            lc.deck_id === mappedDeckId &&
-            lc.front === rc.front &&
-            (lc.back || '') === (rc.back || ''),
-        );
+    // Cartões usam somente UID canônico; alias nunca decide identidade.
+    const found = rc.uid ? localCardByUid.get(rc.uid) : null;
 
     if (found) {
       remoteCardIdToLocalId[rc.id] = found.id;
+      if (rc.legacyUid && !found.legacyUid) found.legacyUid = rc.legacyUid;
       if (!found.uid && rc.uid) {
         found.uid = rc.uid;
         localCardByUid.set(found.uid, found);
@@ -602,26 +717,19 @@ export function mergeAccountStatesBidirectional(local, remote) {
 
   // 5) Materiais (HTMLs, PDFs, anotações e imagens) e Pastas
   function isMaterialTrashed(mat) {
+    const key = canonicalItemKey(mat);
+    if (!key) return false;
     const matTs = Number(mat.updated_at_ms || 0);
-    const sigKey = `${mat.folder || ''}::${mat.title || ''}`;
-    const purgeMs = Math.max(
-      mat.uid ? Number(purgedLog[`mat:${mat.uid}`] || 0) : 0,
-      !mat.uid ? Number(purgedLog[`mat:${sigKey}`] || 0) : 0,
-    );
-    const restMs = Math.max(
-      mat.uid ? Number(restoredLog[`mat:${mat.uid}`] || 0) : 0,
-      Number(restoredLog[`mat:${sigKey}`] || 0),
-    );
+    const purgeMs = Number(purgedLog[`mat:${key}`] || 0);
+    const restMs = Number(restoredLog[`mat:${key}`] || 0);
     if (purgeMs > 0 && purgeMs >= matTs && purgeMs >= restMs) {
       return true;
     }
-    const regDelMs = mat.uid ? Number(local.deletedRegistry.materials[mat.uid] || 0) : 0;
+    const regDelMs = Number(local.deletedRegistry.materials[key] || 0);
     if (regDelMs > 0 && regDelMs >= matTs && regDelMs > restMs) {
       return true;
     }
-    const trashed =
-      (mat.uid ? mergedMatTrashMap.get(mat.uid) : null) ||
-      (!mat.uid ? mergedMatTrashMap.get(sigKey) : null);
+    const trashed = mergedMatTrashMap.get(key);
     if (!trashed) return false;
     return Number(trashed.deleted_at_ms || 0) >= matTs && Number(trashed.deleted_at_ms || 0) > restMs;
   }
@@ -629,19 +737,14 @@ export function mergeAccountStatesBidirectional(local, remote) {
   local.materials = (local.materials || []).filter((m) => !isMaterialTrashed(m));
   local.nextMaterialId = maxNextId(local.materials, local.nextMaterialId);
 
+  const localMaterialByUid = indexUniqueBy(local.materials, (m) => m?.uid);
   for (const rm of remote.materials || []) {
     if (isMaterialTrashed(rm)) continue;
-    const foundMat =
-      (rm.uid ? local.materials.find((lm) => lm.uid === rm.uid) : null) ||
-      local.materials.find(
-        (lm) =>
-          lm.title === rm.title &&
-          (lm.folder || '') === (rm.folder || '') &&
-          lm.kind === rm.kind,
-      );
+    const foundMat = rm.uid ? localMaterialByUid.get(rm.uid) : null;
 
     if (foundMat) {
       foundMat.uid = foundMat.uid || rm.uid;
+      if (rm.legacyUid && !foundMat.legacyUid) foundMat.legacyUid = rm.legacyUid;
       if (Number(rm.updated_at_ms || 0) > Number(foundMat.updated_at_ms || 0)) {
         const preservedBase64 =
           rm.omittedLargeBinary && foundMat.dataBase64 ? foundMat.dataBase64 : rm.dataBase64;
@@ -695,7 +798,9 @@ export function mergeAccountStatesBidirectional(local, remote) {
   const allMatFolders = new Set([
     ...(local.materialFolders || []),
     ...(remote.materialFolders || []),
+    ...Object.keys(createdFolders),
     ...local.materials.map((m) => m.folder).filter(Boolean),
+    ...(remote.materials || []).map((m) => m.folder).filter(Boolean),
   ]);
   local.materialFolders = Array.from(allMatFolders).filter((f) => {
     const delTs = Number(deletedFolders[f] || 0);
@@ -722,15 +827,42 @@ export function mergeAccountStatesBidirectional(local, remote) {
     seenLegacyRevSigs.add(`${r.card_id}:${r.reviewed_at_ms}`);
   }
   for (const r of remote.revlog || []) {
-    const localByUid = r.card_uid ? localCardByUid.get(r.card_uid) : null;
-    const mappedCardId = localByUid?.id || remoteCardIdToLocalId[r.card_id] || r.card_id;
-    const remoteOrigSig = `${r.card_id}:${r.reviewed_at_ms}`;
+    const hasUidRef = Boolean(r?.card_uid);
+    const hasIdRef = r?.card_id !== undefined && r?.card_id !== null;
+    const byUid = hasUidRef ? localCardByUid.get(String(r.card_uid)) : null;
+    const mappedRemoteId = hasIdRef ? remoteCardIdToLocalId[r.card_id] : undefined;
+    const byMappedId = mappedRemoteId !== undefined ? localCardById.get(mappedRemoteId) : null;
+    let targetCard = null;
+    let quarantineReason = '';
+    if (!r || typeof r !== 'object') {
+      quarantineReason = 'malformed_review';
+    } else if (!hasUidRef && !hasIdRef) {
+      quarantineReason = 'missing_card_reference';
+    } else if (hasUidRef && !byUid) {
+      quarantineReason = 'card_uid_not_found';
+    } else if (!hasUidRef && !byMappedId) {
+      quarantineReason = 'card_id_not_found';
+    } else if (hasUidRef && hasIdRef && mappedRemoteId !== undefined && byMappedId?.id !== byUid?.id) {
+      quarantineReason = 'conflicting_card_references';
+    } else {
+      targetCard = byUid || byMappedId;
+    }
+    if (quarantineReason || !targetCard) {
+      local.quarantinedRevlog = mergeQuarantineRecords(local.quarantinedRevlog, [
+        {
+          ...(r && typeof r === 'object' ? r : { value: r ?? null }),
+          quarantineReason: quarantineReason || 'card_not_found',
+          quarantinedAtMs: Date.now(),
+        },
+      ]);
+      continue;
+    }
+    const mappedCardId = targetCard.id;
     const sig = `${mappedCardId}:${r.reviewed_at_ms}`;
     if (
       (r.rev_uid && (seenRevUids.has(r.rev_uid) || deletedRevlogSigs[r.rev_uid])) ||
       seenLegacyRevSigs.has(sig) ||
-      deletedRevlogSigs[sig] ||
-      deletedRevlogSigs[remoteOrigSig]
+      deletedRevlogSigs[sig]
     ) {
       continue;
     }
@@ -739,7 +871,7 @@ export function mergeAccountStatesBidirectional(local, remote) {
     local.revlog.push({
       ...r,
       card_id: mappedCardId,
-      card_uid: r.card_uid || localCardById.get(mappedCardId)?.uid || undefined,
+      card_uid: targetCard.uid || r.card_uid || undefined,
     });
   }
   const effectiveXpResetMs = Math.max(lpUndoTs, rpUndoTs);
@@ -824,6 +956,14 @@ export function mergeAccountStatesBidirectional(local, remote) {
       local.vacation = remote.vacation;
     }
   }
+
+  // A normalização final também resolve colisões de UID/slug introduzidas pela
+  // união de dois estados e preserva órfãos em quarentena, sem perda silenciosa.
+  quarantineOrphanCards(local);
+  ensureStableSyncIds(local);
+  quarantineOrphanRevlog(local);
+  local.quarantinedCards = mergeQuarantineRecords(local.quarantinedCards, remote.quarantinedCards);
+  local.quarantinedRevlog = mergeQuarantineRecords(local.quarantinedRevlog, remote.quarantinedRevlog);
 
   local.lastModifiedMs = Math.max(
     Number(local.lastModifiedMs || 0),

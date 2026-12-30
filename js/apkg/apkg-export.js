@@ -1,4 +1,5 @@
 import { getJSZip, registerOnAG } from '../env.js';
+import { generateStableId } from '../core/identity.js';
 import { FIELD_SEPARATOR, getSqlEngine, stripHtml } from './apkg-utils.js';
 
 function dataUriToBytes(dataUri = '') {
@@ -335,8 +336,9 @@ async function exportDeckToApkgInBrowser(deck, cards = [], subdecks = []) {
     let cardSeqIdx = 0;
 
     for (const grp of noteGroups) {
-      const nid = nowMs + 1000 + noteIdx++;
-      const guid = `ag${nid.toString(36)}`;
+      const nid = noteIdx + 1;
+      noteIdx += 1;
+      const guid = generateStableId('anki');
       const groupCards = grp.cards;
 
       const isClozeGroup = groupCards.some((c) =>
@@ -441,7 +443,8 @@ async function exportDeckToApkgInBrowser(deck, cards = [], subdecks = []) {
 
       const usedOrds = new Set();
       groupCards.forEach((c, localIdx) => {
-        const cid = nowMs + 50000 + cardSeqIdx++;
+        const cid = cardSeqIdx + 1;
+        cardSeqIdx += 1;
         const cardDid = c._deckTitle ? ensureAnkiDeckPath(c._deckTitle) : rootDeckId;
 
         let cardOrd = 0;

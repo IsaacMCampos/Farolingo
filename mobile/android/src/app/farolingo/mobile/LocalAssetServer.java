@@ -52,17 +52,28 @@ public final class LocalAssetServer {
         return boundPort;
     }
 
+    static boolean isValidOAuthSid(String sid) {
+        if (sid == null || !sid.startsWith("sid-") || sid.length() < 24 || sid.length() > 80) {
+            return false;
+        }
+        if (sid.equals("sid-latest") || sid.equals("sid-default")) return false;
+        for (int i = 4; i < sid.length(); i++) {
+            char c = sid.charAt(i);
+            boolean asciiAlphaNumeric = (c >= 'a' && c <= 'z') ||
+                (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9');
+            if (!asciiAlphaNumeric && c != '-') return false;
+        }
+        return true;
+    }
+
     public void putOAuthResult(String sid, String jsonPayload) {
-        if (sid != null && jsonPayload != null) {
+        if (isValidOAuthSid(sid) && jsonPayload != null) {
             oauthResultsBySid.put(sid, jsonPayload);
-            if (!sid.equals("latest")) {
-                oauthResultsBySid.put("latest", jsonPayload);
-            }
         }
     }
 
     public String consumeOAuthResult(String sid) {
-        if (sid == null || sid.isEmpty()) return null;
+        if (!isValidOAuthSid(sid)) return null;
         return oauthResultsBySid.remove(sid);
     }
 
@@ -180,20 +191,32 @@ public final class LocalAssetServer {
         return "";
     }
 
+    private boolean isLoopbackAuthority(String hostHeader) {
+        if (hostHeader == null) return false;
+        String norm = hostHeader.trim().toLowerCase(Locale.ROOT);
+        return norm.equals("localhost:" + boundPort)
+                || norm.equals("127.0.0.1:" + boundPort)
+                || norm.equals("[::1]:" + boundPort);
+    }
+
+    private boolean isAllowedHostHeader(String hostHeader) {
+        /* Host é obrigatório em HTTP/1.1 e deve apontar para a porta realmente vinculada. */
+        return isLoopbackAuthority(hostHeader);
+    }
+
     private boolean isAllowedInternalOrigin(String originHeader, String secFetchSite) {
-        if (secFetchSite != null) {
-            String sfs = secFetchSite.trim().toLowerCase(Locale.ROOT);
-            if (sfs.equals("cross-site") || sfs.equals("same-site")) {
-                return false;
-            }
-        }
-        if (originHeader == null || originHeader.trim().isEmpty()) {
-            return true;
-        }
-        String norm = originHeader.trim().toLowerCase(Locale.ROOT);
-        return norm.equals("http://localhost:" + boundPort)
-                || norm.equals("http://127.0.0.1:" + boundPort)
-                || norm.equals("http://[::1]:" + boundPort);
+        String origin = originHeader == null ? null : originHeader.trim().toLowerCase(Locale.ROOT);
+        String fetchSite = secFetchSite == null ? null : secFetchSite.trim().toLowerCase(Locale.ROOT);
+        boolean localOrigin = origin != null && (
+                origin.equals("http://localhost:" + boundPort)
+                        || origin.equals("http://127.0.0.1:" + boundPort)
+                        || origin.equals("http://[::1]:" + boundPort));
+        boolean sameOriginFetch = "same-origin".equals(fetchSite);
+        /* Se um sinal existe, ele não pode contradizer o outro. */
+        if (origin != null && !localOrigin) return false;
+        if (fetchSite != null && !sameOriginFetch) return false;
+        /* Sem nenhum dos dois sinais, não há prova de same-origin. */
+        return localOrigin || sameOriginFetch;
     }
 
     private void handleClient(Socket client) {
@@ -206,22 +229,43 @@ public final class LocalAssetServer {
             if (requestLine == null || requestLine.isEmpty()) return;
 
             long contentLength = 0;
+            String hostHeader = null;
             String originHeader = null;
             String secFetchSite = null;
+            boolean hostSeen = false;
+            boolean originSeen = false;
+            boolean fetchSeen = false;
+            boolean duplicateHost = false;
+            boolean duplicateOriginMetadata = false;
+            boolean invalidContentLength = false;
+            boolean contentLengthSeen = false;
             String hdr;
             while ((hdr = readAsciiLine(in)) != null && !hdr.isEmpty()) {
                 int colon = hdr.indexOf(':');
                 if (colon > 0) {
-                    String hName = hdr.substring(0, colon).trim().toLowerCase(Locale.ROOT);
+                    String rawName = hdr.substring(0, colon);
+                    String hName = rawName.trim().toLowerCase(Locale.ROOT);
                     String hVal = hdr.substring(colon + 1).trim();
-                    if (hName.equals("content-length")) {
-                        try {
-                            contentLength = Long.parseLong(hVal);
-                        } catch (NumberFormatException ignored) {}
+                    if (hName.equals("host")) {
+                        if (hostSeen) duplicateHost = true;
+                        hostSeen = true;
+                        hostHeader = hVal;
                     } else if (hName.equals("origin")) {
+                        if (originSeen) duplicateOriginMetadata = true;
+                        originSeen = true;
                         originHeader = hVal;
                     } else if (hName.equals("sec-fetch-site")) {
+                        if (fetchSeen) duplicateOriginMetadata = true;
+                        fetchSeen = true;
                         secFetchSite = hVal;
+                    } else if (hName.equals("content-length")) {
+                        if (contentLengthSeen) invalidContentLength = true;
+                        contentLengthSeen = true;
+                        try {
+                            contentLength = Long.parseLong(hVal);
+                        } catch (NumberFormatException ignored) {
+                            invalidContentLength = true;
+                        }
                     }
                 }
             }
@@ -231,6 +275,15 @@ public final class LocalAssetServer {
             String method = parts[0].toUpperCase(Locale.ROOT);
             String fullTarget = parts[1];
             boolean headOnly = method.equals("HEAD");
+
+            if (!hostSeen || duplicateHost || !isAllowedHostHeader(hostHeader)) {
+                sendResponse(out, 403, "Forbidden", "application/json; charset=utf-8", "{\"error\":\"forbidden_host\"}".getBytes(StandardCharsets.UTF_8), headOnly);
+                return;
+            }
+            if (duplicateOriginMetadata || invalidContentLength) {
+                sendResponse(out, 400, "Bad Request", "application/json; charset=utf-8", "{\"error\":\"ambiguous_headers\"}".getBytes(StandardCharsets.UTF_8), headOnly);
+                return;
+            }
 
             if (method.equals("OPTIONS")) {
                 if (!isAllowedInternalOrigin(originHeader, secFetchSite)) {
@@ -316,21 +369,22 @@ public final class LocalAssetServer {
             // Ponte local segura para conclusão do Login com Google via navegador oficial do Android
             if (decoded.equals("/__farolingo_oauth_bridge")) {
                 String sid = extractQueryParam(rawQuery, "sid");
-                if (sid.isEmpty()) sid = "default";
+                if (!isValidOAuthSid(sid)) {
+                    byte[] invalidJson = "{\"error\":\"invalid_sid\"}".getBytes(StandardCharsets.UTF_8);
+                    sendResponse(out, 403, "Forbidden", "application/json; charset=utf-8", invalidJson, false);
+                    return;
+                }
 
                 if (method.equals("POST")) {
                     byte[] bodyBytes = readRequestBodyExact(in, contentLength, 262144);
                     String bodyStr = new String(bodyBytes, StandardCharsets.UTF_8);
-                    oauthResultsBySid.put(sid, bodyStr);
-                    if (!sid.equals("latest")) {
-                        oauthResultsBySid.put("latest", bodyStr);
-                    }
+                    putOAuthResult(sid, bodyStr);
                     byte[] okJson = "{\"ok\":true}".getBytes(StandardCharsets.UTF_8);
                     sendResponse(out, 200, "OK", "application/json; charset=utf-8", okJson, false);
                     return;
                 }
 
-                String found = oauthResultsBySid.remove(sid);
+                String found = consumeOAuthResult(sid);
                 if (found != null) {
                     sendResponse(out, 200, "OK", "application/json; charset=utf-8", found.getBytes(StandardCharsets.UTF_8), headOnly);
                 } else {

@@ -59,8 +59,21 @@ export function resolveDecksForExamPlan(plan, decks = []) {
 export function parseLocalIsoDateMs(isoDate) {
   const m = /^(\d{4})-(\d{2})-(\d{2})$/.exec(String(isoDate || '').trim());
   if (!m) return null;
-  const dt = new Date(Number(m[1]), Number(m[2]) - 1, Number(m[3]), 23, 59, 59, 999);
-  return Number.isNaN(dt.getTime()) ? null : dt.getTime();
+  const year = Number(m[1]);
+  const month = Number(m[2]);
+  const day = Number(m[3]);
+  // O construtor do Date normaliza dias inexistentes (31 de fevereiro, por
+  // exemplo). Comparar os componentes impede essa normalização silenciosa.
+  const dt = new Date(year, month - 1, day, 23, 59, 59, 999);
+  if (
+    Number.isNaN(dt.getTime()) ||
+    dt.getFullYear() !== year ||
+    dt.getMonth() !== month - 1 ||
+    dt.getDate() !== day
+  ) {
+    return null;
+  }
+  return dt.getTime();
 }
 
 /**
@@ -71,6 +84,9 @@ export function parseLocalIsoDateMs(isoDate) {
  *   - status claro: 'on_track' (Em dia), 'tight' (Ritmo puxado), 'behind' (Atrasado), 'done' (Pronto)
  */
 export function evaluateExamPlan(plan, cards = [], decks = [], nowMs = Date.now()) {
+  if (typeof nowMs !== 'number' || !Number.isFinite(nowMs)) {
+    throw new RangeError('Timestamp do plano de prova inválido.');
+  }
   if (!plan?.examDateIso) return null;
   const examEndMs = parseLocalIsoDateMs(plan.examDateIso);
   if (!examEndMs) return null;

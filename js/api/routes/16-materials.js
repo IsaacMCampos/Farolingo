@@ -9,6 +9,7 @@ import {
   extractMaterialPreviewSnippet,
   normalizeMaterialFolderPath,
 } from '../../core/materials-tree.js';
+import { generateUniqueStableId } from '../../core/identity.js';
 import { getTrashSummary, moveMaterialsToTrash } from '../../core/trash-bin.js';
 import { addRoute } from '../router.js';
 import { jsonResponse, saveStateAsync } from '../storage.js';
@@ -92,7 +93,7 @@ addRoute(
       const id = state.nextMaterialId++;
       const record = {
         id,
-        uid: `mat-${nowMs}-${id}-${idx}`,
+        uid: generateUniqueStableId('mat', state.materials, 'uid'),
         title,
         folder,
         kind,

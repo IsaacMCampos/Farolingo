@@ -15,6 +15,7 @@
  */
 
 import { registerOnAG } from '../env.js';
+import { generateStableId } from '../core/identity.js';
 import {
   normalizeAccountEmail,
   unifyAndRestoreAccountStorage,
@@ -36,19 +37,7 @@ const LOCAL_USER_OBJ = {
 };
 
 function generateCryptographicOAuthSid() {
-  try {
-    if (typeof crypto !== 'undefined' && crypto.getRandomValues) {
-      const b = new Uint8Array(24);
-      crypto.getRandomValues(b);
-      return (
-        'sid-' +
-        Array.from(b)
-          .map((x) => x.toString(16).padStart(2, '0'))
-          .join('')
-      );
-    }
-  } catch {}
-  return `sid-${Date.now().toString(36)}-${Math.random().toString(36).slice(2)}${Math.random().toString(36).slice(2)}`;
+  return generateStableId('sid');
 }
 
 function isDesktopLocalhost() {

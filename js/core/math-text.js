@@ -53,9 +53,9 @@ function stripHtmlKeepMath(str = '') {
     .replace(/<\/(p|div|li|tr|h[1-6]|dt|dd|blockquote)>/gi, ' ')
     .replace(/<\/?[a-zA-Z][^>]*>/g, '')
     .replace(/&nbsp;/gi, ' ')
+    // `<` e `>` codificados permanecem codificados. Decodificá-los depois de
+    // remover tags pode recriar uma tag ativa quando o resultado for reinserido em HTML.
     .replace(/&amp;/gi, '&')
-    .replace(/&lt;/gi, '<')
-    .replace(/&gt;/gi, '>')
     .replace(/&quot;/gi, '"')
     .replace(/&#39;/g, "'")
     .replace(/\*\*(.+?)\*\*/g, '$1')

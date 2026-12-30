@@ -77,12 +77,12 @@ const SAMPLE_HIERARCHY_JSON = JSON.stringify(
 function buildPreviewVisualTree(parsedDecks = []) {
   const rootMap = new Map();
 
-  function ensureNode(map, name, fullPath, depth) {
-    const key = name.toLowerCase();
+  function ensureNode(map, name, fullPath, depth, key) {
     if (!map.has(key)) {
       map.set(key, {
         name,
         fullPath,
+        nodeKey: key,
         depth,
         ownCards: 0,
         totalCards: 0,
@@ -92,7 +92,7 @@ function buildPreviewVisualTree(parsedDecks = []) {
     return map.get(key);
   }
 
-  for (const d of parsedDecks) {
+  for (const [deckIndex, d] of parsedDecks.entries()) {
     const parts = String(d.path || '')
       .split('::')
       .map((s) => s.trim())
@@ -102,13 +102,14 @@ function buildPreviewVisualTree(parsedDecks = []) {
     let last = null;
     parts.forEach((seg, idx) => {
       curPath = curPath ? `${curPath}::${seg}` : seg;
-      last = ensureNode(curMap, seg, curPath, idx);
+      const isLeaf = idx === parts.length - 1;
+      const deckKey = d.uid || d.legacyDeckId || `deck-${deckIndex}`;
+      const key = isLeaf ? `deck:${deckKey}:${curPath}` : `folder:${seg}`;
+      last = ensureNode(curMap, seg, curPath, idx, key);
       last.totalCards += d.cards.length;
+      if (isLeaf) last.ownCards += d.cards.length;
       curMap = last.childrenMap;
     });
-    if (last) {
-      last.ownCards += d.cards.length;
-    }
   }
 
   function finalize(node) {
@@ -120,6 +121,7 @@ function buildPreviewVisualTree(parsedDecks = []) {
     return {
       name: node.name,
       fullPath: node.fullPath,
+      nodeKey: node.nodeKey,
       depth: node.depth,
       ownCards: node.ownCards,
       totalCards: node.totalCards,
@@ -138,7 +140,7 @@ function buildPreviewVisualTree(parsedDecks = []) {
 function renderPreviewTreeNodes(nodes = []) {
   return nodes.map(
     (node) => jsx`<div
-      key=${node.fullPath}
+      key=${node.nodeKey || node.fullPath}
       style=${{ marginLeft: node.depth > 0 ? `${Math.min(node.depth * 18, 90)}px` : '0px' }}
       className="space-y-1">
       <div className="flex items-center justify-between gap-2 px-3 py-1.5 rounded-xl bg-white border border-slate-200 text-xs">
@@ -186,6 +188,7 @@ function JsonDeckImportModal({ initialRootPrefix = '', onClose, onImported }) {
     return parseHierarchicalDecksJson(rawJson, {
       rootPrefix,
       fallbackDeckTitle: fallbackTitle,
+      validateReferences: true,
     });
   }, [rawJson, rootPrefix, fallbackTitle]);
 
@@ -246,18 +249,22 @@ function JsonDeckImportModal({ initialRootPrefix = '', onClose, onImported }) {
           const subParsed = parseHierarchicalDecksJson(text, {
             rootPrefix: zipFolderPrefix,
             fallbackDeckTitle: leafFile,
+            validateReferences: true,
           });
-          if (subParsed.ok) {
-            combinedDecks.push(
-              ...subParsed.decks.map((d) => ({
-                title: joinDeckHierarchyPaths('', d.path),
-                description: d.description,
-                icon: d.icon,
-                color: d.color,
-                cards: d.cards,
-              })),
-            );
+          if (!subParsed.ok) {
+            throw new Error(`${relPath}: ${subParsed.error || 'JSON inválido.'}`);
           }
+          combinedDecks.push(
+            ...subParsed.decks.map((d) => ({
+              title: joinDeckHierarchyPaths('', d.path),
+              ...(d.uid ? { uid: d.uid } : {}),
+              ...(d.legacyDeckId ? { legacyDeckId: d.legacyDeckId } : {}),
+              description: d.description,
+              icon: d.icon,
+              color: d.color,
+              cards: d.cards,
+            })),
+          );
         }
         if (combinedDecks.length === 0) {
           throw new Error('Nenhum arquivo .json válido foi encontrado dentro do .zip.');
