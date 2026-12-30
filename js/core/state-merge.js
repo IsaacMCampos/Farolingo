@@ -279,10 +279,19 @@ export function ensureStableSyncIds(state, fallbackNowMs = Date.now()) {
     if (!m.updated_at_ms) m.updated_at_ms = Number(m.created_at_ms || 1);
   }
 
-  // Pastas vazias são parte do estado canônico, inclusive quando só existem no mapa de datas.
+  // Pastas vazias são parte do estado canônico, inclusive quando só existem no
+  // mapa de datas. Uma exclusão posterior precisa vencer essa recriação:
+  // sem essa verificação, salvar o estado ressuscitava pastas apagadas.
   if (state.materialFolderCreatedAt && typeof state.materialFolderCreatedAt === 'object') {
     for (const folder of Object.keys(state.materialFolderCreatedAt)) {
-      if (folder && !state.materialFolders.includes(folder)) state.materialFolders.push(folder);
+      if (!folder) continue;
+      const createdAt = Number(state.materialFolderCreatedAt[folder] || 0);
+      const deletedAt = Number(state.deletedMaterialFolders?.[folder] || 0);
+      if (deletedAt > 0 && createdAt <= deletedAt) {
+        state.materialFolders = state.materialFolders.filter((item) => item !== folder);
+        continue;
+      }
+      if (!state.materialFolders.includes(folder)) state.materialFolders.push(folder);
     }
   }
 

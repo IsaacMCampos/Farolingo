@@ -13,6 +13,7 @@
 
 import { registerOnAG } from '../env.js';
 import { generateUniqueStableId } from './identity.js';
+import { normalizeMaterialFolderPath } from './materials-tree.js';
 
 const TRASH_RETENTION_MS = 60 * 86_400_000; // 60 dias
 
@@ -301,6 +302,23 @@ export function restoreCardFromTrash(state, trashCardKey, nowMs = Date.now()) {
   return { card: restored, deck: targetDeck };
 }
 
+/**
+ * Resolve os dois cliques do botão de exclusão de um material. A primeira
+ * chamada pede confirmação; a segunda produz a rota individual da API.
+ */
+export function getMaterialDeleteAction(confirmation = '', item = {}) {
+  const itemId = String(item?.id ?? '');
+  if (!itemId) return { type: 'invalid' };
+  if (String(confirmation ?? '') !== itemId) {
+    return { type: 'confirm', itemId };
+  }
+  return {
+    type: 'delete',
+    itemId,
+    url: `/api/materials/${encodeURIComponent(itemId)}`,
+  };
+}
+
 /** Move um ou mais materiais (HTML, PDF, anotação, imagem) para a Lixeira. */
 export function moveMaterialsToTrash(state, materialIdsIterable, nowMs = Date.now()) {
   const effectiveNowMs = Math.max(Number(nowMs), Number(state.trashEmptiedAtMs || 0) + 1);
@@ -331,6 +349,31 @@ export function moveMaterialsToTrash(state, materialIdsIterable, nowMs = Date.no
     trash.materials = [...removed, ...trash.materials].slice(0, 150);
   }
   return removed.length;
+}
+
+function restoreMaterialFolderHierarchy(state, rawFolder, nowMs) {
+  const folder = normalizeMaterialFolderPath(rawFolder || '');
+  if (!folder) return;
+  if (!Array.isArray(state.materialFolders)) state.materialFolders = [];
+  if (!state.materialFolderCreatedAt || typeof state.materialFolderCreatedAt !== 'object') {
+    state.materialFolderCreatedAt = {};
+  }
+  if (!state.deletedMaterialFolders || typeof state.deletedMaterialFolders !== 'object') {
+    state.deletedMaterialFolders = {};
+  }
+
+  let current = '';
+  for (const part of folder.split('::')) {
+    current = current ? `${current}::${part}` : part;
+    // A restauração é uma ação posterior à exclusão: recria apenas os
+    // ancestrais necessários e remove os tombstones correspondentes.
+    state.materialFolderCreatedAt[current] = Math.max(
+      Number(state.materialFolderCreatedAt[current] || 0),
+      nowMs,
+    );
+    delete state.deletedMaterialFolders[current];
+    if (!state.materialFolders.includes(current)) state.materialFolders.push(current);
+  }
 }
 
 /** Restaura um material da Lixeira para sua pasta original. */
@@ -366,6 +409,7 @@ export function restoreMaterialFromTrash(state, trashMaterialKey, nowMs = Date.n
   const clean = { ...trashed };
   delete clean.trash_material_id;
   delete clean.deleted_at_ms;
+  restoreMaterialFolderHierarchy(state, clean.folder, nowMs);
 
   const existingMaterial = clean.uid
     ? state.materials.find((material) => material.uid === clean.uid)
@@ -397,6 +441,7 @@ export function getTrashSummary(state, nowMs = Date.now()) {
 registerOnAG({
   ensureTrashState,
   getTrashSummary,
+  getMaterialDeleteAction,
   moveCardsToTrash,
   moveDecksToTrash,
   moveMaterialsToTrash,

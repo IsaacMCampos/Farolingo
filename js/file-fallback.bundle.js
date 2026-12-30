@@ -3188,8 +3188,8 @@ ${explainHtml}
       quiz_answer: cleanStr(v.quiz_answer),
       distractors: toStringList(v.distractors)
     }));
-    const rawMentalSteps = Array.isArray(card.mental_steps) ? card.mental_steps : tryParseJsonObj(card.mental_steps);
-    out.mental_steps = (Array.isArray(rawMentalSteps) ? rawMentalSteps : []).filter((st) => st && typeof st === "object").map((st, idx) => ({
+    const rawMentalSteps = getMentalSteps(card.mental_steps);
+    out.mental_steps = rawMentalSteps.filter((st) => st && typeof st === "object").map((st, idx) => ({
       prompt: cleanStr(st.prompt ?? st.question ?? st.front ?? `Etapa ${idx + 1}`),
       answer: cleanStr(st.answer ?? st.mental_answer ?? st.back ?? ""),
       hint: cleanStr(st.hint ?? ""),
@@ -3437,7 +3437,67 @@ ${explainHtml}
     }
     return false;
   }
-  registerOnAG({ buildCompleteWordBankBlocks, buildFallbackInteractiveHtml, extractCoreAnswerOnly, extractQuizThesisLine, isCalculationExerciseCard, isLanguageDeckMeta, isLanguageSubjectCard, isTheoreticalWordBankCard, normalizeHydratedCardFields, resolvePairLabels });
+  function getMentalSteps(raw = []) {
+    if (Array.isArray(raw)) return raw;
+    if (typeof raw === "string" && raw.trim()) {
+      try {
+        const parsed = JSON.parse(raw);
+        if (Array.isArray(parsed)) return parsed;
+      } catch {
+      }
+    }
+    return [];
+  }
+  function cleanMentalSpeedPrompt(raw = "") {
+    const unwrapped = unwrapAllClozeText(String(raw ?? ""));
+    return stripLatexToPlainMath(stripHtmlKeepMath(unwrapped)).replace(/^[•▪▸‣·\-*]+\s*/, "").replace(/\s+/g, " ").trim();
+  }
+  function extractShortMentalAnswer(card = {}) {
+    if (!card || typeof card !== "object") return "";
+    if (card.mental_answer !== void 0 && card.mental_answer !== null && String(card.mental_answer).trim()) {
+      return stripHtmlKeepMath(unwrapAllClozeText(String(card.mental_answer))).trim();
+    }
+    const clozeAnswer = stripHtmlKeepMath(unwrapAllClozeText(String(card.cloze_target ?? ""))).trim();
+    if (clozeAnswer) return clozeAnswer;
+    const mentalSteps = getMentalSteps(card.mental_steps);
+    const stepAnswer = [...mentalSteps].reverse().find((step) => String(step?.answer ?? "").trim())?.answer;
+    if (stepAnswer !== void 0 && stepAnswer !== null && String(stepAnswer).trim()) {
+      return stripHtmlKeepMath(unwrapAllClozeText(String(stepAnswer))).trim();
+    }
+    const quizAns = stripHtmlKeepMath(unwrapAllClozeText(String(card.quiz_answer ?? ""))).trim();
+    const firstBackLine = stripHtmlKeepMath(
+      unwrapAllClozeText(
+        String(card.back ?? "").split(/---\s*passo\s*---|<br\s*\/?>|\n/i)[0] || ""
+      )
+    ).replace(/^[•▪▸‣·\-*]+\s*/, "").trim();
+    if (firstBackLine && firstBackLine.length <= 36) {
+      return firstBackLine.replace(/\.$/, "").trim();
+    }
+    if (quizAns && quizAns.length <= 48) {
+      return quizAns.replace(/\.$/, "").trim();
+    }
+    if (quizAns) {
+      const shortClause = quizAns.split(/\s*(?:,|—|–|;\s|pois\b|porque\b|cuj[ao]s?\b|que\s)/i)[0]?.trim();
+      if (shortClause && shortClause.length >= 2 && shortClause.length <= 34) {
+        return shortClause;
+      }
+    }
+    const thesis = stripHtmlKeepMath(
+      unwrapAllClozeText(extractQuizThesisLine(card.back ?? "", card.quiz_answer ?? ""))
+    ).trim();
+    const core = stripHtmlKeepMath(unwrapAllClozeText(extractCoreAnswerOnly(card.back ?? ""))).trim();
+    return (core && core.length <= 48 ? core : thesis) || firstBackLine || "Confirmar";
+  }
+  function isMentalSpeedCandidate(card = {}) {
+    if (!card || card.suspended || card.card_type === "html_interactive") return false;
+    const hasPrompt = Boolean(
+      cleanMentalSpeedPrompt(card.front ?? "") || cleanMentalSpeedPrompt(card.title ?? "") || cleanMentalSpeedPrompt(card.cloze_sentence ?? "")
+    );
+    if (!hasPrompt) return false;
+    const answer = extractShortMentalAnswer(card);
+    return Boolean(answer && answer !== "Confirmar");
+  }
+  registerOnAG({ buildCompleteWordBankBlocks, buildFallbackInteractiveHtml, extractCoreAnswerOnly, extractQuizThesisLine, extractShortMentalAnswer, getMentalSteps, isCalculationExerciseCard, isLanguageDeckMeta, isLanguageSubjectCard, isMentalSpeedCandidate, isTheoreticalWordBankCard, normalizeHydratedCardFields, resolvePairLabels });
 
   // js/core/state-integrity.js
   function asArray(value) {
@@ -3853,7 +3913,14 @@ ${explainHtml}
     }
     if (state.materialFolderCreatedAt && typeof state.materialFolderCreatedAt === "object") {
       for (const folder of Object.keys(state.materialFolderCreatedAt)) {
-        if (folder && !state.materialFolders.includes(folder)) state.materialFolders.push(folder);
+        if (!folder) continue;
+        const createdAt = Number(state.materialFolderCreatedAt[folder] || 0);
+        const deletedAt = Number(state.deletedMaterialFolders?.[folder] || 0);
+        if (deletedAt > 0 && createdAt <= deletedAt) {
+          state.materialFolders = state.materialFolders.filter((item) => item !== folder);
+          continue;
+        }
+        if (!state.materialFolders.includes(folder)) state.materialFolders.push(folder);
       }
     }
     for (let i = 0; i < state.revlog.length; i++) {
@@ -5577,6 +5644,228 @@ ${explainHtml}
     proposeCardSplit
   });
 
+  // js/core/materials-tree.js
+  function normalizeMaterialFolderPath(rawPath = "") {
+    return String(rawPath || "").replace(/[\\/]+/g, "::").split("::").map((part) => part.trim()).filter(Boolean).join("::");
+  }
+  function formatBytesHuman(bytes = 0) {
+    const n = Math.max(0, Number(bytes || 0));
+    if (n < 1024) return `${n} B`;
+    if (n < 1024 * 1024) return `${Math.max(1, Math.round(n / 1024))} KB`;
+    return `${(n / (1024 * 1024)).toFixed(1).replace(".", ",")} MB`;
+  }
+  function detectMaterialKind(fileName = "", mimeType = "") {
+    const lower = String(fileName || "").trim().toLowerCase();
+    const mime = String(mimeType || "").trim().toLowerCase();
+    if (lower.endsWith(".html") || lower.endsWith(".htm") || mime === "text/html") {
+      return "html";
+    }
+    if (lower.endsWith(".pdf") || mime === "application/pdf") {
+      return "pdf";
+    }
+    if (/\.(png|jpe?g|webp|gif|svg|bmp)$/i.test(lower) || mime.startsWith("image/")) {
+      return "image";
+    }
+    if (lower.endsWith(".docx")) return "docx";
+    if (lower.endsWith(".pptx")) return "pptx";
+    return "markdown";
+  }
+  function getMaterialKindMeta(kind = "html") {
+    if (kind === "html") {
+      return { badge: "HTML", label: "Página HTML", tone: "indigo" };
+    }
+    if (kind === "pdf") {
+      return { badge: "PDF", label: "Documento PDF", tone: "rose" };
+    }
+    if (kind === "image") {
+      return { badge: "IMG", label: "Imagem / Esquema", tone: "amber" };
+    }
+    return { badge: "NOTA", label: "Anotação / Texto", tone: "emerald" };
+  }
+  function extractMaterialPreviewSnippet(kind, content = "") {
+    if (kind === "pdf" || kind === "image") return "";
+    const plain = String(content || "").replace(/<style[\s\S]*?<\/style>/gi, " ").replace(/<script[\s\S]*?<\/script>/gi, " ").replace(/<[^>]+>/g, " ").replace(/\s+/g, " ").trim();
+    return plain.slice(0, 180);
+  }
+  function buildResponsiveHtmlDocument(rawHtml = "", { fitMobile = true, zoomPct = 100 } = {}) {
+    const src = String(rawHtml || "");
+    const safeZoom = Math.max(50, Math.min(220, Number(zoomPct || 100)));
+    const zoomStyle = safeZoom !== 100 ? `html { zoom: ${(safeZoom / 100).toFixed(2)}; }` : "";
+    const sandboxStorageShim = `<script id="farolingo-sandbox-storage-shim">
+(function(){
+  function memStore(){
+    var m = Object.create(null);
+    return {
+      getItem: function(k){ return Object.prototype.hasOwnProperty.call(m, k) ? m[k] : null; },
+      setItem: function(k, v){ m[String(k)] = String(v); },
+      removeItem: function(k){ delete m[String(k)]; },
+      clear: function(){ m = Object.create(null); },
+      key: function(i){ return Object.keys(m)[i] || null; },
+      get length(){ return Object.keys(m).length; }
+    };
+  }
+  try { void window.localStorage.length; } catch (_) {
+    try { Object.defineProperty(window, 'localStorage', { value: memStore(), configurable: true }); } catch (_) {}
+  }
+  try { void window.sessionStorage.length; } catch (_) {
+    try { Object.defineProperty(window, 'sessionStorage', { value: memStore(), configurable: true }); } catch (_) {}
+  }
+})();
+<\/script>`;
+    const responsiveHelperCss = `
+${sandboxStorageShim}
+<style id="farolingo-material-helper">
+  *, *::before, *::after { box-sizing: border-box; }
+  html { min-height: 100%; -webkit-text-size-adjust: 100%; ${zoomStyle} }
+  body { min-height: 100vh; margin-bottom: 0; }
+  ${fitMobile ? `
+  body { overflow-wrap: break-word; word-break: normal; max-width: 100%; }
+  img, svg, video, canvas, iframe { max-width: 100% !important; height: auto; }
+  pre, code { max-width: 100%; overflow-x: auto; }
+  table { display: block; max-width: 100%; overflow-x: auto; }
+  ` : ""}
+</style>`.trim();
+    const viewportMeta = '<meta name="viewport" content="width=device-width, initial-scale=1.0, maximum-scale=5.0">';
+    const hasHtmlTag = /<html[\s>]/i.test(src);
+    if (!hasHtmlTag) {
+      return `<!DOCTYPE html>
+<html lang="pt-BR">
+<head>
+  <meta charset="UTF-8">
+  ${SANDBOX_CSP_META}
+  ${viewportMeta}
+  <style>
+    body {
+      margin: 0;
+      padding: 1.25rem clamp(1rem, 3vw, 2.25rem);
+      font-family: 'Plus Jakarta Sans', system-ui, -apple-system, sans-serif;
+      line-height: 1.65;
+      color: #0f172a;
+      background: #ffffff;
+    }
+  </style>
+  ${responsiveHelperCss}
+</head>
+<body>
+${src}
+</body>
+</html>`;
+    }
+    let output = src;
+    if (/<head[\s>]/i.test(output)) {
+      output = output.replace(/<head([^>]*)>/i, `<head$1>
+${SANDBOX_CSP_META}`);
+    } else {
+      output = output.replace(/<html([^>]*)>/i, `<html$1><head>${SANDBOX_CSP_META}</head>`);
+    }
+    if (!/<meta[^>]+name=["']viewport["']/i.test(output)) {
+      if (/<head[\s>]/i.test(output)) {
+        output = output.replace(/<head([^>]*)>/i, `<head$1>
+${viewportMeta}`);
+      } else {
+        output = output.replace(/<html([^>]*)>/i, `<html$1><head>${viewportMeta}</head>`);
+      }
+    }
+    if (!/<meta[^>]+charset=/i.test(output)) {
+      output = output.replace(/<head([^>]*)>/i, '<head$1>\n<meta charset="UTF-8">');
+    }
+    if (/<\/head>/i.test(output)) {
+      output = output.replace(/<\/head>/i, `${responsiveHelperCss}
+</head>`);
+    } else {
+      output = `${responsiveHelperCss}
+${output}`;
+    }
+    return output;
+  }
+  function buildMaterialsFolderTree(materials = [], explicitFolders = []) {
+    const folderMap = /* @__PURE__ */ new Map();
+    function ensureFolderNode(rawFolderPath) {
+      const clean = normalizeMaterialFolderPath(rawFolderPath);
+      if (!clean) return null;
+      const parts = clean.split("::");
+      let parentNode = null;
+      let acc = "";
+      for (let i = 0; i < parts.length; i++) {
+        acc = i === 0 ? parts[0] : `${acc}::${parts[i]}`;
+        let node = folderMap.get(acc);
+        if (!node) {
+          node = {
+            name: parts[i],
+            fullPath: acc,
+            depth: i,
+            childrenMap: /* @__PURE__ */ new Map(),
+            children: [],
+            directItems: [],
+            totalItemsCount: 0
+          };
+          folderMap.set(acc, node);
+          if (parentNode) {
+            parentNode.childrenMap.set(acc, node);
+          }
+        }
+        parentNode = node;
+      }
+      return parentNode;
+    }
+    for (const folderPath of explicitFolders || []) {
+      ensureFolderNode(folderPath);
+    }
+    const rootItems = [];
+    for (const item of materials || []) {
+      const folderPath = normalizeMaterialFolderPath(item.folder || "");
+      if (!folderPath) {
+        rootItems.push(item);
+      } else {
+        const node = ensureFolderNode(folderPath);
+        if (node) node.directItems.push(item);
+      }
+    }
+    function finalizeNode(node) {
+      node.children = Array.from(node.childrenMap.values()).sort((a, b) => a.name.localeCompare(b.name, "pt-BR")).map(finalizeNode);
+      node.directItems.sort((a, b) => {
+        if (Boolean(b.pinned) !== Boolean(a.pinned)) return b.pinned ? 1 : -1;
+        return String(a.title || "").localeCompare(String(b.title || ""), "pt-BR");
+      });
+      const childTotal = node.children.reduce((acc, ch) => acc + ch.totalItemsCount, 0);
+      node.totalItemsCount = node.directItems.length + childTotal;
+      delete node.childrenMap;
+      return node;
+    }
+    const rootFolders = Array.from(folderMap.values()).filter((n) => n.depth === 0).sort((a, b) => a.name.localeCompare(b.name, "pt-BR")).map(finalizeNode);
+    rootItems.sort((a, b) => {
+      if (Boolean(b.pinned) !== Boolean(a.pinned)) return b.pinned ? 1 : -1;
+      return String(a.title || "").localeCompare(String(b.title || ""), "pt-BR");
+    });
+    return {
+      rootFolders,
+      rootItems,
+      allFolderPaths: Array.from(folderMap.keys()).sort((a, b) => a.localeCompare(b, "pt-BR")),
+      findFolder(targetPath) {
+        const clean = normalizeMaterialFolderPath(targetPath);
+        if (!clean) return null;
+        let queue = [...rootFolders];
+        while (queue.length > 0) {
+          const cur = queue.shift();
+          if (cur.fullPath === clean) return cur;
+          if (clean.startsWith(`${cur.fullPath}::`)) {
+            queue = [...cur.children];
+          }
+        }
+        return null;
+      }
+    };
+  }
+  registerOnAG({
+    buildMaterialsFolderTree,
+    buildResponsiveHtmlDocument,
+    detectMaterialKind,
+    extractMaterialPreviewSnippet,
+    formatBytesHuman,
+    getMaterialKindMeta,
+    normalizeMaterialFolderPath
+  });
+
   // js/core/trash-bin.js
   var TRASH_RETENTION_MS = 60 * 864e5;
   function normalizeNextId(state, key, items) {
@@ -5817,6 +6106,18 @@ ${explainHtml}
     state.cards.push(restored);
     return { card: restored, deck: targetDeck };
   }
+  function getMaterialDeleteAction(confirmation = "", item = {}) {
+    const itemId = String(item?.id ?? "");
+    if (!itemId) return { type: "invalid" };
+    if (String(confirmation ?? "") !== itemId) {
+      return { type: "confirm", itemId };
+    }
+    return {
+      type: "delete",
+      itemId,
+      url: `/api/materials/${encodeURIComponent(itemId)}`
+    };
+  }
   function moveMaterialsToTrash(state, materialIdsIterable, nowMs = Date.now()) {
     const effectiveNowMs = Math.max(Number(nowMs), Number(state.trashEmptiedAtMs || 0) + 1);
     const trash = ensureTrashState(state, effectiveNowMs);
@@ -5845,6 +6146,27 @@ ${explainHtml}
     }
     return removed.length;
   }
+  function restoreMaterialFolderHierarchy(state, rawFolder, nowMs) {
+    const folder = normalizeMaterialFolderPath(rawFolder || "");
+    if (!folder) return;
+    if (!Array.isArray(state.materialFolders)) state.materialFolders = [];
+    if (!state.materialFolderCreatedAt || typeof state.materialFolderCreatedAt !== "object") {
+      state.materialFolderCreatedAt = {};
+    }
+    if (!state.deletedMaterialFolders || typeof state.deletedMaterialFolders !== "object") {
+      state.deletedMaterialFolders = {};
+    }
+    let current = "";
+    for (const part of folder.split("::")) {
+      current = current ? `${current}::${part}` : part;
+      state.materialFolderCreatedAt[current] = Math.max(
+        Number(state.materialFolderCreatedAt[current] || 0),
+        nowMs
+      );
+      delete state.deletedMaterialFolders[current];
+      if (!state.materialFolders.includes(current)) state.materialFolders.push(current);
+    }
+  }
   function restoreMaterialFromTrash(state, trashMaterialKey, nowMs = Date.now()) {
     const trash = ensureTrashState(state, nowMs);
     const idx = trash.materials.findIndex(
@@ -5872,6 +6194,7 @@ ${explainHtml}
     const clean = { ...trashed };
     delete clean.trash_material_id;
     delete clean.deleted_at_ms;
+    restoreMaterialFolderHierarchy(state, clean.folder, nowMs);
     const existingMaterial = clean.uid ? state.materials.find((material) => material.uid === clean.uid) : null;
     if (existingMaterial) return { material: existingMaterial, alreadyRestored: true };
     const restored = {
@@ -5898,6 +6221,7 @@ ${explainHtml}
   registerOnAG({
     ensureTrashState,
     getTrashSummary,
+    getMaterialDeleteAction,
     moveCardsToTrash,
     moveDecksToTrash,
     moveMaterialsToTrash,
@@ -7490,6 +7814,7 @@ if (window.Farolingo) {
           is_mental_speed: Boolean(
             c.is_mental_speed || c.mental_answer || Array.isArray(c.mental_steps) && c.mental_steps.length > 0
           ),
+          has_mental_content: isMentalSpeedCandidate(c),
           is_weak: Boolean(
             c.lapses >= 1 || c.leeched || Number(c.difficulty || 0) >= 7 || weakSet.has(c.id)
           ),
@@ -8794,7 +9119,10 @@ if (window.Farolingo) {
       const orderMode = url.searchParams.get("order") || (blindExam ? "random" : "fsrs");
       const mode = url.searchParams.get("mode") || (quickMinutes || freeReview ? "flashcard" : "guided");
       const isInfinite = url.searchParams.get("infinite") === "1";
-      const explicitLimit = url.searchParams.get("limit") ? Math.min(5e3, Math.max(1, Number(url.searchParams.get("limit")))) : quickMinutes ? Math.max(5, Math.round(quickMinutes * 2.4)) : null;
+      const rawLimit = url.searchParams.get("limit");
+      const parsedLimit = rawLimit === null ? null : Number(rawLimit);
+      const normalizedLimit = parsedLimit !== null && Number.isFinite(parsedLimit) ? Math.max(1, Math.floor(parsedLimit)) : null;
+      const explicitLimit = normalizedLimit !== null ? mode === "mental_speed" && Number.isSafeInteger(normalizedLimit) ? normalizedLimit : Math.min(5e3, normalizedLimit) : quickMinutes ? Math.max(5, Math.round(quickMinutes * 2.4)) : null;
       const isDeckScoped = Boolean(deckId || deckIdsParam.length > 0 || folderPrefix);
       const autoPaceEnabled = state.profile?.auto_pace_workload === void 0 ? true : Boolean(state.profile.auto_pace_workload);
       const dailyBudget = getDailyCardBudget(state.profile);
@@ -8982,7 +9310,7 @@ if (window.Farolingo) {
         };
       });
       if (mode === "mental_speed") {
-        const allMentalCandidates = hydrated.filter((c) => c.card_type !== "html_interactive" && (c.front || c.title)).map((c) => {
+        const allMentalCandidates = hydrated.filter(isMentalSpeedCandidate).map((c) => {
           const sameDeck = (thesesByDeckId.get(c.deck_id) || []).filter((item) => item.id !== c.id && (!c.note_id || item.noteId !== c.note_id)).map((item) => item.text);
           return {
             ...c,
@@ -8997,6 +9325,7 @@ if (window.Farolingo) {
           infinite: isInfinite,
           targetCount: isInfinite ? null : explicitLimit || 25,
           order: orderMode,
+          conceptCount: allMentalCandidates.length,
           mentalCards: allMentalCandidates,
           steps: allMentalCandidates.length > 0 ? [{ stepId: `mental-speed-${nowMs}`, stepType: "mental_speed" }] : []
         });
@@ -14379,228 +14708,6 @@ if (window.Farolingo) {
     }
   );
 
-  // js/core/materials-tree.js
-  function normalizeMaterialFolderPath(rawPath = "") {
-    return String(rawPath || "").replace(/[\\/]+/g, "::").split("::").map((part) => part.trim()).filter(Boolean).join("::");
-  }
-  function formatBytesHuman(bytes = 0) {
-    const n = Math.max(0, Number(bytes || 0));
-    if (n < 1024) return `${n} B`;
-    if (n < 1024 * 1024) return `${Math.max(1, Math.round(n / 1024))} KB`;
-    return `${(n / (1024 * 1024)).toFixed(1).replace(".", ",")} MB`;
-  }
-  function detectMaterialKind(fileName = "", mimeType = "") {
-    const lower = String(fileName || "").trim().toLowerCase();
-    const mime = String(mimeType || "").trim().toLowerCase();
-    if (lower.endsWith(".html") || lower.endsWith(".htm") || mime === "text/html") {
-      return "html";
-    }
-    if (lower.endsWith(".pdf") || mime === "application/pdf") {
-      return "pdf";
-    }
-    if (/\.(png|jpe?g|webp|gif|svg|bmp)$/i.test(lower) || mime.startsWith("image/")) {
-      return "image";
-    }
-    if (lower.endsWith(".docx")) return "docx";
-    if (lower.endsWith(".pptx")) return "pptx";
-    return "markdown";
-  }
-  function getMaterialKindMeta(kind = "html") {
-    if (kind === "html") {
-      return { badge: "HTML", label: "Página HTML", tone: "indigo" };
-    }
-    if (kind === "pdf") {
-      return { badge: "PDF", label: "Documento PDF", tone: "rose" };
-    }
-    if (kind === "image") {
-      return { badge: "IMG", label: "Imagem / Esquema", tone: "amber" };
-    }
-    return { badge: "NOTA", label: "Anotação / Texto", tone: "emerald" };
-  }
-  function extractMaterialPreviewSnippet(kind, content = "") {
-    if (kind === "pdf" || kind === "image") return "";
-    const plain = String(content || "").replace(/<style[\s\S]*?<\/style>/gi, " ").replace(/<script[\s\S]*?<\/script>/gi, " ").replace(/<[^>]+>/g, " ").replace(/\s+/g, " ").trim();
-    return plain.slice(0, 180);
-  }
-  function buildResponsiveHtmlDocument(rawHtml = "", { fitMobile = true, zoomPct = 100 } = {}) {
-    const src = String(rawHtml || "");
-    const safeZoom = Math.max(50, Math.min(220, Number(zoomPct || 100)));
-    const zoomStyle = safeZoom !== 100 ? `html { zoom: ${(safeZoom / 100).toFixed(2)}; }` : "";
-    const sandboxStorageShim = `<script id="farolingo-sandbox-storage-shim">
-(function(){
-  function memStore(){
-    var m = Object.create(null);
-    return {
-      getItem: function(k){ return Object.prototype.hasOwnProperty.call(m, k) ? m[k] : null; },
-      setItem: function(k, v){ m[String(k)] = String(v); },
-      removeItem: function(k){ delete m[String(k)]; },
-      clear: function(){ m = Object.create(null); },
-      key: function(i){ return Object.keys(m)[i] || null; },
-      get length(){ return Object.keys(m).length; }
-    };
-  }
-  try { void window.localStorage.length; } catch (_) {
-    try { Object.defineProperty(window, 'localStorage', { value: memStore(), configurable: true }); } catch (_) {}
-  }
-  try { void window.sessionStorage.length; } catch (_) {
-    try { Object.defineProperty(window, 'sessionStorage', { value: memStore(), configurable: true }); } catch (_) {}
-  }
-})();
-<\/script>`;
-    const responsiveHelperCss = `
-${sandboxStorageShim}
-<style id="farolingo-material-helper">
-  *, *::before, *::after { box-sizing: border-box; }
-  html { min-height: 100%; -webkit-text-size-adjust: 100%; ${zoomStyle} }
-  body { min-height: 100vh; margin-bottom: 0; }
-  ${fitMobile ? `
-  body { overflow-wrap: break-word; word-break: normal; max-width: 100%; }
-  img, svg, video, canvas, iframe { max-width: 100% !important; height: auto; }
-  pre, code { max-width: 100%; overflow-x: auto; }
-  table { display: block; max-width: 100%; overflow-x: auto; }
-  ` : ""}
-</style>`.trim();
-    const viewportMeta = '<meta name="viewport" content="width=device-width, initial-scale=1.0, maximum-scale=5.0">';
-    const hasHtmlTag = /<html[\s>]/i.test(src);
-    if (!hasHtmlTag) {
-      return `<!DOCTYPE html>
-<html lang="pt-BR">
-<head>
-  <meta charset="UTF-8">
-  ${SANDBOX_CSP_META}
-  ${viewportMeta}
-  <style>
-    body {
-      margin: 0;
-      padding: 1.25rem clamp(1rem, 3vw, 2.25rem);
-      font-family: 'Plus Jakarta Sans', system-ui, -apple-system, sans-serif;
-      line-height: 1.65;
-      color: #0f172a;
-      background: #ffffff;
-    }
-  </style>
-  ${responsiveHelperCss}
-</head>
-<body>
-${src}
-</body>
-</html>`;
-    }
-    let output = src;
-    if (/<head[\s>]/i.test(output)) {
-      output = output.replace(/<head([^>]*)>/i, `<head$1>
-${SANDBOX_CSP_META}`);
-    } else {
-      output = output.replace(/<html([^>]*)>/i, `<html$1><head>${SANDBOX_CSP_META}</head>`);
-    }
-    if (!/<meta[^>]+name=["']viewport["']/i.test(output)) {
-      if (/<head[\s>]/i.test(output)) {
-        output = output.replace(/<head([^>]*)>/i, `<head$1>
-${viewportMeta}`);
-      } else {
-        output = output.replace(/<html([^>]*)>/i, `<html$1><head>${viewportMeta}</head>`);
-      }
-    }
-    if (!/<meta[^>]+charset=/i.test(output)) {
-      output = output.replace(/<head([^>]*)>/i, '<head$1>\n<meta charset="UTF-8">');
-    }
-    if (/<\/head>/i.test(output)) {
-      output = output.replace(/<\/head>/i, `${responsiveHelperCss}
-</head>`);
-    } else {
-      output = `${responsiveHelperCss}
-${output}`;
-    }
-    return output;
-  }
-  function buildMaterialsFolderTree(materials = [], explicitFolders = []) {
-    const folderMap = /* @__PURE__ */ new Map();
-    function ensureFolderNode(rawFolderPath) {
-      const clean = normalizeMaterialFolderPath(rawFolderPath);
-      if (!clean) return null;
-      const parts = clean.split("::");
-      let parentNode = null;
-      let acc = "";
-      for (let i = 0; i < parts.length; i++) {
-        acc = i === 0 ? parts[0] : `${acc}::${parts[i]}`;
-        let node = folderMap.get(acc);
-        if (!node) {
-          node = {
-            name: parts[i],
-            fullPath: acc,
-            depth: i,
-            childrenMap: /* @__PURE__ */ new Map(),
-            children: [],
-            directItems: [],
-            totalItemsCount: 0
-          };
-          folderMap.set(acc, node);
-          if (parentNode) {
-            parentNode.childrenMap.set(acc, node);
-          }
-        }
-        parentNode = node;
-      }
-      return parentNode;
-    }
-    for (const folderPath of explicitFolders || []) {
-      ensureFolderNode(folderPath);
-    }
-    const rootItems = [];
-    for (const item of materials || []) {
-      const folderPath = normalizeMaterialFolderPath(item.folder || "");
-      if (!folderPath) {
-        rootItems.push(item);
-      } else {
-        const node = ensureFolderNode(folderPath);
-        if (node) node.directItems.push(item);
-      }
-    }
-    function finalizeNode(node) {
-      node.children = Array.from(node.childrenMap.values()).sort((a, b) => a.name.localeCompare(b.name, "pt-BR")).map(finalizeNode);
-      node.directItems.sort((a, b) => {
-        if (Boolean(b.pinned) !== Boolean(a.pinned)) return b.pinned ? 1 : -1;
-        return String(a.title || "").localeCompare(String(b.title || ""), "pt-BR");
-      });
-      const childTotal = node.children.reduce((acc, ch) => acc + ch.totalItemsCount, 0);
-      node.totalItemsCount = node.directItems.length + childTotal;
-      delete node.childrenMap;
-      return node;
-    }
-    const rootFolders = Array.from(folderMap.values()).filter((n) => n.depth === 0).sort((a, b) => a.name.localeCompare(b.name, "pt-BR")).map(finalizeNode);
-    rootItems.sort((a, b) => {
-      if (Boolean(b.pinned) !== Boolean(a.pinned)) return b.pinned ? 1 : -1;
-      return String(a.title || "").localeCompare(String(b.title || ""), "pt-BR");
-    });
-    return {
-      rootFolders,
-      rootItems,
-      allFolderPaths: Array.from(folderMap.keys()).sort((a, b) => a.localeCompare(b, "pt-BR")),
-      findFolder(targetPath) {
-        const clean = normalizeMaterialFolderPath(targetPath);
-        if (!clean) return null;
-        let queue = [...rootFolders];
-        while (queue.length > 0) {
-          const cur = queue.shift();
-          if (cur.fullPath === clean) return cur;
-          if (clean.startsWith(`${cur.fullPath}::`)) {
-            queue = [...cur.children];
-          }
-        }
-        return null;
-      }
-    };
-  }
-  registerOnAG({
-    buildMaterialsFolderTree,
-    buildResponsiveHtmlDocument,
-    detectMaterialKind,
-    extractMaterialPreviewSnippet,
-    formatBytesHuman,
-    getMaterialKindMeta,
-    normalizeMaterialFolderPath
-  });
-
   // js/api/routes/16-materials.js
   function ensureMaterialsState(state) {
     if (!Array.isArray(state.materials)) state.materials = [];
@@ -14829,6 +14936,17 @@ ${output}`;
         const cur = normalizeMaterialFolderPath(m.folder || "");
         return cur === prefix || cur.startsWith(`${prefix}::`);
       }).map((m) => m.id);
+      const knownFolders = [
+        ...state.materialFolders,
+        ...Object.keys(state.materialFolderCreatedAt || {}),
+        ...state.materials.map((m) => m.folder || "")
+      ].map(normalizeMaterialFolderPath).filter(Boolean);
+      const folderExists = knownFolders.some(
+        (folder) => folder === prefix || folder.startsWith(`${prefix}::`)
+      );
+      if (!folderExists && idsToTrash.length === 0) {
+        return jsonResponse({ error: "Pasta não encontrada." }, 404);
+      }
       moveMaterialsToTrash(state, idsToTrash, nowMs);
       if (!state.deletedMaterialFolders || typeof state.deletedMaterialFolders !== "object") {
         state.deletedMaterialFolders = {};
@@ -24771,7 +24889,9 @@ ${zoomedImageUrl && jsx`<${ModalPortal} onClose=${() => setZoomedImageUrl(null)}
         ).length,
         weakCount: list.filter((c) => c.is_weak).length,
         theoreticalCount: list.filter((c) => Boolean(c.is_theoretical || c.is_language)).length,
-        mentalBaseCount: list.filter((c) => c.card_type !== "html_interactive").length,
+        mentalBaseCount: list.filter(
+          (c) => c.card_type !== "html_interactive" && c.has_mental_content !== false
+        ).length,
         dedicatedMentalCount: list.filter((c) => Boolean(c.is_mental_speed)).length
       };
     }, [cardSummaries, selectedCategory, selectedDeckIds]);
@@ -24855,7 +24975,9 @@ ${zoomedImageUrl && jsx`<${ModalPortal} onClose=${() => setZoomedImageUrl(null)}
       {
         mode: "mental_speed",
         title: "Speed Mental (De Cabeça)",
-        desc: matchingStats.dedicatedMentalCount > 0 ? `Treino contínuo ou na quantidade escolhida com questões rápidas de cabeça (${matchingStats.dedicatedMentalCount} dedicadas + etapas).` : "Treino rápido estilo MatSpeed e Zetamac: faça questões de cabeça no modo infinito ou na quantidade escolhida.",
+        desc: matchingStats.dedicatedMentalCount > 0 ? `Combina questões nativas e reformulações dos conceitos de todos os cartões da seleção (${matchingStats.dedicatedMentalCount} nativas + etapas).` : "Gera questões novas a partir dos conceitos de todos os cartões da seleção, sem depender de uma fila literal.",
+        features: ["Conceitos de todos os cartões", "∞ ou quantidade livre"],
+        cta: "Gerar questões",
         icon: Flame,
         accent: "text-amber-700 bg-amber-100",
         disabled: matchingStats.mentalBaseCount === 0
@@ -25030,17 +25152,16 @@ ${zoomedImageUrl && jsx`<${ModalPortal} onClose=${() => setZoomedImageUrl(null)}
               type="text"
               inputMode="numeric"
               pattern="[0-9]*"
-              maxLength=${4}
               placeholder="Qtd livre"
-              title="Digite qualquer quantidade exata de questões (ex.: 15, 75, 250)"
+              title="Digite qualquer quantidade positiva de questões, sem limite fixo"
               aria-label="Escolher quantidade personalizada de questões"
               value=${customLimitText}
               onChange=${(e) => {
       const digits = String(e.target.value || "").replace(/\D+/g, "");
       setCustomLimitText(digits);
-      const n = parseInt(digits, 10);
-      if (Number.isFinite(n) && n >= 1) {
-        setRoundLimit(Math.min(5e3, n));
+      const n = Number(digits);
+      if (Number.isSafeInteger(n) && n >= 1) {
+        setRoundLimit(n);
       }
     }}
               className="ag-speed-qty-input" />
@@ -25250,6 +25371,13 @@ ${zoomedImageUrl && jsx`<${ModalPortal} onClose=${() => setZoomedImageUrl(null)}
             </div>
             <h3 className="text-base font-bold text-slate-900">${m.title}</h3>
             <p className="text-xs sm:text-sm text-slate-600 leading-relaxed">${m.desc}</p>
+            ${m.features && jsx`<div className="flex flex-wrap gap-1.5">
+                ${m.features.map((feature) => jsx`<span
+                  key=${feature}
+                  className="px-2.5 py-1 rounded-lg bg-amber-50 border border-amber-200 text-amber-800 text-xs font-bold">
+                  ${feature}
+                </span>`)}
+              </div>`}
           </div>
 
           <button
@@ -25259,7 +25387,7 @@ ${zoomedImageUrl && jsx`<${ModalPortal} onClose=${() => setZoomedImageUrl(null)}
             className=${`w-full py-2.5 rounded-xl text-xs sm:text-sm font-bold inline-flex items-center justify-center gap-1.5 cursor-pointer ${m.disabled ? "bg-slate-100 text-slate-400 cursor-not-allowed" : "btn-duo-primary"}`}>
             ${m.disabled ? "Indisponível neste filtro" : jsx`<${React.Fragment}>
                     <${Play4} className="w-3.5 h-3.5 fill-current" />
-                    Iniciar
+                    <span>${m.cta || "Iniciar"}</span>
                   <//>`}
           </button>
         </div>`;
@@ -34977,6 +35105,7 @@ ${cropping && imageUrl && jsx`<${ImageCropperModal}
     const [kindFilter, setKindFilter] = useState30("all");
     const [activeViewerId, setActiveViewerId] = useState30(initialMaterialId || null);
     const [notice, setNotice] = useState30("");
+    const [errorMessage, setErrorMessage] = useState30("");
     const [showNewFolderModal, setShowNewFolderModal] = useState30(false);
     const [newFolderName, setNewFolderName] = useState30("");
     const [showCreateNoteModal, setShowCreateNoteModal] = useState30(false);
@@ -34988,15 +35117,24 @@ ${cropping && imageUrl && jsx`<${ImageCropperModal}
     const [moveTargetFolder, setMoveTargetFolder] = useState30("");
     const [moveTargetTitle, setMoveTargetTitle] = useState30("");
     const [confirmDeleteFolder, setConfirmDeleteFolder] = useState30("");
+    const [confirmDeleteItem, setConfirmDeleteItem] = useState30("");
     const loadMaterials = useCallback6(async ({ silent = false } = {}) => {
       if (!silent) setLoading(true);
       try {
         const res = await fetch("/api/materials");
-        if (res.ok) {
-          const json = await res.json();
-          setMaterials(Array.isArray(json.materials) ? json.materials : []);
-          setExplicitFolders(Array.isArray(json.folders) ? json.folders : []);
+        if (!res.ok) {
+          const payload = await res.json().catch(() => ({}));
+          setErrorMessage(payload.error || "Não foi possível carregar os materiais.");
+          return false;
         }
+        const json = await res.json();
+        setMaterials(Array.isArray(json.materials) ? json.materials : []);
+        setExplicitFolders(Array.isArray(json.folders) ? json.folders : []);
+        setErrorMessage("");
+        return true;
+      } catch {
+        setErrorMessage("Falha de conexão ou resposta inválida ao carregar os materiais.");
+        return false;
       } finally {
         if (!silent) setLoading(false);
       }
@@ -35201,36 +35339,76 @@ ${cropping && imageUrl && jsx`<${ImageCropperModal}
     }
     async function handleDeleteMaterial(item, e) {
       e?.stopPropagation?.();
-      if (confirmDeleteFolder !== `item:${item.id}`) {
-        setConfirmDeleteFolder(`item:${item.id}`);
+      setErrorMessage("");
+      const deleteAction = getMaterialDeleteAction(confirmDeleteItem, item);
+      if (deleteAction.type === "confirm") {
+        setConfirmDeleteItem(deleteAction.itemId);
+        setConfirmDeleteFolder("");
         return;
       }
-      setConfirmDeleteFolder("");
-      const res = await fetch(`/api/materials/${item.id}`, { method: "DELETE" });
-      if (res.ok) {
-        setNotice(`"${item.title}" movido para a Lixeira (você pode restaurá-lo quando quiser).`);
-        scheduleBackgroundCloudPush();
-        await loadMaterials();
+      if (deleteAction.type === "invalid") {
+        setErrorMessage("Material inválido. Recarregue a lista e tente novamente.");
+        return;
+      }
+      setConfirmDeleteItem("");
+      let res;
+      try {
+        res = await fetch(deleteAction.url, { method: "DELETE" });
+      } catch {
+        setErrorMessage("Falha de conexão. O arquivo não foi excluído; tente novamente.");
+        return;
+      }
+      if (!res.ok) {
+        const payload = await res.json().catch(() => ({}));
+        setErrorMessage(payload.error || "Não foi possível mover o arquivo para a Lixeira.");
+        return;
+      }
+      setNotice(`"${item.title}" movido para a Lixeira. Você pode restaurá-lo quando quiser.`);
+      scheduleBackgroundCloudPush();
+      try {
+        const reloaded = await loadMaterials();
+        if (!reloaded) throw new Error("reload_failed");
         await onRefreshBootstrap?.();
+      } catch {
+        setErrorMessage("O arquivo foi movido para a Lixeira, mas a lista não pôde ser atualizada. Recarregue a aba.");
       }
     }
     async function handleConfirmDeleteFolder(prefix) {
-      const res = await fetch("/api/materials/folders/delete", {
-        method: "POST",
-        headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({ prefix })
-      });
-      if (res.ok) {
-        if (currentFolder === prefix || currentFolder.startsWith(`${prefix}::`)) {
-          const parts = prefix.split("::");
-          parts.pop();
-          setCurrentFolder(parts.join("::"));
-        }
-        setConfirmDeleteFolder("");
-        setNotice(`Pasta "${formatFolderBreadcrumb(prefix)}" movida para a Lixeira.`);
-        scheduleBackgroundCloudPush();
-        await loadMaterials();
+      setErrorMessage("");
+      if (!prefix || String(prefix).startsWith("item:")) {
+        setErrorMessage("Selecione a pasta que deseja excluir.");
+        return;
+      }
+      let res;
+      try {
+        res = await fetch("/api/materials/folders/delete", {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({ prefix })
+        });
+      } catch {
+        setErrorMessage("Falha de conexão. A pasta não foi excluída; tente novamente.");
+        return;
+      }
+      if (!res.ok) {
+        const payload = await res.json().catch(() => ({}));
+        setErrorMessage(payload.error || "Não foi possível excluir a pasta.");
+        return;
+      }
+      if (currentFolder === prefix || currentFolder.startsWith(`${prefix}::`)) {
+        const parts = prefix.split("::");
+        parts.pop();
+        setCurrentFolder(parts.join("::"));
+      }
+      setConfirmDeleteFolder("");
+      setNotice(`Pasta "${formatFolderBreadcrumb(prefix)}" movida para a Lixeira.`);
+      scheduleBackgroundCloudPush();
+      try {
+        const reloaded = await loadMaterials();
+        if (!reloaded) throw new Error("reload_failed");
         await onRefreshBootstrap?.();
+      } catch {
+        setErrorMessage("A pasta foi movida para a Lixeira, mas a lista não pôde ser atualizada. Recarregue a aba.");
       }
     }
     const breadcrumbSegments = useMemo13(() => {
@@ -35341,6 +35519,20 @@ ${cropping && imageUrl && jsx`<${ImageCropperModal}
         </button>
       </div>`}
 
+    ${errorMessage && jsx`<div role="alert" className="p-3.5 rounded-xl bg-rose-50 border border-rose-200 text-rose-900 text-xs font-semibold flex items-center justify-between gap-3">
+        <div className="flex items-center gap-2">
+          <${X21} className="w-4 h-4 text-rose-600 shrink-0" />
+          <span>${errorMessage}</span>
+        </div>
+        <button
+          type="button"
+          onClick=${() => setErrorMessage("")}
+          className="text-rose-700 cursor-pointer"
+          aria-label="Fechar aviso de erro">
+          <${X21} className="w-4 h-4" />
+        </button>
+      </div>`}
+
     ${isDragOver && jsx`<div className="rounded-2xl border-2 border-dashed border-indigo-500 bg-indigo-50/70 p-6 text-center text-sm font-bold text-indigo-800">
         Solte seus arquivos (.html, .pdf, .md, .docx, .pptx ou imagens) para salvar em ${currentFolder ? `"${formatFolderBreadcrumb(currentFolder)}"` : "Meus Materiais"}
       </div>`}
@@ -35427,7 +35619,12 @@ ${cropping && imageUrl && jsx`<${ImageCropperModal}
                   <${Folder6} className="w-5 h-5" />
                 </div>
                 <div className="min-w-0">
-                  <div className="font-bold text-sm text-slate-900 truncate">${folderNode.name}</div>
+                  <div className="font-bold text-sm text-slate-900 truncate" title=${folderNode.fullPath}>
+                    ${folderNode.name}
+                  </div>
+                  ${folderNode.fullPath.includes("::") && jsx`<div className="text-[11px] text-slate-400 truncate" title=${formatFolderBreadcrumb(folderNode.fullPath)}>
+                      ${formatFolderBreadcrumb(folderNode.fullPath)}
+                    </div>`}
                   <div className="text-[11px] text-slate-500">
                     ${folderNode.totalItemsCount} ${folderNode.totalItemsCount === 1 ? "arquivo" : "arquivos"}
                     ${folderNode.children.length > 0 ? ` · ${folderNode.children.length} ${folderNode.children.length === 1 ? "subpasta" : "subpastas"}` : ""}
@@ -35453,7 +35650,10 @@ ${cropping && imageUrl && jsx`<${ImageCropperModal}
                 <button
                   type="button"
                   title="Excluir pasta"
-                  onClick=${() => setConfirmDeleteFolder(folderNode.fullPath)}
+                  onClick=${() => {
+        setConfirmDeleteItem("");
+        setConfirmDeleteFolder(folderNode.fullPath);
+      }}
                   className="p-1.5 rounded-lg hover:bg-rose-50 text-slate-400 hover:text-rose-600 cursor-pointer">
                   <${Trash213} className="w-3.5 h-3.5" />
                 </button>
@@ -35525,7 +35725,7 @@ ${cropping && imageUrl && jsx`<${ImageCropperModal}
                         ${item.previewSnippet && jsx`<p className="text-xs text-slate-500 truncate">${item.previewSnippet}</p>`}
 
                         <div className="text-[11px] text-slate-400 flex flex-wrap items-center gap-2">
-                          ${isSearchingOrFiltering && item.folder && jsx`<span className="text-slate-600 font-medium">
+                          ${item.folder && jsx`<span className="text-slate-600 font-medium" title=${formatFolderBreadcrumb(item.folder)}>
                               📁 ${formatFolderBreadcrumb(item.folder)}
                             </span>`}
                           <span>${formatBytesHuman(item.sizeBytes)}</span>
@@ -35568,7 +35768,7 @@ ${cropping && imageUrl && jsx`<${ImageCropperModal}
                         <${FolderInput4} className="w-3.5 h-3.5" />
                       </button>
 
-                      ${confirmDeleteFolder === `item:${item.id}` ? jsx`<div className="inline-flex items-center gap-1 bg-rose-50 border border-rose-200 rounded-lg px-1.5 py-1">
+                      ${confirmDeleteItem === String(item.id) ? jsx`<div className="inline-flex items-center gap-1 bg-rose-50 border border-rose-200 rounded-lg px-1.5 py-1">
                               <button
                                 type="button"
                                 onClick=${(e) => handleDeleteMaterial(item, e)}
@@ -35579,7 +35779,7 @@ ${cropping && imageUrl && jsx`<${ImageCropperModal}
                                 type="button"
                                 onClick=${(e) => {
         e.stopPropagation();
-        setConfirmDeleteFolder("");
+        setConfirmDeleteItem("");
       }}
                                 className="px-1.5 py-0.5 rounded text-[11px] font-semibold text-slate-600 hover:bg-white cursor-pointer">
                                 Não
@@ -35821,7 +36021,10 @@ ${cropping && imageUrl && jsx`<${ImageCropperModal}
 
   // js/core/mental-speed-engine.js
   function cleanPlainAnswer(raw = "") {
-    const unwrapped = unwrapAllClozeText(String(raw || ""));
+    const unwrapped = unwrapAllClozeText(String(raw ?? "")).replace(
+      /\b(?:R|US)\$/gi,
+      (currency) => `${currency.slice(0, -1)}\\$`
+    );
     const plain = stripLatexToPlainMath(stripHtmlKeepMath(unwrapped)).replace(/^[•▪▸‣·\-*]+\s*/, "").replace(/\s+/g, " ").trim();
     return plain;
   }
@@ -35835,6 +36038,16 @@ ${cropping && imageUrl && jsx`<${ImageCropperModal}
     s = s.replace(/\s+/g, " ").trim();
     return s;
   }
+  function promptRevealsAnswer(text, answer) {
+    const haystack = normalizeForExactCompare(text);
+    const needle = normalizeForExactCompare(answer);
+    if (!haystack || !needle) return false;
+    if (/^[+-]?\d+(?:\.\d+)?$/.test(needle)) {
+      const escaped = needle.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+      return new RegExp(`(^|\\D)${escaped}(\\D|$)`).test(haystack);
+    }
+    return haystack.includes(needle);
+  }
   function extractLeadingNumericCore(normStr = "") {
     const m = String(normStr || "").match(
       /^([+-]?\d+(?:\.\d+)?(?:\s*\/\s*[+-]?\d+(?:\.\d+)?)?)\s*(?:%|m\/s|km\/h|m\/s2|s|min|h|g|kg|mol|mols|l|ml|j|kj|w|v|a|n|pa|hz|°c|k|cm|mm|m|km|un|unidades|dias|anos|meses|reais)?$/i
@@ -35842,34 +36055,8 @@ ${cropping && imageUrl && jsx`<${ImageCropperModal}
     if (!m) return "";
     return m[1].replace(/\s+/g, "");
   }
-  function extractShortMentalAnswer(card = {}) {
-    if (!card || typeof card !== "object") return "";
-    if (card.mental_answer && String(card.mental_answer).trim()) {
-      return stripHtmlKeepMath(unwrapAllClozeText(String(card.mental_answer))).trim();
-    }
-    const quizAns = stripHtmlKeepMath(unwrapAllClozeText(String(card.quiz_answer || ""))).trim();
-    const firstBackLine = stripHtmlKeepMath(
-      unwrapAllClozeText(
-        String(card.back || "").split(/---\s*passo\s*---|<br\s*\/?>|\n/i)[0] || ""
-      )
-    ).replace(/^[•▪▸‣·\-*]+\s*/, "").trim();
-    if (firstBackLine && firstBackLine.length <= 36) {
-      return firstBackLine.replace(/\.$/, "").trim();
-    }
-    if (quizAns && quizAns.length <= 48) {
-      return quizAns.replace(/\.$/, "").trim();
-    }
-    if (quizAns) {
-      const shortClause = quizAns.split(/\s*(?:,|—|–|;\s|pois\b|porque\b|cuj[ao]s?\b|que\s)/i)[0]?.trim();
-      if (shortClause && shortClause.length >= 2 && shortClause.length <= 34) {
-        return shortClause;
-      }
-    }
-    const thesis = stripHtmlKeepMath(
-      unwrapAllClozeText(extractQuizThesisLine(card.back || "", card.quiz_answer || ""))
-    ).trim();
-    const core = stripHtmlKeepMath(unwrapAllClozeText(extractCoreAnswerOnly(card.back || ""))).trim();
-    return (core && core.length <= 48 ? core : thesis) || firstBackLine || "Confirmar";
+  function extractShortMentalAnswer2(card = {}) {
+    return extractShortMentalAnswer(card);
   }
   function buildNumericMentalDistractors(answerStr = "", seed = 1) {
     const clean = cleanPlainAnswer(answerStr);
@@ -35962,7 +36149,7 @@ ${cropping && imageUrl && jsx`<${ImageCropperModal}
     const validDists = [];
     const pushDist = (d) => {
       if (d == null) return;
-      const rawStr = typeof d === "object" ? extractShortMentalAnswer(d) : String(d || "");
+      const rawStr = typeof d === "object" ? extractShortMentalAnswer2(d) : String(d || "");
       const txt = stripHtmlKeepMath(unwrapAllClozeText(rawStr)).replace(/^[•▪▸‣·\-*]+\s*/, "").trim();
       if (!txt) return;
       const n = normalizeForExactCompare(txt);
@@ -35979,7 +36166,7 @@ ${cropping && imageUrl && jsx`<${ImageCropperModal}
     }
     if (validDists.length < 3) {
       for (const sib of siblingPool || []) {
-        const sibStr = typeof sib === "object" && sib !== null ? extractShortMentalAnswer(sib) : String(sib || "");
+        const sibStr = typeof sib === "object" && sib !== null ? extractShortMentalAnswer2(sib) : String(sib || "");
         const shortSib = cleanCorrect.length <= 36 && sibStr.length > 52 ? sibStr.split(/[.,;—]/)[0] : sibStr;
         pushDist(shortSib);
         if (validDists.length >= 3) break;
@@ -36011,9 +36198,10 @@ ${cropping && imageUrl && jsx`<${ImageCropperModal}
   function buildMentalStepsForCard(card = {}, seed = 0) {
     if (!card || typeof card !== "object") return [];
     const siblingPool = Array.isArray(card._siblingQuizPool) ? card._siblingQuizPool : [];
-    if (Array.isArray(card.mental_steps) && card.mental_steps.length >= 2) {
-      const total = card.mental_steps.length;
-      return card.mental_steps.map((st, idx) => {
+    const explicitSteps = getMentalSteps(card.mental_steps);
+    if (explicitSteps.length >= 2) {
+      const total = explicitSteps.length;
+      return explicitSteps.map((st, idx) => {
         const ans = stripHtmlKeepMath(unwrapAllClozeText(String(st.answer || ""))).trim();
         return {
           stepIndex: idx,
@@ -36071,7 +36259,7 @@ ${cropping && imageUrl && jsx`<${ImageCropperModal}
             stepPrompt = blk.slice(0, lastEq.index).replace(/[:=]\s*$/, "").trim() || stepPrompt;
           } else if (isLast) {
             stepPrompt = "Conclusão final: qual é o resultado?";
-            stepAns = extractShortMentalAnswer(card);
+            stepAns = extractShortMentalAnswer2(card);
           } else {
             const colonIdx = blk.indexOf(":");
             if (colonIdx > 2 && colonIdx < 60) {
@@ -36135,9 +36323,15 @@ ${cropping && imageUrl && jsx`<${ImageCropperModal}
     }
     return [];
   }
+  function withMutationCycle(front, mutationRound, cycleLength) {
+    const round = Math.max(1, Math.floor(Number(mutationRound) || 1));
+    const cycle = Math.floor((round - 1) / Math.max(1, cycleLength));
+    return cycle > 0 ? `Revisão ${cycle + 1}: ${front}` : front;
+  }
   function trySynthesizeVerifiedMathMutation(card, mutationRound = 1) {
     const frontPlain = stripHtmlKeepMath(unwrapAllClozeText(String(card.front || ""))).trim();
-    const shortAns = extractShortMentalAnswer(card);
+    const shortAns = extractShortMentalAnswer2(card);
+    if (promptRevealsAnswer(frontPlain, shortAns)) return null;
     const normAns = normalizeForExactCompare(shortAns);
     const ansCore = extractLeadingNumericCore(normAns);
     if (!ansCore || ansCore.includes("/")) return null;
@@ -36167,15 +36361,20 @@ ${cropping && imageUrl && jsx`<${ImageCropperModal}
             [12, 50],
             [50, 180]
           ];
-          const [newP, newV] = mentalPairs[(mutationRound - 1) % mentalPairs.length];
+          const availablePairs = mentalPairs.filter(
+            ([p, v]) => p !== pOrig || v !== vOrig
+          );
+          const pairs = availablePairs.length > 0 ? availablePairs : mentalPairs;
+          const pairIndex = (Math.max(1, mutationRound) - 1) % pairs.length;
+          const [newP, newV] = pairs[pairIndex];
           const newAns = mode === "direct" ? newP / 100 * newV : mode === "discount" ? (1 - newP / 100) * newV : (1 + newP / 100) * newV;
-          const hasCurrency = /R\$/i.test(shortAns);
-          const formattedAns = hasCurrency ? `R$ ${newAns}` : String(newAns);
+          const currencyPrefix = shortAns.match(/^\s*(R\$|US\$)\s*/i)?.[1] || "";
+          const formattedAns = currencyPrefix ? `${currencyPrefix} ${newAns}` : String(newAns);
           let mutatedFront = frontPlain.replace(pctMatch[1] + "%", `${newP}%`).replace(pctMatch[1] + " %", `${newP}%`);
           mutatedFront = mutatedFront.replace(pctMatch[2], String(newV));
-          const stepExplain = mode === "direct" ? `${formattedAns}<br>• De cabeça: ${newP}% de ${newV} = (${newP} × ${newV}) ÷ 100 = ${newAns}.` : mode === "discount" ? `${formattedAns}<br>• Desconto de ${newP}% sobre ${newV} = ${newV} - ${newP / 100 * newV} = ${newAns}.` : `${formattedAns}<br>• Acréscimo de ${newP}% sobre ${newV} = ${newV} + ${newP / 100 * newV} = ${newAns}.`;
+          const stepExplain = mode === "direct" ? `${formattedAns}<br>• De cabeça: ${newP}% de ${currencyPrefix}${currencyPrefix ? " " : ""}${newV} = (${newP} × ${newV}) ÷ 100 = ${newAns}.` : mode === "discount" ? `${formattedAns}<br>• Desconto de ${newP}% sobre ${currencyPrefix}${currencyPrefix ? " " : ""}${newV} = ${newV} - ${newP / 100 * newV} = ${newAns}.` : `${formattedAns}<br>• Acréscimo de ${newP}% sobre ${currencyPrefix}${currencyPrefix ? " " : ""}${newV} = ${newV} + ${newP / 100 * newV} = ${newAns}.`;
           return {
-            front: mutatedFront,
+            front: withMutationCycle(mutatedFront, mutationRound, pairs.length),
             mental_answer: formattedAns,
             quiz_answer: formattedAns,
             back: stepExplain,
@@ -36211,7 +36410,7 @@ ${cropping && imageUrl && jsx`<${ImageCropperModal}
           const fAns = `${nAns}${unitSuffix}`;
           const fFront = frontPlain.slice(0, numTokens[0].index) + String(na) + frontPlain.slice(numTokens[0].index + numTokens[0][0].length, numTokens[1].index) + String(nb) + frontPlain.slice(numTokens[1].index + numTokens[1][0].length);
           return {
-            front: fFront,
+            front: withMutationCycle(fFront, mutationRound, factors.length),
             mental_answer: fAns,
             quiz_answer: fAns,
             back: `${fAns}<br>• Cálculo mental: $${na} \\times ${nb} = ${nAns}$${unitSuffix}.`,
@@ -36237,7 +36436,7 @@ ${cropping && imageUrl && jsx`<${ImageCropperModal}
           const fAns = `${nAns}${unitSuffix}`;
           const fFront = frontPlain.slice(0, numTokens[0].index) + String(na) + frontPlain.slice(numTokens[0].index + numTokens[0][0].length, numTokens[1].index) + String(nb) + frontPlain.slice(numTokens[1].index + numTokens[1][0].length);
           return {
-            front: fFront,
+            front: withMutationCycle(fFront, mutationRound, pairs.length),
             mental_answer: fAns,
             quiz_answer: fAns,
             back: `${fAns}<br>• Cálculo mental: $\\frac{${na}}{${nb}} = ${nAns}$${unitSuffix}.`,
@@ -36248,6 +36447,159 @@ ${cropping && imageUrl && jsx`<${ImageCropperModal}
       }
     }
     return null;
+  }
+  function getMentalConceptName(card = {}) {
+    const answerKey = normalizeForExactCompare(extractShortMentalAnswer2(card));
+    const containsAnswer = (text) => Boolean(answerKey && normalizeForExactCompare(text).includes(answerKey));
+    const cachedName = String(card._mentalConceptName || "");
+    if (cachedName && !containsAnswer(cachedName)) return cachedName;
+    const title = cleanPlainAnswer(card.title ?? "").replace(/\s*\?\s*$/, "").trim();
+    if (title && !/^(?:conceito|cartão|cartao|questão|questao|card)\b/i.test(title) && !containsAnswer(title)) {
+      return title.slice(0, 100);
+    }
+    const front = cleanPlainAnswer(card.front ?? "").replace(/\s*\?\s*$/, "").trim();
+    if (front) {
+      const withoutQuestion = front.replace(/^(?:qual|quais|o que|quanto|quantos|quantas)\s+(?:é|são)\s+/i, "").replace(/^(?:qual|quais|o que|quanto|quantos|quantas|defina|explique|calcule|descubra|resolva)\b[\s:]*/i, "").trim();
+      const conceptSource = withoutQuestion === front ? front : withoutQuestion;
+      const concept = conceptSource.replace(/^(?:o|a|os|as)\s+(?:resultado|valor)\b.*$/i, "").trim().slice(0, 100);
+      if (concept && !containsAnswer(concept)) return concept;
+    }
+    return "o conceito apresentado";
+  }
+  function safeMentalConceptName(card, answer) {
+    const concept = getMentalConceptName(card);
+    return promptRevealsAnswer(concept, answer) ? "o conceito apresentado" : concept;
+  }
+  function safeMentalConceptPrompt(card, answer, occurrenceIdx = 0) {
+    const concept = safeMentalConceptName(card, answer);
+    const occurrence = Math.max(0, Math.floor(Number(occurrenceIdx) || 0));
+    const cycle = Math.floor(occurrence / 4);
+    const prefix = cycle > 0 ? `Revisão ${cycle + 1}: ` : "";
+    const prompts = [
+      `Qual é a ideia central de "${concept}"?`,
+      `Complete a definição de "${concept}": ______`,
+      `Sem consultar o cartão, explique "${concept}" em uma frase curta.`,
+      `Aplique "${concept}" a um exemplo novo: qual é o ponto central?`
+    ];
+    return `${prefix}${prompts[occurrence % 4]}`;
+  }
+  function makeMentalConceptCloze(card = {}, answer = "") {
+    const toPlain = (value) => stripHtmlKeepMath(unwrapAllClozeText(String(value || ""))).replace(/\s+/g, " ").trim();
+    const front = toPlain(card.front);
+    const back = toPlain(card.back);
+    const countOccurrences = (text, needle) => {
+      let count = 0;
+      let index = text.indexOf(needle);
+      while (index >= 0) {
+        count += 1;
+        index = text.indexOf(needle, index + needle.length);
+      }
+      return count;
+    };
+    const candidates = Array.from(
+      new Set([answer, cleanPlainAnswer(answer)].map((value) => cleanPlainAnswer(value)).filter(Boolean))
+    );
+    const sources = [
+      { text: back, other: front },
+      { text: front, other: back }
+    ];
+    for (const candidate of candidates) {
+      const needle = candidate.toLocaleLowerCase("pt-BR");
+      if (needle.length < 2 || needle.length > 80) continue;
+      for (const source of sources) {
+        const plain = source.text;
+        const lowerPlain = plain.toLocaleLowerCase("pt-BR");
+        const lowerOther = source.other.toLocaleLowerCase("pt-BR");
+        if (plain.length <= needle.length + 8 || countOccurrences(lowerPlain, needle) !== 1 || countOccurrences(lowerOther, needle) !== 0) {
+          continue;
+        }
+        const index = lowerPlain.indexOf(needle);
+        const masked = `${plain.slice(0, index)}______${plain.slice(index + needle.length)}`.replace(/\s+/g, " ").trim();
+        if (masked && masked !== plain) return masked;
+      }
+    }
+    return "";
+  }
+  function buildConceptualMentalVariant(card = {}, occurrenceIdx = 0, siblingPool = []) {
+    const conceptName = getMentalConceptName(card);
+    const answer = extractShortMentalAnswer2(card);
+    if (!answer || answer === "Confirmar") return null;
+    const occurrence = Math.max(0, Math.floor(Number(occurrenceIdx) || 0));
+    const mode = occurrence % 4;
+    const cycle = Math.floor(occurrence / 4);
+    const withConceptCycle = (front) => cycle > 0 ? `Revisão ${cycle + 1}: ${front}` : front;
+    const originalBack = String(card.back ?? "");
+    const originalFront = String(card.front ?? "");
+    const base = {
+      back: originalBack || answer,
+      mental_answer: answer,
+      quiz_answer: card.quiz_answer || answer,
+      distractors: card.distractors || [],
+      isConceptualMutation: true,
+      conceptName
+    };
+    const numericAnswer = extractLeadingNumericCore(normalizeForExactCompare(answer));
+    if (numericAnswer && originalFront && /\d/.test(originalFront)) {
+      const numericBody = cleanPlainAnswer(originalFront).replace(/\?+$/, "").replace(/^(?:qual|quais|o que|quanto|quantos|quantas)\s+(?:é|são)\s+/i, "").replace(/^(?:calcule|descubra|determine|resolva)(?:\s+de cabeça)?[\s:]+/i, "").replace(/^(?:o|a|os|as)\s+(?:resultado|valor)\s*(?:de\s*)?/i, "").replace(/^(?:resultado|valor)\s*(?:de\s*)?/i, "").trim();
+      const body = numericBody || cleanPlainAnswer(originalFront);
+      const numericPrompts = [
+        `Calcule de cabeça: ${body} = ?`,
+        `Sem calculadora, resolva: ${body}`,
+        `Pratique "${conceptName}": ${body}`,
+        `Revise "${conceptName}": qual é o resultado de ${body}?`
+      ];
+      return {
+        ...base,
+        front: withConceptCycle(numericPrompts[mode]),
+        badgeMode: "Cálculo · conceito"
+      };
+    }
+    if (mode === 1) {
+      const cloze = makeMentalConceptCloze(card, answer);
+      if (cloze) {
+        return {
+          ...base,
+          front: withConceptCycle(`Complete a ideia de "${conceptName}": ${cloze}`),
+          badgeMode: "Conceito · lacuna"
+        };
+      }
+      return {
+        ...base,
+        front: withConceptCycle(`Complete a definição de "${conceptName}": ______`),
+        badgeMode: "Conceito · completar"
+      };
+    }
+    if (mode === 2) {
+      return {
+        ...base,
+        front: withConceptCycle(`Sem consultar o cartão, explique "${conceptName}" em uma frase curta.`),
+        badgeMode: "Conceito · explicar"
+      };
+    }
+    if (mode === 3) {
+      const sibling = siblingPool[occurrence % Math.max(1, siblingPool.length)];
+      if (sibling) {
+        return {
+          ...base,
+          front: withConceptCycle(`Compare "${conceptName}" com "${sibling}": qual é a ideia central de "${conceptName}"?`),
+          badgeMode: "Conceito · comparar"
+        };
+      }
+      return {
+        ...base,
+        front: withConceptCycle(`Aplique "${conceptName}" a um exemplo novo: qual é o ponto central?`),
+        badgeMode: "Conceito · aplicar"
+      };
+    }
+    const literalFront = cleanPlainAnswer(originalFront);
+    const prompt = `Qual é a ideia central de "${conceptName}"?`;
+    return {
+      ...base,
+      front: withConceptCycle(
+        literalFront === prompt ? `Sem consultar o cartão, ${prompt.charAt(0).toLowerCase()}${prompt.slice(1)}` : prompt
+      ),
+      badgeMode: "Conceito · definição"
+    };
   }
   function materializeMentalQuestion(card = {}, occurrenceIdx = 0, sequenceNumber = 1, extraSiblings = []) {
     let variants = [];
@@ -36265,30 +36617,49 @@ ${cropping && imageUrl && jsx`<${ImageCropperModal}
       {
         front: card.front,
         back: card.back,
-        mental_answer: card.mental_answer || "",
-        quiz_answer: card.quiz_answer || "",
-        cloze_sentence: card.cloze_sentence || "",
-        cloze_target: card.cloze_target || "",
+        mental_answer: card.mental_answer ?? "",
+        quiz_answer: card.quiz_answer ?? "",
+        cloze_sentence: card.cloze_sentence ?? "",
+        cloze_target: card.cloze_target ?? "",
         distractors: cardDistractors
       },
       ...variants
     ];
-    const siblingPool = [
+    const siblingSources = [
       ...Array.isArray(card._siblingQuizPool) ? card._siblingQuizPool : [],
       ...Array.isArray(extraSiblings) ? extraSiblings : []
-    ].map((s) => typeof s === "object" && s !== null ? extractShortMentalAnswer(s) : String(s || "")).filter(Boolean);
-    let activeVariant = basePool[occurrenceIdx % basePool.length];
-    let badgeMode = occurrenceIdx > 0 && variants.length > 0 ? `Variação ${occurrenceIdx % basePool.length + 1}` : "";
-    if (occurrenceIdx >= basePool.length) {
-      const extraRound = occurrenceIdx - basePool.length + 1;
-      const mathMut = trySynthesizeVerifiedMathMutation(card, extraRound);
-      if (mathMut) {
+    ];
+    const siblingPool = siblingSources.map((s) => typeof s === "object" && s !== null ? extractShortMentalAnswer2(s) : String(s || "")).filter(Boolean);
+    const siblingConceptNames = siblingSources.filter((s) => s && typeof s === "object").map((s) => getMentalConceptName(s)).filter((name) => name && name !== getMentalConceptName(card));
+    let activeVariant = occurrenceIdx < basePool.length ? basePool[occurrenceIdx] : basePool[0];
+    let badgeMode = occurrenceIdx > 0 && variants.length > 0 ? `Variação ${Math.min(occurrenceIdx, basePool.length - 1) + 1}` : "";
+    const reservedFronts = new Set(
+      basePool.map((variant) => normalizeForExactCompare(variant.front || "")).filter(Boolean)
+    );
+    const isNativeMental = Boolean(card.is_mental_speed);
+    const isAfterStaticPool = occurrenceIdx >= basePool.length;
+    const isOriginalCommonCard = !isNativeMental && occurrenceIdx === 0;
+    const explicitMentalSteps = getMentalSteps(card.mental_steps);
+    const hasExplicitMentalSteps = explicitMentalSteps.length >= 2;
+    if (hasExplicitMentalSteps) {
+      activeVariant = basePool[0];
+      badgeMode = "";
+    }
+    const shouldTryMathMutation = !hasExplicitMentalSteps && (isNativeMental && isAfterStaticPool || isOriginalCommonCard || !isNativeMental && isAfterStaticPool);
+    if (shouldTryMathMutation) {
+      const extraRound = isAfterStaticPool ? occurrenceIdx - basePool.length + 1 : 1;
+      const mathRound = isNativeMental ? extraRound : isOriginalCommonCard ? 1 : extraRound + 1;
+      const mathMut = trySynthesizeVerifiedMathMutation(card, mathRound);
+      const normalizedOriginal = normalizeForExactCompare(card.front);
+      const normalizedActive = normalizeForExactCompare(activeVariant.front);
+      const normalizedMath = normalizeForExactCompare(mathMut?.front || "");
+      if (mathMut && normalizedMath !== normalizedOriginal && normalizedMath !== normalizedActive && !reservedFronts.has(normalizedMath)) {
         activeVariant = {
           ...activeVariant,
           ...mathMut
         };
-        badgeMode = `Valores dinâmicos #${extraRound}`;
-      } else if (extraRound % 2 === 1 && activeVariant.cloze_sentence && /\{\{c\d+::/i.test(activeVariant.cloze_sentence) && activeVariant.cloze_target && cleanPlainAnswer(activeVariant.cloze_target).length <= 42) {
+        badgeMode = `Valores dinâmicos #${mathRound}`;
+      } else if (isAfterStaticPool && extraRound === 1 && activeVariant.cloze_sentence && /\{\{c\d+::/i.test(activeVariant.cloze_sentence) && activeVariant.cloze_target && cleanPlainAnswer(activeVariant.cloze_target).length <= 42) {
         const blanked = maskClozeAsBlank(activeVariant.cloze_sentence);
         const targetClean = stripHtmlKeepMath(unwrapAllClozeText(activeVariant.cloze_target)).trim();
         if (blanked && targetClean) {
@@ -36303,17 +36674,43 @@ ${cropping && imageUrl && jsx`<${ImageCropperModal}
         }
       }
     }
+    const shouldReformulateConcept = !hasExplicitMentalSteps && (isOriginalCommonCard || isAfterStaticPool);
+    const hasSpecialVariant = activeVariant.isDynamicMutation || badgeMode === "Lacuna rápida";
+    if (shouldReformulateConcept && !hasSpecialVariant) {
+      const conceptualVariant = buildConceptualMentalVariant(
+        card,
+        occurrenceIdx,
+        siblingConceptNames
+      );
+      if (conceptualVariant) {
+        activeVariant = { ...activeVariant, ...conceptualVariant };
+        badgeMode = conceptualVariant.badgeMode;
+      }
+    }
     const activeVariantDistractors = normalizeStringList(activeVariant.distractors);
     const effectiveCard = {
       ...card,
-      front: activeVariant.front || card.front,
-      back: activeVariant.back || card.back,
-      mental_answer: activeVariant.mental_answer || "",
-      quiz_answer: activeVariant.quiz_answer || card.quiz_answer || "",
+      mental_steps: explicitMentalSteps,
+      front: activeVariant.front ?? card.front,
+      back: activeVariant.back ?? card.back,
+      mental_answer: activeVariant.mental_answer ?? "",
+      quiz_answer: activeVariant.quiz_answer ?? card.quiz_answer ?? "",
       distractors: activeVariantDistractors.length > 0 ? activeVariantDistractors : cardDistractors
     };
+    const shortAnswer = extractShortMentalAnswer2(effectiveCard);
+    const preservedSourceFront = hasExplicitMentalSteps || occurrenceIdx < basePool.length && (isNativeMental || occurrenceIdx > 0);
+    if (!preservedSourceFront && promptRevealsAnswer(effectiveCard.front, shortAnswer)) {
+      const safeConcept = safeMentalConceptPrompt(card, shortAnswer, occurrenceIdx);
+      effectiveCard.front = safeConcept;
+      activeVariant = {
+        ...activeVariant,
+        isDynamicMutation: false,
+        isConceptualMutation: true,
+        conceptName: safeMentalConceptName(card, shortAnswer)
+      };
+      badgeMode = "Conceito · definição";
+    }
     const steps = badgeMode === "Lacuna rápida" || activeVariant.isDynamicMutation ? [] : buildMentalStepsForCard(effectiveCard, sequenceNumber);
-    const shortAnswer = extractShortMentalAnswer(effectiveCard);
     const balancedQuiz = buildBalancedQuizSet(
       {
         ...effectiveCard,
@@ -36333,6 +36730,10 @@ ${cropping && imageUrl && jsx`<${ImageCropperModal}
     if (options.length > 0 && !options.some((o) => o.isCorrect)) {
       options[0].isCorrect = true;
     }
+    let fallbackFront = card.cloze_sentence ? maskClozeAsBlank(card.cloze_sentence) || card.cloze_sentence : safeMentalConceptPrompt(card, shortAnswer, occurrenceIdx);
+    if (promptRevealsAnswer(fallbackFront, shortAnswer)) {
+      fallbackFront = safeMentalConceptPrompt(card, shortAnswer, occurrenceIdx);
+    }
     const normTarget = normalizeForExactCompare(shortAnswer);
     const canInstantAutoCheck = steps.length > 0 ? cleanPlainAnswer(steps[0].answer).length <= 28 : normTarget.length >= 1 && normTarget.length <= 28;
     return {
@@ -36341,7 +36742,7 @@ ${cropping && imageUrl && jsx`<${ImageCropperModal}
       deckId: card.deck_id,
       deckTitle: card.deck_title || "Baralho",
       title: card.title || "",
-      front: effectiveCard.front,
+      front: effectiveCard.front || fallbackFront,
       shortAnswer,
       quizAnswer: balancedQuiz.correctOption || shortAnswer,
       fullBack: effectiveCard.back || "",
@@ -36351,6 +36752,8 @@ ${cropping && imageUrl && jsx`<${ImageCropperModal}
       imageUrl: card.image_url || "",
       badgeMode,
       isNativeMentalSpeed: Boolean(card.is_mental_speed),
+      isConceptual: Boolean(activeVariant.isConceptualMutation),
+      conceptName: activeVariant.conceptName || getMentalConceptName(card),
       isMultiStep: steps.length >= 2,
       steps,
       options,
@@ -36392,10 +36795,18 @@ ${cropping && imageUrl && jsx`<${ImageCropperModal}
     }
     return { correct: false, note: "" };
   }
+  function isMentalSpeedCandidate2(card = {}) {
+    return isMentalSpeedCandidate(card);
+  }
+  function extractMentalConcepts(cards = []) {
+    return (cards || []).filter(isMentalSpeedCandidate2).map((card, index) => ({
+      ...card,
+      _mentalConceptId: String(card.uid ?? card.id ?? `concept-${index}`),
+      _mentalConceptName: getMentalConceptName(card)
+    }));
+  }
   function prepareMentalSpeedPool(cards = [], order = "random") {
-    const usable = (cards || []).filter(
-      (c) => c && !c.suspended && c.card_type !== "html_interactive" && (c.front || c.title)
-    );
+    const usable = extractMentalConcepts(cards);
     if (usable.length === 0) return [];
     const shuffle = (arr) => {
       const copy = [...arr];
@@ -36437,7 +36848,9 @@ ${cropping && imageUrl && jsx`<${ImageCropperModal}
     buildNumericMentalDistractors,
     checkInstantZetamacMatch,
     evaluateMentalSpeedAnswer,
-    extractShortMentalAnswer,
+    extractMentalConcepts,
+    isMentalSpeedCandidate: isMentalSpeedCandidate2,
+    extractShortMentalAnswer: extractShortMentalAnswer2,
     materializeMentalQuestion,
     prepareMentalSpeedPool
   });
@@ -36487,15 +36900,17 @@ ${cropping && imageUrl && jsx`<${ImageCropperModal}
     const [elapsedMs, setElapsedMs] = useState31(0);
     const [inputMode, setInputMode] = useState31("hybrid");
     const [instantAutoAdvance, setInstantAutoAdvance] = useState31(true);
-    const cursorRef = useRef12(0);
-    const occurrencesRef = useRef12({});
+    const cursorRef = useRef12(rawPool.length > 0 ? 1 : 0);
+    const occurrencesRef = useRef12(
+      rawPool.length > 0 ? { [rawPool[0].id]: 1 } : {}
+    );
     const retryQueueRef = useRef12([]);
     const reviewedCardIdsRef = useRef12(/* @__PURE__ */ new Set());
     const questionStartMsRef = useRef12(Date.now());
     const inputRef = useRef12(null);
     const [sequenceNum, setSequenceNum] = useState31(1);
     const [currentItem, setCurrentItem] = useState31(
-      () => rawPool.length > 0 ? materializeMentalQuestion(rawPool[0], 0, 1) : null
+      () => rawPool.length > 0 ? materializeMentalQuestion(rawPool[0], 0, 1, rawPool.slice(1, 13)) : null
     );
     const [activeStepIdx, setActiveStepIdx] = useState31(0);
     const [completedSteps, setCompletedSteps] = useState31([]);
@@ -36573,7 +36988,12 @@ ${cropping && imageUrl && jsx`<${ImageCropperModal}
         }
         const prevOcc = Number(occurrencesRef.current[chosenCard.id] || 0);
         occurrencesRef.current[chosenCard.id] = prevOcc + 1;
-        const nextQ = materializeMentalQuestion(chosenCard, prevOcc, nextSeq);
+        const nextQ = materializeMentalQuestion(
+          chosenCard,
+          prevOcc,
+          nextSeq,
+          activePool.filter((card) => card.id !== chosenCard.id).slice(0, 12)
+        );
         setSequenceNum(nextSeq);
         setCurrentItem(nextQ);
         setActiveStepIdx(0);
@@ -36611,7 +37031,9 @@ ${cropping && imageUrl && jsx`<${ImageCropperModal}
         setCompletedSteps([]);
         setTypedValue("");
         questionStartMsRef.current = Date.now();
-        setCurrentItem(freshPool[0] ? materializeMentalQuestion(freshPool[0], 0, 1) : null);
+        setCurrentItem(
+          freshPool[0] ? materializeMentalQuestion(freshPool[0], 0, 1, freshPool.slice(1, 13)) : null
+        );
       },
       [rawPool, timerDurationSec, targetCount]
     );
@@ -36754,9 +37176,9 @@ ${cropping && imageUrl && jsx`<${ImageCropperModal}
       return jsx`<div className="fixed inset-0 z-50 bg-slate-50 overflow-y-auto p-4 sm:p-6">
       <div className="ag-speed-shell py-8 space-y-4 animate-pop">
         <div className="rounded-2xl bg-white border border-slate-200 p-6 text-center space-y-3">
-          <h2 className="text-lg font-bold text-slate-900">Nenhum cartão disponível</h2>
+          <h2 className="text-lg font-bold text-slate-900">Nenhum conceito disponível</h2>
           <p className="text-xs sm:text-sm text-slate-600">
-            Selecione ao menos um baralho ou pasta com cartões ativos na aba Praticar.
+            Selecione ao menos um baralho ou pasta com cartões ativos na aba Praticar. O Speed Mental usa os conceitos de todos eles para gerar as questões.
           </p>
           <button
             type="button"
@@ -36790,7 +37212,7 @@ ${cropping && imageUrl && jsx`<${ImageCropperModal}
               </h1>
             </div>
             <p className="text-xs text-slate-500">
-              ${sessionData.deckTitle || "Todos os conteúdos selecionados"} · ${pool.length} ${pool.length === 1 ? "conceito-base" : "conceitos-base"}
+              ${sessionData.deckTitle || "Todos os conteúdos selecionados"} · ${pool.length} ${pool.length === 1 ? "conceito-base" : "conceitos-base"} · questões reformuladas
             </p>
           </div>
         </div>
@@ -36850,17 +37272,16 @@ ${cropping && imageUrl && jsx`<${ImageCropperModal}
             type="text"
             inputMode="numeric"
             pattern="[0-9]*"
-            maxLength=${4}
             placeholder="Qtd livre"
-            title="Digite qualquer quantidade exata de questões"
+            title="Digite qualquer quantidade positiva de questões, sem limite fixo"
             aria-label="Quantidade personalizada de questões"
             value=${customQtyDraft}
             onChange=${(e) => {
       const digits = String(e.target.value || "").replace(/\D+/g, "");
       setCustomQtyDraft(digits);
-      const n = parseInt(digits, 10);
-      if (Number.isFinite(n) && n >= 1) {
-        setTargetCount(Math.min(5e3, n));
+      const n = Number(digits);
+      if (Number.isSafeInteger(n) && n >= 1) {
+        setTargetCount(n);
         if (finished && solvedCount < n) setFinished(false);
       }
     }}

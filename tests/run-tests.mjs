@@ -4601,6 +4601,7 @@ await test('76. Modo Speed Mental (Zetamac / MatSpeed) infinito ou quantidade li
   assert.equal(infSession.infinite, true);
   assert.equal(infSession.targetCount, null);
   assert.equal(infSession.mentalCards.length, 3);
+  assert.equal(infSession.conceptCount, infSession.mentalCards.length);
 
   const customSession = await (
     await globalThis.fetch(`/api/session?deckId=${targetDeckId}&mode=mental_speed&limit=135`)
@@ -4639,6 +4640,9 @@ await test('76. Modo Speed Mental (Zetamac / MatSpeed) infinito ou quantidade li
   assert.equal(qMulti.steps.length, 3, 'Preserva as 3 etapas encadeadas');
   assert.equal(qMulti.steps[0].answer, '20 m/s');
   assert.equal(qMulti.steps[2].answer, '200 m');
+  const qMultiLater = materializeMentalQuestion(multiCard, 4, 5);
+  assert.equal(qMultiLater.front, multiCard.front, 'Cartão nativo com etapas também mantém o problema original');
+  assert.equal(qMultiLater.steps.length, 3, 'Etapas nativas continuam intactas nas rodadas seguintes');
   assert.equal(
     parseProgressiveResolution(multiCard.back).isMultiStep,
     true,
@@ -4904,9 +4908,10 @@ await test('77. Speed Mental sem dígitos (prosa, LaTeX, sem distractors) e rend
         }}
         onExit=${() => {}} />`,
     );
-    assert.ok(msProseText.includes('Speed Mental'), 'Renderiza cabeçalho do Speed Mental com cartão em prosa');
+  assert.ok(msProseText.includes('Speed Mental'), 'Renderiza cabeçalho do Speed Mental com cartão em prosa');
+  assert.ok(msProseText.includes('Confirmar'), 'Renderiza o botão Confirmar para validar a resposta');
 
-    const arenaText = mountAndVerify(
+  const arenaText = mountAndVerify(
       jsx`<${AG.ArenaView}
         decks=${boot.decks}
         folderMeta=${boot.folderMeta}
@@ -5859,6 +5864,466 @@ await test('89. Sincronização e backup preservam órfãos, conflitos e capital
   });
   assert.equal(rejectedBackup.status, 400, await rejectedBackup.clone().text());
   assert.equal(JSON.stringify(await loadStateAsync()), beforeInvalidBackup, 'Backup inválido não mutuou o estado');
+});
+
+await test('90. Speed Mental reformula conceitos de toda a seleção e aceita metas maiores que o pool', async () => {
+  const {
+    evaluateMentalSpeedAnswer,
+    extractMentalConcepts,
+    isMentalSpeedCandidate,
+    materializeMentalQuestion,
+    prepareMentalSpeedPool,
+  } = await import('../js/core/mental-speed-engine.js');
+
+  const sourceCards = [
+    {
+      id: 9101,
+      title: 'Propriedade Comutativa',
+      front: 'O que garante a propriedade comutativa da adição?',
+      back: 'A ordem das parcelas não altera a soma.',
+      distractors: ['Agrupar inverte o sinal', 'Somar zero dobra', 'Depende dos parênteses'],
+    },
+    {
+      id: 9102,
+      title: 'Mitocôndria',
+      front: 'Qual organela produz ATP na respiração aeróbica?',
+      back: 'Mitocôndria.<br>• Usa oxigênio para produzir ATP.',
+      distractors: ['Cloroplasto', 'Lisossomo', 'Complexo de Golgi'],
+    },
+    {
+      id: 9103,
+      title: 'Porcentagem de cabeça',
+      front: 'Quanto é 15% de 80?',
+      back: '12',
+      is_mental_speed: true,
+      mental_answer: '12',
+      quiz_answer: '12',
+    },
+    { id: 9104, title: 'Suspenso', front: 'Não usar', back: 'Não usar', suspended: true },
+    { id: 9105, title: 'Interativo', front: 'Não usar', card_type: 'html_interactive' },
+    { id: 9106, title: 'Somente título, sem conteúdo' },
+    { id: 9108, title: 'Frente sem resposta', front: 'Pergunta sem resposta?' },
+    { id: 9109, back: 'Resposta sem pergunta' },
+  ];
+
+  const concepts = extractMentalConcepts(sourceCards);
+  assert.equal(concepts.length, 3, 'Todos os cartões elegíveis viram conceitos-base');
+  const pool = prepareMentalSpeedPool(sourceCards, 'random');
+  assert.deepEqual(
+    new Set(pool.map((card) => card.id)),
+    new Set([9101, 9102, 9103]),
+    'A ordenação não descarta conceitos da seleção',
+  );
+
+  const textual = concepts.find((card) => card.id === 9101);
+  const first = materializeMentalQuestion(textual, 0, 1, concepts);
+  const second = materializeMentalQuestion(textual, 1, 2, concepts);
+  assert.notEqual(first.front, textual.front, 'Não reproduz o enunciado literal do cartão');
+  assert.notEqual(first.front, second.front, 'Repetições mudam a formulação da questão');
+  assert.equal(first.isConceptual, true);
+  assert.equal(first.shortAnswer, second.shortAnswer, 'Reformular não inventar outro gabarito');
+  const textualCycle = Array.from({ length: 8 }, (_, index) =>
+    materializeMentalQuestion(textual, index, index + 1, concepts),
+  );
+  assert.equal(
+    new Set(textualCycle.map((question) => question.front)).size,
+    8,
+    'Ciclos posteriores não repetem literalmente a mesma reformulação',
+  );
+
+  const numericCard = {
+    id: 9107,
+    title: 'Porcentagem',
+    front: 'Quanto é 15% de 80?',
+    back: '12',
+    mental_answer: '12',
+    quiz_answer: '12',
+  };
+  const numericQuestions = Array.from({ length: 6 }, (_, index) =>
+    materializeMentalQuestion(numericCard, index, index + 1, []),
+  );
+  assert.ok(numericQuestions.every((question) => question.front !== numericCard.front));
+  assert.notEqual(numericQuestions[0].shortAnswer, '12');
+  assert.equal(new Set(numericQuestions.map((question) => question.front)).size, 6);
+  assert.ok(numericQuestions.every((question) => question.front.includes('%')));
+  const longNumericCycle = Array.from({ length: 30 }, (_, index) =>
+    materializeMentalQuestion(numericCard, index, index + 1, []),
+  );
+  assert.equal(
+    new Set(longNumericCycle.map((question) => question.front)).size,
+    longNumericCycle.length,
+    'Novas voltas numéricas não repetem literalmente a questão',
+  );
+  for (const [id, front, answer] of [
+    [9120, '3 × 4 = ?', '12'],
+    [9121, '12 ÷ 3 = ?', '4'],
+  ]) {
+    const card = { id, front, back: answer, mental_answer: answer, is_mental_speed: true };
+    const cycle = Array.from({ length: 20 }, (_, index) =>
+      materializeMentalQuestion(card, index, index + 1, []),
+    );
+    assert.equal(new Set(cycle.map((question) => question.front)).size, cycle.length);
+  }
+
+  const nativeCurrencyCard = {
+    id: 9116,
+    title: 'Desconto em moeda',
+    front: 'Quanto é o desconto de 20% em R$ 150?',
+    back: 'R$ 120',
+    mental_answer: 'R$ 120',
+    is_mental_speed: true,
+  };
+  const nativeCurrencyOriginal = materializeMentalQuestion(nativeCurrencyCard, 0, 1, []);
+  assert.equal(nativeCurrencyOriginal.front, nativeCurrencyCard.front);
+  assert.equal(nativeCurrencyOriginal.shortAnswer, 'R$ 120');
+  const nativeCurrencyMutation = materializeMentalQuestion(nativeCurrencyCard, 1, 2, []);
+  assert.ok(nativeCurrencyMutation.badgeMode.includes('Valores dinâmicos'));
+  assert.ok(nativeCurrencyMutation.front.includes('R$'));
+  assert.equal(nativeCurrencyMutation.shortAnswer, 'R$ 126');
+  assert.ok(nativeCurrencyMutation.fullBack.includes('sobre R$ 140'));
+  const nativeVariantCard = {
+    id: 9122,
+    front: 'Quanto é 15% de 80?',
+    back: '12',
+    mental_answer: '12',
+    is_mental_speed: true,
+    variants: [
+      { front: 'Quanto é 25% de 160?', back: '40', mental_answer: '40', quiz_answer: '40' },
+    ],
+  };
+  const nativeVariantCycle = Array.from({ length: 40 }, (_, index) =>
+    materializeMentalQuestion(nativeVariantCard, index, index + 1, []),
+  );
+  assert.equal(nativeVariantCycle[1].front, nativeVariantCard.variants[0].front, 'A variante salva é preservada na primeira passagem');
+  assert.equal(
+    new Set(nativeVariantCycle.map((question) => question.front)).size,
+    nativeVariantCycle.length,
+    'Mutações não colidem com variantes nativas já salvas',
+  );
+
+  const nativeDollarCard = {
+    ...nativeCurrencyCard,
+    front: 'Quanto é o desconto de 20% em US$ 150?',
+    back: 'US$ 120',
+    mental_answer: 'US$ 120',
+  };
+  const nativeDollarMutation = materializeMentalQuestion(nativeDollarCard, 1, 2, []);
+  assert.equal(nativeDollarMutation.shortAnswer, 'US$ 126', 'A mutação preserva a moeda US$');
+  assert.ok(nativeDollarMutation.fullBack.includes('sobre US$ 140'), 'A explicação preserva US$');
+  assert.equal(
+    evaluateMentalSpeedAnswer('120', {
+      shortAnswer: 'R$ 120',
+      quizAnswer: 'R$ 120',
+      fullBack: 'R$ 120',
+    }).correct,
+    true,
+    'A normalização de moeda não impede a validação numérica',
+  );
+
+  const unsupportedNumericCard = {
+    id: 9110,
+    title: 'Adição de cabeça',
+    front: 'Calcule o resultado de 7 + 5?',
+    back: '12',
+    mental_answer: '12',
+  };
+  const unsupportedNumericQuestion = materializeMentalQuestion(unsupportedNumericCard, 0, 1, []);
+  assert.equal(unsupportedNumericQuestion.shortAnswer, '12');
+  assert.ok(unsupportedNumericQuestion.front.includes('7 + 5'));
+  assert.ok(!unsupportedNumericQuestion.front.includes(unsupportedNumericCard.front));
+  assert.ok(!unsupportedNumericQuestion.front.includes('de é'));
+
+  const leakyNumericCard = {
+    id: 9123,
+    title: 'Cálculo',
+    front: 'Calcule 7 + 5, resultado 12?',
+    back: '12',
+    mental_answer: '12',
+  };
+  const leakyNumericCycle = Array.from({ length: 12 }, (_, index) =>
+    materializeMentalQuestion(leakyNumericCard, index, index + 1, []),
+  );
+  assert.ok(
+    leakyNumericCycle.every((question) => !question.front.includes('12')),
+    'Nenhuma reformulação nova expõe o gabarito no enunciado',
+  );
+  assert.equal(
+    new Set(leakyNumericCycle.map((question) => question.front)).size,
+    leakyNumericCycle.length,
+    'O fallback de segurança também varia entre os ciclos',
+  );
+
+  const commonWithVariant = {
+    ...numericCard,
+    id: 9111,
+    variants: [
+      {
+        front: 'Quanto é 25% de 160?',
+        mental_answer: '40',
+        quiz_answer: '40',
+        back: '40',
+      },
+    ],
+  };
+  const preservedVariant = materializeMentalQuestion(commonWithVariant, 1, 2, []);
+  assert.equal(preservedVariant.front, commonWithVariant.variants[0].front);
+  assert.equal(preservedVariant.shortAnswer, '40');
+
+  const commonStepCard = {
+    id: 9112,
+    title: 'Resolução em etapas',
+    front: 'Quanto é 15% de 80?',
+    back: '12',
+    mental_steps: [
+      { prompt: 'Etapa 1: qual é 10% de 80?', answer: '8' },
+      { prompt: 'Etapa 2: qual é o resultado?', answer: '12' },
+    ],
+  };
+  const commonStepQuestion = materializeMentalQuestion(commonStepCard, 0, 1, []);
+  assert.equal(commonStepQuestion.isMultiStep, true);
+  assert.equal(commonStepQuestion.steps.length, 2);
+  assert.equal(commonStepQuestion.shortAnswer, '12');
+  assert.equal(commonStepQuestion.front, commonStepCard.front, 'O problema principal de etapas explícitas não é reformulado');
+  assert.equal(commonStepQuestion.badgeMode.includes('Valores dinâmicos'), false);
+  assert.deepEqual(
+    commonStepQuestion.steps.map((step) => [step.prompt, step.answer]),
+    commonStepCard.mental_steps.map((step) => [step.prompt, step.answer]),
+    'Etapas explícitas são preservadas sem mutação numérica',
+  );
+
+  const headerStepCard = {
+    id: 9117,
+    front: 'Resolva',
+    back: 'Resolução:<br>1) 10% de 80 = 8<br>2) resultado = 12',
+    mental_steps: JSON.stringify([
+      { prompt: 'Etapa 1', answer: '8' },
+      { prompt: 'Etapa 2', answer: '12' },
+    ]),
+  };
+  const headerStepQuestion = materializeMentalQuestion(headerStepCard, 0, 1, []);
+  assert.equal(headerStepQuestion.shortAnswer, '12', 'A última etapa explícita prevalece sobre o cabeçalho do verso');
+  assert.equal(headerStepQuestion.steps.length, 2, 'Etapas em JSON também são preservadas sem hidratação');
+  assert.ok(!headerStepQuestion.front.includes('Resolva = ?'), 'Enunciado verbal não vira cálculo malformado');
+
+  const clozeHeaderCard = {
+    id: 9118,
+    front: 'Complete',
+    back: 'Capital do Brasil',
+    cloze_sentence: '{{c1::Brasília}} é a capital?',
+    cloze_target: 'Brasília',
+  };
+  assert.equal(
+    materializeMentalQuestion(clozeHeaderCard, 0, 1, []).shortAnswer,
+    'Brasília',
+    'O target explícito de cloze prevalece sobre uma primeira linha ambígua',
+  );
+  const clozeCycle = Array.from({ length: 8 }, (_, index) =>
+    materializeMentalQuestion(clozeHeaderCard, index, index + 1, []),
+  );
+  assert.equal(
+    new Set(clozeCycle.map((question) => question.front)).size,
+    clozeCycle.length,
+    'Lacunas rápidas e reformulações não repetem o mesmo texto nos ciclos',
+  );
+
+  const titleWithAnswer = { id: 9113, title: 'Capital', mental_answer: 'Brasília' };
+  const titleQuestion = materializeMentalQuestion(titleWithAnswer, 0, 1, []);
+  assert.ok(titleQuestion.front, 'Título + resposta gera uma pergunta válida mesmo sem front');
+  assert.equal(titleQuestion.shortAnswer, 'Brasília');
+
+  const answerOnBothSides = {
+    id: 9115,
+    title: 'Organela',
+    front: 'A mitocôndria produz ATP?',
+    back: 'Mitocôndria.<br>• Usa oxigênio para produzir ATP.',
+  };
+  const safeCloze = materializeMentalQuestion(answerOnBothSides, 1, 2, []);
+  assert.ok(
+    !safeCloze.front.toLocaleLowerCase('pt-BR').includes('mitocôndria'),
+    'A lacuna não entrega a resposta quando ela aparece nos dois lados',
+  );
+
+  const zeroCard = { id: 9114, title: 'Zero', front: 'Qual é o resultado de zero?', back: 0, mental_answer: 0 };
+  assert.equal(isMentalSpeedCandidate(zeroCard), true);
+  assert.equal(materializeMentalQuestion(zeroCard, 0, 1, []).shortAnswer, '0');
+
+  const questions = Array.from({ length: 40 }, (_, index) => {
+    const concept = pool[index % pool.length];
+    return materializeMentalQuestion(
+      concept,
+      Math.floor(index / pool.length),
+      index + 1,
+      pool,
+    );
+  });
+  assert.equal(questions.length, 40, 'A geração continua além do número de cartões');
+  assert.ok(new Set(questions.map((question) => question.front)).size >= 8);
+  assert.ok(questions.every((question) => question.front && question.shortAnswer));
+  assert.ok(questions.every((question) => question.options.some((option) => option.isCorrect)));
+  assert.deepEqual(
+    new Set(questions.slice(0, pool.length).map((question) => question.cardId)),
+    new Set(pool.map((card) => card.id)),
+    'O primeiro ciclo percorre os conceitos de todos os cartões',
+  );
+
+  const state = await loadStateAsync();
+  const deck = state.decks.find((candidate) =>
+    state.cards.some(
+      (card) =>
+        card.deck_id === candidate.id && isMentalSpeedCandidate(card),
+    ),
+  );
+  assert.ok(deck, 'Há um baralho elegível para o teste da API');
+  const largeSession = await (
+    await globalThis.fetch(`/api/session?deckId=${deck.id}&mode=mental_speed&limit=7000`)
+  ).json();
+  assert.equal(largeSession.targetCount, 7000, 'Não limita a meta ao antigo teto de 5000');
+  assert.ok(largeSession.conceptCount > 0);
+  assert.equal(largeSession.conceptCount, largeSession.mentalCards.length, 'A contagem da interface corresponde aos conceitos elegíveis');
+});
+
+await test('91. Exclusão pela interface remove material/pasta, persiste e preserva pastas parecidas', async () => {
+  const { buildMaterialsFolderTree } = await import('../js/core/materials-tree.js');
+  const similarNames = ['01. Matemática', 'Mat', 'Matemática', '02. Física', 'Física'];
+  const similarTree = buildMaterialsFolderTree([], similarNames);
+  assert.deepEqual(
+    similarTree.rootFolders.map((folder) => folder.fullPath).sort(),
+    [...similarNames].sort(),
+    'Nomes parecidos são caminhos distintos, não duplicatas automáticas',
+  );
+
+  // Espelha somente os nomes visíveis nas capturas. A quantidade de
+  // subpastas aparece na tela, mas seus nomes não; não inventamos caminhos.
+  const screenshotFolders = [
+    '01. Matemática',
+    '02. Física',
+    'Física',
+    'Mat',
+    'Matemática',
+  ];
+  const screenshotMaterials = [
+    ...Array.from({ length: 25 }, (_, index) => ({
+      id: index + 1,
+      folder: '01. Matemática',
+    })),
+    ...Array.from({ length: 8 }, (_, index) => ({
+      id: index + 101,
+      folder: '02. Física',
+    })),
+  ];
+  const screenshotTree = buildMaterialsFolderTree(screenshotMaterials, screenshotFolders);
+  const screenshotRoots = new Map(
+    screenshotTree.rootFolders.map((folder) => [folder.name, folder]),
+  );
+  assert.deepEqual(
+    new Set(screenshotRoots.keys()),
+    new Set(['01. Matemática', '02. Física', 'Física', 'Mat', 'Matemática']),
+  );
+  assert.equal(screenshotRoots.get('01. Matemática').totalItemsCount, 25);
+  assert.equal(screenshotRoots.get('02. Física').totalItemsCount, 8);
+  assert.equal(screenshotRoots.get('Física').totalItemsCount, 0);
+  assert.equal(screenshotRoots.get('Mat').totalItemsCount, 0);
+  assert.equal(screenshotRoots.get('Matemática').totalItemsCount, 0);
+
+  // Regresse o estado compartilhado que fazia o primeiro clique de um arquivo
+  // abrir o modal de exclusão de pasta. O mesmo resolvedor é usado pelo handler.
+  const { getMaterialDeleteAction } = await import('../js/core/trash-bin.js');
+  const materialsSource = fs.readFileSync(path.join(ROOT, 'js/views/materials-view.js'), 'utf8');
+  assert.ok(materialsSource.includes('getMaterialDeleteAction(confirmDeleteItem, item)'));
+  assert.ok(!materialsSource.includes('confirmDeleteFolder !== `item:${item.id}`'));
+  assert.ok(materialsSource.includes('fetch(deleteAction.url, { method: \'DELETE\' })'));
+
+  const suffix = `${Date.now()}-${Math.floor(Math.random() * 100000)}`;
+  const folder = `Regressão UI ${suffix}::Excluir`;
+  const siblingFolder = `Regressão UI ${suffix}::Preservar`;
+  for (const pathName of [folder, siblingFolder]) {
+    const response = await globalThis.fetch('/api/materials/folders/create', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ folder: pathName }),
+    });
+    assert.equal(response.status, 200);
+  }
+
+  const createdResponse = await globalThis.fetch('/api/materials', {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({
+      items: [
+        { title: `Apagar individual ${suffix}`, folder, kind: 'html', content: '<p>individual</p>' },
+        { title: `Apagar pasta ${suffix}`, folder, kind: 'html', content: '<p>pasta</p>' },
+        { title: `Preservar ${suffix}`, folder: siblingFolder, kind: 'html', content: '<p>preservar</p>' },
+      ],
+    }),
+  });
+  assert.equal(createdResponse.status, 200);
+  const created = (await createdResponse.json()).created;
+  const [individual, inFolder, preserved] = created;
+
+  let deleteConfirmation = '';
+  const confirmationAction = getMaterialDeleteAction(deleteConfirmation, individual);
+  assert.equal(confirmationAction.type, 'confirm', 'O primeiro clique só pede confirmação');
+  deleteConfirmation = confirmationAction.itemId;
+  const deleteAction = getMaterialDeleteAction(deleteConfirmation, individual);
+  assert.equal(deleteAction.type, 'delete', 'O segundo clique produz a exclusão individual');
+  assert.equal(deleteAction.url, `/api/materials/${individual.id}`);
+
+  const deleteResponse = await globalThis.fetch(deleteAction.url, { method: 'DELETE' });
+  assert.equal(deleteResponse.status, 200);
+  assert.equal((await deleteResponse.json()).movedToTrash, true);
+  let list = await (await globalThis.fetch('/api/materials')).json();
+  assert.ok(!list.materials.some((material) => material.id === individual.id));
+  assert.ok(list.materials.some((material) => material.id === inFolder.id));
+  let trash = await (await globalThis.fetch('/api/trash')).json();
+  assert.ok(trash.materials.some((material) => material.title === individual.title));
+
+  // Força uma nova leitura do cofre, não apenas o cache em memória.
+  await setStorageUser('automated-test-user');
+  list = await (await globalThis.fetch('/api/materials')).json();
+  assert.ok(!list.materials.some((material) => material.id === individual.id), 'Exclusão individual persiste após recarregar');
+
+  const deleteFolderResponse = await globalThis.fetch('/api/materials/folders/delete', {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({ prefix: folder }),
+  });
+  assert.equal(deleteFolderResponse.status, 200);
+  assert.equal((await deleteFolderResponse.json()).deletedMaterialsCount, 1);
+
+  await setStorageUser('automated-test-user');
+  list = await (await globalThis.fetch('/api/materials')).json();
+  trash = await (await globalThis.fetch('/api/trash')).json();
+  assert.ok(!list.folders.includes(folder), 'Pasta não ressuscita após salvar/recarregar');
+  assert.ok(list.folders.includes(siblingFolder), 'Pasta parecida é preservada');
+  assert.ok(list.materials.some((material) => material.id === preserved.id));
+  assert.ok(!list.materials.some((material) => material.id === inFolder.id));
+  assert.ok(trash.materials.some((material) => material.title === inFolder.title));
+
+  const persisted = await loadStateAsync();
+  assert.ok(!persisted.materialFolders.includes(folder));
+  assert.ok(Number(persisted.deletedMaterialFolders?.[folder] || 0) > 0);
+
+  const invalidFolderResponse = await globalThis.fetch('/api/materials/folders/delete', {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({ prefix: `item:${preserved.id}` }),
+  });
+  assert.equal(invalidFolderResponse.status, 404, 'Não aceita confirmação de arquivo como pasta');
+  list = await (await globalThis.fetch('/api/materials')).json();
+  assert.ok(list.materials.some((material) => material.id === preserved.id));
+
+  const trashedInFolder = trash.materials.find((material) => material.title === inFolder.title);
+  assert.ok(trashedInFolder);
+  const restoreResponse = await globalThis.fetch('/api/trash/restore-material', {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({ trashMaterialId: trashedInFolder.trash_material_id }),
+  });
+  assert.equal(restoreResponse.status, 200);
+  list = await (await globalThis.fetch('/api/materials')).json();
+  assert.ok(list.folders.includes(folder), 'Restaurar recria a pasta original no estado');
+  assert.ok(list.materials.some((material) => material.id === inFolder.id));
+  assert.ok((await loadStateAsync()).materialFolders.includes(folder));
 });
 
 const elapsedMs = Math.round(performance.now() - t0);

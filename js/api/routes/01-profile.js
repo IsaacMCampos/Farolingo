@@ -13,7 +13,11 @@
 import { addRoute } from '../router.js';
 import { hydrateLocalCard, jsonResponse, saveStateAsync } from '../storage.js';
 import { isCardBuriedToday } from '../../core/anki-power-features.js';
-import { isLanguageSubjectCard, isTheoreticalWordBankCard } from '../../core/card-fields.js';
+import {
+  isLanguageSubjectCard,
+  isMentalSpeedCandidate,
+  isTheoreticalWordBankCard,
+} from '../../core/card-fields.js';
 import { evaluateAllExamPlans } from '../../core/exam-planner.js';
 import { getLocalDateKey, normalizeProfileDailyState } from '../../core/fsrs.js';
 import { buildPersonalEvolutionSummary, buildWeakNotebookSummary } from '../../core/study-analytics.js';
@@ -395,6 +399,7 @@ addRoute(
             c.mental_answer ||
             (Array.isArray(c.mental_steps) && c.mental_steps.length > 0),
         ),
+        has_mental_content: isMentalSpeedCandidate(c),
         is_weak: Boolean(
           c.lapses >= 1 || c.leeched || Number(c.difficulty || 0) >= 7.0 || weakSet.has(c.id),
         ),

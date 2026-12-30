@@ -161,10 +161,8 @@ function normalizeHydratedCardFields(card = null) {
       distractors: toStringList(v.distractors),
     }));
 
-  const rawMentalSteps = Array.isArray(card.mental_steps)
-    ? card.mental_steps
-    : tryParseJsonObj(card.mental_steps);
-  out.mental_steps = (Array.isArray(rawMentalSteps) ? rawMentalSteps : [])
+  const rawMentalSteps = getMentalSteps(card.mental_steps);
+  out.mental_steps = rawMentalSteps
     .filter((st) => st && typeof st === 'object')
     .map((st, idx) => ({
       prompt: cleanStr(st.prompt ?? st.question ?? st.front ?? `Etapa ${idx + 1}`),
@@ -603,5 +601,85 @@ function isTheoreticalWordBankCard(card = {}, deck = null) {
   return false;
 }
 
-registerOnAG({ buildCompleteWordBankBlocks, buildFallbackInteractiveHtml, extractCoreAnswerOnly, extractQuizThesisLine, isCalculationExerciseCard, isLanguageDeckMeta, isLanguageSubjectCard, isTheoreticalWordBankCard, normalizeHydratedCardFields, resolvePairLabels });
-export { buildCompleteWordBankBlocks, buildFallbackInteractiveHtml, extractCoreAnswerOnly, extractQuizThesisLine, isCalculationExerciseCard, isLanguageDeckMeta, isLanguageSubjectCard, isTheoreticalWordBankCard, normalizeHydratedCardFields, resolvePairLabels };
+function getMentalSteps(raw = []) {
+  if (Array.isArray(raw)) return raw;
+  if (typeof raw === 'string' && raw.trim()) {
+    try {
+      const parsed = JSON.parse(raw);
+      if (Array.isArray(parsed)) return parsed;
+    } catch {}
+  }
+  return [];
+}
+
+function cleanMentalSpeedPrompt(raw = '') {
+  const unwrapped = unwrapAllClozeText(String(raw ?? ''));
+  return stripLatexToPlainMath(stripHtmlKeepMath(unwrapped))
+    .replace(/^[•▪▸‣·\-*]+\s*/, '')
+    .replace(/\s+/g, ' ')
+    .trim();
+}
+
+/** Extrai a resposta enxuta usada tanto pela API quanto pelo Speed Mental. */
+function extractShortMentalAnswer(card = {}) {
+  if (!card || typeof card !== 'object') return '';
+  if (card.mental_answer !== undefined && card.mental_answer !== null && String(card.mental_answer).trim()) {
+    return stripHtmlKeepMath(unwrapAllClozeText(String(card.mental_answer))).trim();
+  }
+
+  const clozeAnswer = stripHtmlKeepMath(unwrapAllClozeText(String(card.cloze_target ?? ''))).trim();
+  if (clozeAnswer) return clozeAnswer;
+
+  const mentalSteps = getMentalSteps(card.mental_steps);
+  const stepAnswer = [...mentalSteps]
+    .reverse()
+    .find((step) => String(step?.answer ?? '').trim())?.answer;
+  if (stepAnswer !== undefined && stepAnswer !== null && String(stepAnswer).trim()) {
+    return stripHtmlKeepMath(unwrapAllClozeText(String(stepAnswer))).trim();
+  }
+
+  const quizAns = stripHtmlKeepMath(unwrapAllClozeText(String(card.quiz_answer ?? ''))).trim();
+  const firstBackLine = stripHtmlKeepMath(
+    unwrapAllClozeText(
+      String(card.back ?? '')
+        .split(/---\s*passo\s*---|<br\s*\/?>|\n/i)[0] || '',
+    ),
+  )
+    .replace(/^[•▪▸‣·\-*]+\s*/, '')
+    .trim();
+
+  if (firstBackLine && firstBackLine.length <= 36) {
+    return firstBackLine.replace(/\.$/, '').trim();
+  }
+  if (quizAns && quizAns.length <= 48) {
+    return quizAns.replace(/\.$/, '').trim();
+  }
+  if (quizAns) {
+    const shortClause = quizAns.split(/\s*(?:,|—|–|;\s|pois\b|porque\b|cuj[ao]s?\b|que\s)/i)[0]?.trim();
+    if (shortClause && shortClause.length >= 2 && shortClause.length <= 34) {
+      return shortClause;
+    }
+  }
+
+  const thesis = stripHtmlKeepMath(
+    unwrapAllClozeText(extractQuizThesisLine(card.back ?? '', card.quiz_answer ?? '')),
+  ).trim();
+  const core = stripHtmlKeepMath(unwrapAllClozeText(extractCoreAnswerOnly(card.back ?? ''))).trim();
+  return (core && core.length <= 48 ? core : thesis) || firstBackLine || 'Confirmar';
+}
+
+/** Um conceito precisa de enunciado/título e de uma resposta útil. */
+function isMentalSpeedCandidate(card = {}) {
+  if (!card || card.suspended || card.card_type === 'html_interactive') return false;
+  const hasPrompt = Boolean(
+    cleanMentalSpeedPrompt(card.front ?? '') ||
+      cleanMentalSpeedPrompt(card.title ?? '') ||
+      cleanMentalSpeedPrompt(card.cloze_sentence ?? ''),
+  );
+  if (!hasPrompt) return false;
+  const answer = extractShortMentalAnswer(card);
+  return Boolean(answer && answer !== 'Confirmar');
+}
+
+registerOnAG({ buildCompleteWordBankBlocks, buildFallbackInteractiveHtml, extractCoreAnswerOnly, extractQuizThesisLine, extractShortMentalAnswer, getMentalSteps, isCalculationExerciseCard, isLanguageDeckMeta, isLanguageSubjectCard, isMentalSpeedCandidate, isTheoreticalWordBankCard, normalizeHydratedCardFields, resolvePairLabels });
+export { buildCompleteWordBankBlocks, buildFallbackInteractiveHtml, extractCoreAnswerOnly, extractQuizThesisLine, extractShortMentalAnswer, getMentalSteps, isCalculationExerciseCard, isLanguageDeckMeta, isLanguageSubjectCard, isMentalSpeedCandidate, isTheoreticalWordBankCard, normalizeHydratedCardFields, resolvePairLabels };

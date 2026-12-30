@@ -290,6 +290,18 @@ addRoute(
       })
       .map((m) => m.id);
 
+    const knownFolders = [
+      ...state.materialFolders,
+      ...Object.keys(state.materialFolderCreatedAt || {}),
+      ...state.materials.map((m) => m.folder || ''),
+    ].map(normalizeMaterialFolderPath).filter(Boolean);
+    const folderExists = knownFolders.some(
+      (folder) => folder === prefix || folder.startsWith(`${prefix}::`),
+    );
+    if (!folderExists && idsToTrash.length === 0) {
+      return jsonResponse({ error: 'Pasta não encontrada.' }, 404);
+    }
+
     moveMaterialsToTrash(state, idsToTrash, nowMs);
     if (!state.deletedMaterialFolders || typeof state.deletedMaterialFolders !== 'object') {
       state.deletedMaterialFolders = {};

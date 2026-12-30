@@ -20,7 +20,13 @@
  */
 
 import { registerOnAG } from '../env.js';
-import { extractCoreAnswerOnly, extractQuizThesisLine } from './card-fields.js';
+import {
+  extractCoreAnswerOnly,
+  extractQuizThesisLine,
+  extractShortMentalAnswer as extractCardShortMentalAnswer,
+  getMentalSteps as getCardMentalSteps,
+  isMentalSpeedCandidate as isMentalSpeedCardCandidate,
+} from './card-fields.js';
 import {
   maskClozeAsBlank,
   parseClozeSegments,
@@ -35,7 +41,10 @@ import {
 } from './smart-hints.js';
 
 function cleanPlainAnswer(raw = '') {
-  const unwrapped = unwrapAllClozeText(String(raw || ''));
+  const unwrapped = unwrapAllClozeText(String(raw ?? '')).replace(
+    /\b(?:R|US)\$/gi,
+    (currency) => `${currency.slice(0, -1)}\\$`,
+  );
   const plain = stripLatexToPlainMath(stripHtmlKeepMath(unwrapped))
     .replace(/^[•▪▸‣·\-*]+\s*/, '')
     .replace(/\s+/g, ' ')
@@ -59,6 +68,18 @@ function normalizeForExactCompare(raw = '') {
   return s;
 }
 
+/** Detecta o gabarito literal no enunciado, sem confundir 12 com 120. */
+function promptRevealsAnswer(text, answer) {
+  const haystack = normalizeForExactCompare(text);
+  const needle = normalizeForExactCompare(answer);
+  if (!haystack || !needle) return false;
+  if (/^[+-]?\d+(?:\.\d+)?$/.test(needle)) {
+    const escaped = needle.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+    return new RegExp(`(^|\\D)${escaped}(\\D|$)`).test(haystack);
+  }
+  return haystack.includes(needle);
+}
+
 function extractLeadingNumericCore(normStr = '') {
   // Ex.: "45 m/s" -> "45", "121/90" -> "121/90", "25%" -> "25", "-12" -> "-12"
   const m = String(normStr || '').match(
@@ -68,47 +89,9 @@ function extractLeadingNumericCore(normStr = '') {
   return m[1].replace(/\s+/g, '');
 }
 
-/**
- * Extrai a resposta enxuta ideal para resolver e responder de cabeça.
- */
+/** Extrai a resposta enxuta pelo mesmo utilitário compartilhado com a API. */
 export function extractShortMentalAnswer(card = {}) {
-  if (!card || typeof card !== 'object') return '';
-  if (card.mental_answer && String(card.mental_answer).trim()) {
-    return stripHtmlKeepMath(unwrapAllClozeText(String(card.mental_answer))).trim();
-  }
-
-  const quizAns = stripHtmlKeepMath(unwrapAllClozeText(String(card.quiz_answer || ''))).trim();
-  const firstBackLine = stripHtmlKeepMath(
-    unwrapAllClozeText(
-      String(card.back || '')
-        .split(/---\s*passo\s*---|<br\s*\/?>|\n/i)[0] || '',
-    ),
-  )
-    .replace(/^[•▪▸‣·\-*]+\s*/, '')
-    .trim();
-
-  // Se a 1ª linha do back é bem curta (ex.: "Café.", "121/90", "R$ 1.200,00", "Mitocôndria"), prefere ela!
-  if (firstBackLine && firstBackLine.length <= 36) {
-    return firstBackLine.replace(/\.$/, '').trim();
-  }
-
-  if (quizAns && quizAns.length <= 48) {
-    return quizAns.replace(/\.$/, '').trim();
-  }
-
-  // Se `quizAns` começa com o núcleo antes de vírgula explicativa (", cujas...", ", pois...", " — ")
-  if (quizAns) {
-    const shortClause = quizAns.split(/\s*(?:,|—|–|;\s|pois\b|porque\b|cuj[ao]s?\b|que\s)/i)[0]?.trim();
-    if (shortClause && shortClause.length >= 2 && shortClause.length <= 34) {
-      return shortClause;
-    }
-  }
-
-  const thesis = stripHtmlKeepMath(
-    unwrapAllClozeText(extractQuizThesisLine(card.back || '', card.quiz_answer || '')),
-  ).trim();
-  const core = stripHtmlKeepMath(unwrapAllClozeText(extractCoreAnswerOnly(card.back || ''))).trim();
-  return (core && core.length <= 48 ? core : thesis) || firstBackLine || 'Confirmar';
+  return extractCardShortMentalAnswer(card);
 }
 
 /**
@@ -303,9 +286,10 @@ export function buildMentalStepsForCard(card = {}, seed = 0) {
   const siblingPool = Array.isArray(card._siblingQuizPool) ? card._siblingQuizPool : [];
 
   // 1) Etapas explícitas (`mental_steps`) vindas do Master Prompt
-  if (Array.isArray(card.mental_steps) && card.mental_steps.length >= 2) {
-    const total = card.mental_steps.length;
-    return card.mental_steps.map((st, idx) => {
+  const explicitSteps = getCardMentalSteps(card.mental_steps);
+  if (explicitSteps.length >= 2) {
+    const total = explicitSteps.length;
+    return explicitSteps.map((st, idx) => {
       const ans = stripHtmlKeepMath(unwrapAllClozeText(String(st.answer || ''))).trim();
       return {
         stepIndex: idx,
@@ -453,6 +437,13 @@ export function buildMentalStepsForCard(card = {}, seed = 0) {
   return [];
 }
 
+/** Evita repetir literalmente uma mutação quando a lista de pares voltar ao início. */
+function withMutationCycle(front, mutationRound, cycleLength) {
+  const round = Math.max(1, Math.floor(Number(mutationRound) || 1));
+  const cycle = Math.floor((round - 1) / Math.max(1, cycleLength));
+  return cycle > 0 ? `Revisão ${cycle + 1}: ${front}` : front;
+}
+
 /**
  * Tenta gerar uma mutação numérica redonda 100% verificada algebricamente
  * para treino infinito estilo MatSpeed / Zetamac em questões de cálculo direto.
@@ -460,6 +451,9 @@ export function buildMentalStepsForCard(card = {}, seed = 0) {
 function trySynthesizeVerifiedMathMutation(card, mutationRound = 1) {
   const frontPlain = stripHtmlKeepMath(unwrapAllClozeText(String(card.front || ''))).trim();
   const shortAns = extractShortMentalAnswer(card);
+  // Se o próprio enunciado já mostra o gabarito, não propagamos esse texto para
+  // uma mutação; o fallback conceitual safe será usado pelo materializador.
+  if (promptRevealsAnswer(frontPlain, shortAns)) return null;
   const normAns = normalizeForExactCompare(shortAns);
   const ansCore = extractLeadingNumericCore(normAns);
   if (!ansCore || ansCore.includes('/')) return null;
@@ -499,7 +493,12 @@ function trySynthesizeVerifiedMathMutation(card, mutationRound = 1) {
           [12, 50],
           [50, 180],
         ];
-        const [newP, newV] = mentalPairs[(mutationRound - 1) % mentalPairs.length];
+        const availablePairs = mentalPairs.filter(
+          ([p, v]) => p !== pOrig || v !== vOrig,
+        );
+        const pairs = availablePairs.length > 0 ? availablePairs : mentalPairs;
+        const pairIndex = (Math.max(1, mutationRound) - 1) % pairs.length;
+        const [newP, newV] = pairs[pairIndex];
         const newAns =
           mode === 'direct'
             ? (newP / 100) * newV
@@ -507,20 +506,20 @@ function trySynthesizeVerifiedMathMutation(card, mutationRound = 1) {
               ? (1 - newP / 100) * newV
               : (1 + newP / 100) * newV;
 
-        const hasCurrency = /R\$/i.test(shortAns);
-        const formattedAns = hasCurrency ? `R$ ${newAns}` : String(newAns);
+        const currencyPrefix = shortAns.match(/^\s*(R\$|US\$)\s*/i)?.[1] || '';
+        const formattedAns = currencyPrefix ? `${currencyPrefix} ${newAns}` : String(newAns);
         let mutatedFront = frontPlain.replace(pctMatch[1] + '%', `${newP}%`).replace(pctMatch[1] + ' %', `${newP}%`);
         mutatedFront = mutatedFront.replace(pctMatch[2], String(newV));
 
         const stepExplain =
           mode === 'direct'
-            ? `${formattedAns}<br>• De cabeça: ${newP}% de ${newV} = (${newP} × ${newV}) ÷ 100 = ${newAns}.`
+            ? `${formattedAns}<br>• De cabeça: ${newP}% de ${currencyPrefix}${currencyPrefix ? ' ' : ''}${newV} = (${newP} × ${newV}) ÷ 100 = ${newAns}.`
             : mode === 'discount'
-              ? `${formattedAns}<br>• Desconto de ${newP}% sobre ${newV} = ${newV} - ${(newP / 100) * newV} = ${newAns}.`
-              : `${formattedAns}<br>• Acréscimo de ${newP}% sobre ${newV} = ${newV} + ${(newP / 100) * newV} = ${newAns}.`;
+              ? `${formattedAns}<br>• Desconto de ${newP}% sobre ${currencyPrefix}${currencyPrefix ? ' ' : ''}${newV} = ${newV} - ${(newP / 100) * newV} = ${newAns}.`
+              : `${formattedAns}<br>• Acréscimo de ${newP}% sobre ${currencyPrefix}${currencyPrefix ? ' ' : ''}${newV} = ${newV} + ${(newP / 100) * newV} = ${newAns}.`;
 
         return {
-          front: mutatedFront,
+          front: withMutationCycle(mutatedFront, mutationRound, pairs.length),
           mental_answer: formattedAns,
           quiz_answer: formattedAns,
           back: stepExplain,
@@ -565,7 +564,7 @@ function trySynthesizeVerifiedMathMutation(card, mutationRound = 1) {
           String(nb) +
           frontPlain.slice(numTokens[1].index + numTokens[1][0].length);
         return {
-          front: fFront,
+          front: withMutationCycle(fFront, mutationRound, factors.length),
           mental_answer: fAns,
           quiz_answer: fAns,
           back: `${fAns}<br>• Cálculo mental: $${na} \\times ${nb} = ${nAns}$${unitSuffix}.`,
@@ -597,7 +596,7 @@ function trySynthesizeVerifiedMathMutation(card, mutationRound = 1) {
           String(nb) +
           frontPlain.slice(numTokens[1].index + numTokens[1][0].length);
         return {
-          front: fFront,
+          front: withMutationCycle(fFront, mutationRound, pairs.length),
           mental_answer: fAns,
           quiz_answer: fAns,
           back: `${fAns}<br>• Cálculo mental: $\\frac{${na}}{${nb}} = ${nAns}$${unitSuffix}.`,
@@ -609,6 +608,217 @@ function trySynthesizeVerifiedMathMutation(card, mutationRound = 1) {
   }
 
   return null;
+}
+
+function getMentalConceptName(card = {}) {
+  const answerKey = normalizeForExactCompare(extractShortMentalAnswer(card));
+  const containsAnswer = (text) =>
+    Boolean(answerKey && normalizeForExactCompare(text).includes(answerKey));
+  const cachedName = String(card._mentalConceptName || '');
+  if (cachedName && !containsAnswer(cachedName)) return cachedName;
+
+  const title = cleanPlainAnswer(card.title ?? '').replace(/\s*\?\s*$/, '').trim();
+  if (
+    title &&
+    !/^(?:conceito|cartão|cartao|questão|questao|card)\b/i.test(title) &&
+    !containsAnswer(title)
+  ) {
+    return title.slice(0, 100);
+  }
+  const front = cleanPlainAnswer(card.front ?? '').replace(/\s*\?\s*$/, '').trim();
+  if (front) {
+    const withoutQuestion = front
+      .replace(/^(?:qual|quais|o que|quanto|quantos|quantas)\s+(?:é|são)\s+/i, '')
+      .replace(/^(?:qual|quais|o que|quanto|quantos|quantas|defina|explique|calcule|descubra|resolva)\b[\s:]*/i, '')
+      .trim();
+    const conceptSource = withoutQuestion === front ? front : withoutQuestion;
+    const concept = conceptSource
+      .replace(/^(?:o|a|os|as)\s+(?:resultado|valor)\b.*$/i, '')
+      .trim()
+      .slice(0, 100);
+    if (concept && !containsAnswer(concept)) return concept;
+  }
+  return 'o conceito apresentado';
+}
+
+function safeMentalConceptName(card, answer) {
+  const concept = getMentalConceptName(card);
+  return promptRevealsAnswer(concept, answer) ? 'o conceito apresentado' : concept;
+}
+
+function safeMentalConceptPrompt(card, answer, occurrenceIdx = 0) {
+  const concept = safeMentalConceptName(card, answer);
+  const occurrence = Math.max(0, Math.floor(Number(occurrenceIdx) || 0));
+  const cycle = Math.floor(occurrence / 4);
+  const prefix = cycle > 0 ? `Revisão ${cycle + 1}: ` : '';
+  const prompts = [
+    `Qual é a ideia central de "${concept}"?`,
+    `Complete a definição de "${concept}": ______`,
+    `Sem consultar o cartão, explique "${concept}" em uma frase curta.`,
+    `Aplique "${concept}" a um exemplo novo: qual é o ponto central?`,
+  ];
+  return `${prefix}${prompts[occurrence % 4]}`;
+}
+
+/**
+ * Cria uma lacuna a partir do próprio conteúdo do conceito, sem inventar uma
+ * resposta. Retorna vazio quando o texto não oferece um trecho seguro para
+ * ser substituído por `______`.
+ */
+function makeMentalConceptCloze(card = {}, answer = '') {
+  const toPlain = (value) =>
+    stripHtmlKeepMath(unwrapAllClozeText(String(value || '')))
+      .replace(/\s+/g, ' ')
+      .trim();
+  const front = toPlain(card.front);
+  const back = toPlain(card.back);
+  const countOccurrences = (text, needle) => {
+    let count = 0;
+    let index = text.indexOf(needle);
+    while (index >= 0) {
+      count += 1;
+      index = text.indexOf(needle, index + needle.length);
+    }
+    return count;
+  };
+  const candidates = Array.from(
+    new Set([answer, cleanPlainAnswer(answer)].map((value) => cleanPlainAnswer(value)).filter(Boolean)),
+  );
+
+  // O verso costuma ser a melhor fonte da lacuna. Se a resposta também
+  // estiver na frente, mascarar qualquer um dos lados revelaria o gabarito;
+  // nesse caso recusamos a lacuna e usamos uma formulação segura.
+  const sources = [
+    { text: back, other: front },
+    { text: front, other: back },
+  ];
+  for (const candidate of candidates) {
+    const needle = candidate.toLocaleLowerCase('pt-BR');
+    if (needle.length < 2 || needle.length > 80) continue;
+    for (const source of sources) {
+      const plain = source.text;
+      const lowerPlain = plain.toLocaleLowerCase('pt-BR');
+      const lowerOther = source.other.toLocaleLowerCase('pt-BR');
+      if (
+        plain.length <= needle.length + 8 ||
+        countOccurrences(lowerPlain, needle) !== 1 ||
+        countOccurrences(lowerOther, needle) !== 0
+      ) {
+        continue;
+      }
+      const index = lowerPlain.indexOf(needle);
+      const masked = `${plain.slice(0, index)}______${plain.slice(index + needle.length)}`
+        .replace(/\s+/g, ' ')
+        .trim();
+      if (masked && masked !== plain) return masked;
+    }
+  }
+  return '';
+}
+
+/**
+ * Reformula o conceito em perguntas diferentes do cartão original. O gabarito
+ * continua sendo extraído do cartão-fonte; não são frases genericamente
+ * inventadas nem respostas aleatórias. Os modos se alternam a cada repetição,
+ * incluindo cartões textuais que não possuem mutação numérica.
+ */
+function buildConceptualMentalVariant(card = {}, occurrenceIdx = 0, siblingPool = []) {
+  const conceptName = getMentalConceptName(card);
+  const answer = extractShortMentalAnswer(card);
+  if (!answer || answer === 'Confirmar') return null;
+
+  const occurrence = Math.max(0, Math.floor(Number(occurrenceIdx) || 0));
+  const mode = occurrence % 4;
+  const cycle = Math.floor(occurrence / 4);
+  const withConceptCycle = (front) =>
+    cycle > 0 ? `Revisão ${cycle + 1}: ${front}` : front;
+  const originalBack = String(card.back ?? '');
+  const originalFront = String(card.front ?? '');
+  const base = {
+    back: originalBack || answer,
+    mental_answer: answer,
+    quiz_answer: card.quiz_answer || answer,
+    distractors: card.distractors || [],
+    isConceptualMutation: true,
+    conceptName,
+  };
+
+  const numericAnswer = extractLeadingNumericCore(normalizeForExactCompare(answer));
+  if (numericAnswer && originalFront && /\d/.test(originalFront)) {
+    // Para cálculos fora desses padrões, reescrevemos o enunciado em vez de
+    // repetir o cartão. O gabarito continua sendo o do cartão-fonte.
+    const numericBody = cleanPlainAnswer(originalFront)
+      .replace(/\?+$/, '')
+      .replace(/^(?:qual|quais|o que|quanto|quantos|quantas)\s+(?:é|são)\s+/i, '')
+      .replace(/^(?:calcule|descubra|determine|resolva)(?:\s+de cabeça)?[\s:]+/i, '')
+      .replace(/^(?:o|a|os|as)\s+(?:resultado|valor)\s*(?:de\s*)?/i, '')
+      .replace(/^(?:resultado|valor)\s*(?:de\s*)?/i, '')
+      .trim();
+    const body = numericBody || cleanPlainAnswer(originalFront);
+    const numericPrompts = [
+      `Calcule de cabeça: ${body} = ?`,
+      `Sem calculadora, resolva: ${body}`,
+      `Pratique "${conceptName}": ${body}`,
+      `Revise "${conceptName}": qual é o resultado de ${body}?`,
+    ];
+    return {
+      ...base,
+      front: withConceptCycle(numericPrompts[mode]),
+      badgeMode: 'Cálculo · conceito',
+    };
+  }
+
+  if (mode === 1) {
+    const cloze = makeMentalConceptCloze(card, answer);
+    if (cloze) {
+      return {
+        ...base,
+        front: withConceptCycle(`Complete a ideia de "${conceptName}": ${cloze}`),
+        badgeMode: 'Conceito · lacuna',
+      };
+    }
+    return {
+      ...base,
+      front: withConceptCycle(`Complete a definição de "${conceptName}": ______`),
+      badgeMode: 'Conceito · completar',
+    };
+  }
+
+  if (mode === 2) {
+    return {
+      ...base,
+      front: withConceptCycle(`Sem consultar o cartão, explique "${conceptName}" em uma frase curta.`),
+      badgeMode: 'Conceito · explicar',
+    };
+  }
+
+  if (mode === 3) {
+    const sibling = siblingPool[occurrence % Math.max(1, siblingPool.length)];
+    if (sibling) {
+      return {
+        ...base,
+        front: withConceptCycle(`Compare "${conceptName}" com "${sibling}": qual é a ideia central de "${conceptName}"?`),
+        badgeMode: 'Conceito · comparar',
+      };
+    }
+    return {
+      ...base,
+      front: withConceptCycle(`Aplique "${conceptName}" a um exemplo novo: qual é o ponto central?`),
+      badgeMode: 'Conceito · aplicar',
+    };
+  }
+
+  const literalFront = cleanPlainAnswer(originalFront);
+  const prompt = `Qual é a ideia central de "${conceptName}"?`;
+  return {
+    ...base,
+    front: withConceptCycle(
+      literalFront === prompt
+        ? `Sem consultar o cartão, ${prompt.charAt(0).toLowerCase()}${prompt.slice(1)}`
+        : prompt,
+    ),
+    badgeMode: 'Conceito · definição',
+  };
 }
 
 /**
@@ -636,36 +846,79 @@ export function materializeMentalQuestion(
     {
       front: card.front,
       back: card.back,
-      mental_answer: card.mental_answer || '',
-      quiz_answer: card.quiz_answer || '',
-      cloze_sentence: card.cloze_sentence || '',
-      cloze_target: card.cloze_target || '',
+      mental_answer: card.mental_answer ?? '',
+      quiz_answer: card.quiz_answer ?? '',
+      cloze_sentence: card.cloze_sentence ?? '',
+      cloze_target: card.cloze_target ?? '',
       distractors: cardDistractors,
     },
     ...variants,
   ];
 
-  const siblingPool = [
+  const siblingSources = [
     ...(Array.isArray(card._siblingQuizPool) ? card._siblingQuizPool : []),
     ...(Array.isArray(extraSiblings) ? extraSiblings : []),
-  ]
+  ];
+  const siblingPool = siblingSources
     .map((s) => (typeof s === 'object' && s !== null ? extractShortMentalAnswer(s) : String(s || '')))
     .filter(Boolean);
-  let activeVariant = basePool[occurrenceIdx % basePool.length];
-  let badgeMode = occurrenceIdx > 0 && variants.length > 0 ? `Variação ${(occurrenceIdx % basePool.length) + 1}` : '';
+  const siblingConceptNames = siblingSources
+    .filter((s) => s && typeof s === 'object')
+    .map((s) => getMentalConceptName(s))
+    .filter((name) => name && name !== getMentalConceptName(card));
+  // A primeira passagem preserva o original e todas as variantes salvas.
+  // Nas rodadas contínuas, o gerador parte do cartão-base em vez de sobrescrever
+  // uma variante nativa com uma mutação diferente.
+  let activeVariant = occurrenceIdx < basePool.length ? basePool[occurrenceIdx] : basePool[0];
+  let badgeMode = occurrenceIdx > 0 && variants.length > 0 ? `Variação ${Math.min(occurrenceIdx, basePool.length - 1) + 1}` : '';
+  const reservedFronts = new Set(
+    basePool.map((variant) => normalizeForExactCompare(variant.front || '')).filter(Boolean),
+  );
 
-  // Se já esgotou as variantes estáticas do cartão, tenta mutação matemática verificada ou rotação de ângulo
-  if (occurrenceIdx >= basePool.length) {
-    const extraRound = occurrenceIdx - basePool.length + 1;
-    const mathMut = trySynthesizeVerifiedMathMutation(card, extraRound);
-    if (mathMut) {
+  const isNativeMental = Boolean(card.is_mental_speed);
+  const isAfterStaticPool = occurrenceIdx >= basePool.length;
+  const isOriginalCommonCard = !isNativeMental && occurrenceIdx === 0;
+  const explicitMentalSteps = getCardMentalSteps(card.mental_steps);
+  const hasExplicitMentalSteps = explicitMentalSteps.length >= 2;
+  if (hasExplicitMentalSteps) {
+    // O problema principal e as etapas formam uma única questão encadeada.
+    // Não reformulamos nem substituímos o enunciado desses cartões.
+    activeVariant = basePool[0];
+    badgeMode = '';
+  }
+  const shouldTryMathMutation =
+    !hasExplicitMentalSteps &&
+    ((isNativeMental && isAfterStaticPool) ||
+      isOriginalCommonCard ||
+      (!isNativeMental && isAfterStaticPool));
+
+  // Mutações verificadas entram depois das variantes explicitamente salvas.
+  // O deslocamento das rodadas evita duplicar a primeira reformulação.
+  if (shouldTryMathMutation) {
+    const extraRound = isAfterStaticPool ? occurrenceIdx - basePool.length + 1 : 1;
+    const mathRound = isNativeMental
+      ? extraRound
+      : isOriginalCommonCard
+        ? 1
+        : extraRound + 1;
+    const mathMut = trySynthesizeVerifiedMathMutation(card, mathRound);
+    const normalizedOriginal = normalizeForExactCompare(card.front);
+    const normalizedActive = normalizeForExactCompare(activeVariant.front);
+    const normalizedMath = normalizeForExactCompare(mathMut?.front || '');
+    if (
+      mathMut &&
+      normalizedMath !== normalizedOriginal &&
+      normalizedMath !== normalizedActive &&
+      !reservedFronts.has(normalizedMath)
+    ) {
       activeVariant = {
         ...activeVariant,
         ...mathMut,
       };
-      badgeMode = `Valores dinâmicos #${extraRound}`;
+      badgeMode = `Valores dinâmicos #${mathRound}`;
     } else if (
-      extraRound % 2 === 1 &&
+      isAfterStaticPool &&
+      extraRound === 1 &&
       activeVariant.cloze_sentence &&
       /\{\{c\d+::/i.test(activeVariant.cloze_sentence) &&
       activeVariant.cloze_target &&
@@ -686,16 +939,53 @@ export function materializeMentalQuestion(
     }
   }
 
+  // O original de um cartão comum é reformulado; variantes explícitas são
+  // preservadas. Depois delas, o gerador continuo pode reformular novamente.
+  const shouldReformulateConcept =
+    !hasExplicitMentalSteps && (isOriginalCommonCard || isAfterStaticPool);
+  const hasSpecialVariant =
+    activeVariant.isDynamicMutation || badgeMode === 'Lacuna rápida';
+  if (shouldReformulateConcept && !hasSpecialVariant) {
+    const conceptualVariant = buildConceptualMentalVariant(
+      card,
+      occurrenceIdx,
+      siblingConceptNames,
+    );
+    if (conceptualVariant) {
+      activeVariant = { ...activeVariant, ...conceptualVariant };
+      badgeMode = conceptualVariant.badgeMode;
+    }
+  }
+
   const activeVariantDistractors = normalizeStringList(activeVariant.distractors);
   const effectiveCard = {
     ...card,
-    front: activeVariant.front || card.front,
-    back: activeVariant.back || card.back,
-    mental_answer: activeVariant.mental_answer || '',
-    quiz_answer: activeVariant.quiz_answer || card.quiz_answer || '',
+    mental_steps: explicitMentalSteps,
+    front: activeVariant.front ?? card.front,
+    back: activeVariant.back ?? card.back,
+    mental_answer: activeVariant.mental_answer ?? '',
+    quiz_answer: activeVariant.quiz_answer ?? card.quiz_answer ?? '',
     distractors:
       activeVariantDistractors.length > 0 ? activeVariantDistractors : cardDistractors,
   };
+
+  const shortAnswer = extractShortMentalAnswer(effectiveCard);
+  // O original e as variantes salvas são preservados. Toda formulação nova,
+  // porém, passa por esta última blindagem contra vazamento do gabarito.
+  const preservedSourceFront =
+    hasExplicitMentalSteps ||
+    (occurrenceIdx < basePool.length && (isNativeMental || occurrenceIdx > 0));
+  if (!preservedSourceFront && promptRevealsAnswer(effectiveCard.front, shortAnswer)) {
+    const safeConcept = safeMentalConceptPrompt(card, shortAnswer, occurrenceIdx);
+    effectiveCard.front = safeConcept;
+    activeVariant = {
+      ...activeVariant,
+      isDynamicMutation: false,
+      isConceptualMutation: true,
+      conceptName: safeMentalConceptName(card, shortAnswer),
+    };
+    badgeMode = 'Conceito · definição';
+  }
 
   // Verifica se é uma questão complexa / resolução longa dividida em etapas (apenas quando não é lacuna rápida)
   const steps =
@@ -703,7 +993,6 @@ export function materializeMentalQuestion(
       ? []
       : buildMentalStepsForCard(effectiveCard, sequenceNumber);
 
-  const shortAnswer = extractShortMentalAnswer(effectiveCard);
   const balancedQuiz = buildBalancedQuizSet(
     {
       ...effectiveCard,
@@ -737,6 +1026,12 @@ export function materializeMentalQuestion(
     options[0].isCorrect = true;
   }
 
+  let fallbackFront = card.cloze_sentence
+    ? maskClozeAsBlank(card.cloze_sentence) || card.cloze_sentence
+    : safeMentalConceptPrompt(card, shortAnswer, occurrenceIdx);
+  if (promptRevealsAnswer(fallbackFront, shortAnswer)) {
+    fallbackFront = safeMentalConceptPrompt(card, shortAnswer, occurrenceIdx);
+  }
   const normTarget = normalizeForExactCompare(shortAnswer);
   const canInstantAutoCheck =
     steps.length > 0
@@ -749,7 +1044,7 @@ export function materializeMentalQuestion(
     deckId: card.deck_id,
     deckTitle: card.deck_title || 'Baralho',
     title: card.title || '',
-    front: effectiveCard.front,
+    front: effectiveCard.front || fallbackFront,
     shortAnswer,
     quizAnswer: balancedQuiz.correctOption || shortAnswer,
     fullBack: effectiveCard.back || '',
@@ -759,6 +1054,8 @@ export function materializeMentalQuestion(
     imageUrl: card.image_url || '',
     badgeMode,
     isNativeMentalSpeed: Boolean(card.is_mental_speed),
+    isConceptual: Boolean(activeVariant.isConceptualMutation),
+    conceptName: activeVariant.conceptName || getMentalConceptName(card),
     isMultiStep: steps.length >= 2,
     steps,
     options,
@@ -832,14 +1129,32 @@ export function evaluateMentalSpeedAnswer(typedRaw = '', questionOrStep = {}) {
   return { correct: false, note: '' };
 }
 
+/** Reutiliza a elegibilidade compartilhada com a API e o bootstrap. */
+export function isMentalSpeedCandidate(card = {}) {
+  return isMentalSpeedCardCandidate(card);
+}
+
+/**
+ * Extrai uma base de conceitos da seleção inteira. Cada cartão elegível vira
+ * uma semente de conceito; o gerador pode reformulá-la infinitamente sem
+ * depender de uma lista fixa de questões prontas.
+ */
+export function extractMentalConcepts(cards = []) {
+  return (cards || [])
+    .filter(isMentalSpeedCandidate)
+    .map((card, index) => ({
+      ...card,
+      _mentalConceptId: String(card.uid ?? card.id ?? `concept-${index}`),
+      _mentalConceptName: getMentalConceptName(card),
+    }));
+}
+
 /**
  * Ordena os cartões priorizando questões `is_mental_speed` e conceitos enxutos na 1ª volta,
  * mas mantendo 100% dos cartões selecionados disponíveis no gerador contínuo/infinito.
  */
 export function prepareMentalSpeedPool(cards = [], order = 'random') {
-  const usable = (cards || []).filter(
-    (c) => c && !c.suspended && c.card_type !== 'html_interactive' && (c.front || c.title),
-  );
+  const usable = extractMentalConcepts(cards);
   if (usable.length === 0) return [];
 
   const shuffle = (arr) => {
@@ -889,6 +1204,8 @@ registerOnAG({
    buildNumericMentalDistractors,
   checkInstantZetamacMatch,
   evaluateMentalSpeedAnswer,
+  extractMentalConcepts,
+  isMentalSpeedCandidate,
   extractShortMentalAnswer,
   materializeMentalQuestion,
   prepareMentalSpeedPool,

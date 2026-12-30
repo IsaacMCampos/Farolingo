@@ -161,7 +161,10 @@ function ArenaView({ decks = [], folderMeta = {}, arenaMeta = {}, onStartArenaSe
       ).length,
       weakCount: list.filter((c) => c.is_weak).length,
       theoreticalCount: list.filter((c) => Boolean(c.is_theoretical || c.is_language)).length,
-      mentalBaseCount: list.filter((c) => c.card_type !== 'html_interactive').length,
+      mentalBaseCount: list.filter(
+        (c) =>
+          c.card_type !== 'html_interactive' && c.has_mental_content !== false,
+      ).length,
       dedicatedMentalCount: list.filter((c) => Boolean(c.is_mental_speed)).length,
     };
   }, [cardSummaries, selectedCategory, selectedDeckIds]);
@@ -262,8 +265,10 @@ function ArenaView({ decks = [], folderMeta = {}, arenaMeta = {}, onStartArenaSe
       title: 'Speed Mental (De Cabeça)',
       desc:
         matchingStats.dedicatedMentalCount > 0
-          ? `Treino contínuo ou na quantidade escolhida com questões rápidas de cabeça (${matchingStats.dedicatedMentalCount} dedicadas + etapas).`
-          : 'Treino rápido estilo MatSpeed e Zetamac: faça questões de cabeça no modo infinito ou na quantidade escolhida.',
+          ? `Combina questões nativas e reformulações dos conceitos de todos os cartões da seleção (${matchingStats.dedicatedMentalCount} nativas + etapas).`
+          : 'Gera questões novas a partir dos conceitos de todos os cartões da seleção, sem depender de uma fila literal.',
+      features: ['Conceitos de todos os cartões', '∞ ou quantidade livre'],
+      cta: 'Gerar questões',
       icon: Flame,
       accent: 'text-amber-700 bg-amber-100',
       disabled: matchingStats.mentalBaseCount === 0,
@@ -450,17 +455,16 @@ function ArenaView({ decks = [], folderMeta = {}, arenaMeta = {}, onStartArenaSe
               type="text"
               inputMode="numeric"
               pattern="[0-9]*"
-              maxLength=${4}
               placeholder="Qtd livre"
-              title="Digite qualquer quantidade exata de questões (ex.: 15, 75, 250)"
+              title="Digite qualquer quantidade positiva de questões, sem limite fixo"
               aria-label="Escolher quantidade personalizada de questões"
               value=${customLimitText}
               onChange=${(e) => {
                 const digits = String(e.target.value || '').replace(/\D+/g, '');
                 setCustomLimitText(digits);
-                const n = parseInt(digits, 10);
-                if (Number.isFinite(n) && n >= 1) {
-                  setRoundLimit(Math.min(5000, n));
+                const n = Number(digits);
+                if (Number.isSafeInteger(n) && n >= 1) {
+                  setRoundLimit(n);
                 }
               }}
               className="ag-speed-qty-input" />
@@ -754,6 +758,16 @@ function ArenaView({ decks = [], folderMeta = {}, arenaMeta = {}, onStartArenaSe
             </div>
             <h3 className="text-base font-bold text-slate-900">${m.title}</h3>
             <p className="text-xs sm:text-sm text-slate-600 leading-relaxed">${m.desc}</p>
+            ${
+              m.features &&
+              jsx`<div className="flex flex-wrap gap-1.5">
+                ${m.features.map((feature) => jsx`<span
+                  key=${feature}
+                  className="px-2.5 py-1 rounded-lg bg-amber-50 border border-amber-200 text-amber-800 text-xs font-bold">
+                  ${feature}
+                </span>`)}
+              </div>`
+            }
           </div>
 
           <button
@@ -770,7 +784,7 @@ function ArenaView({ decks = [], folderMeta = {}, arenaMeta = {}, onStartArenaSe
                 ? 'Indisponível neste filtro'
                 : jsx`<${React.Fragment}>
                     <${Play} className="w-3.5 h-3.5 fill-current" />
-                    Iniciar
+                    <span>${m.cta || 'Iniciar'}</span>
                   <//>`
             }
           </button>
