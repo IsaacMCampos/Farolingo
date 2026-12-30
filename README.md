@@ -4,6 +4,19 @@ Plataforma multiplataforma de estudo ativo, repetição espaçada (**FSRS**) e p
 
 ---
 
+## ⬇️ Download direto
+
+| Plataforma | Botão de download |
+| :--- | :--- |
+| **Windows Desktop** | [**Baixar Farolingo-Desktop.exe**](Farolingo-Desktop.exe?raw=true) |
+| **Linux (Debian / Ubuntu)** | [**Baixar Farolingo-Linux.deb**](Farolingo-Linux.deb?raw=true) |
+| **Linux (Portátil x86_64)** | [**Baixar Farolingo-Linux-x86_64.tar.gz**](Farolingo-Linux-x86_64.tar.gz?raw=true) |
+| **Android** | [**Baixar Farolingo-Android.apk**](Farolingo-Android.apk?raw=true) — *artefato anterior; recompilação pendente* |
+
+Os botões baixam diretamente os arquivos armazenados no repositório.
+
+---
+
 ## Plataformas incluídas neste repositório
 
 | Plataforma | Arquivo / Caminho | Como usar |
