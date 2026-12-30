@@ -6399,6 +6399,13 @@ await test('92. Login Google liberado pela CSP, tema preto OLED e interface/dese
         value.includes('https://apis.google.com'),
         `${htmlFile}: ${directive} deve permitir https://apis.google.com (gapi do login Google)`,
       );
+      // Firebase Auth também carrega o reCAPTCHA (verificação de abuso) de
+      // www.google.com nos fluxos e-mail/senha e Google; bloquear esse host
+      // faz a promessa de login nunca concluir ("Aguarde..." eterno).
+      assert.ok(
+        value.includes('https://www.google.com'),
+        `${htmlFile}: ${directive} deve permitir https://www.google.com (reCAPTCHA do Firebase Auth)`,
+      );
     }
     assert.ok(!/script-src[^;]*unsafe-inline/.test(csp));
   }
@@ -6432,6 +6439,87 @@ await test('92. Login Google liberado pela CSP, tema preto OLED e interface/dese
   assert.ok(appSrc.includes('ag-topbar') && appSrc.includes('ag-bottom-nav'));
   assert.ok(appSrc.includes('primary: true') && appSrc.includes('showMoreNav'), 'Navegação agrupa seções secundárias');
   assert.ok(appSrc.includes('showProgressSummary'), 'Resumo de progresso fica recolhido por padrão');
+});
+
+await test('93. Login nunca trava: timeouts reais, IndexedDB bloqueado cai para fallback e entrada não espera a nuvem', async () => {
+  // 1) Helper de timeout: promessa pendurada vira erro explicado em tempo finito
+  const { withTimeout } = await import('../js/services/auth.js');
+  const makeTimeoutErr = () => {
+    const err = new Error('Tempo esgotado ao concluir o login.');
+    err.code = 'auth/login-timeout';
+    return err;
+  };
+  const timedOut = await withTimeout(new Promise(() => {}), 40, makeTimeoutErr).catch((e) => e);
+  assert.equal(timedOut.code, 'auth/login-timeout', 'withTimeout rejeita promessa que nunca resolve');
+  assert.equal(
+    await withTimeout(Promise.resolve(7), 1000, makeTimeoutErr),
+    7,
+    'withTimeout preserva valor quando resolve a tempo',
+  );
+  const authSrc = fs.readFileSync(path.join(ROOT, 'js/services/auth.js'), 'utf8');
+  assert.ok(authSrc.includes("'auth/login-timeout'"), 'Mensagem amigável para login que demorou demais');
+  const persistSlice = authSrc.slice(
+    authSrc.indexOf('async function persistAfterLogin'),
+    authSrc.indexOf('let pendingAndroidOAuthResolver'),
+  );
+  assert.ok(
+    persistSlice.indexOf('notifyListeners()') < persistSlice.indexOf('mergeStorageBestEffort'),
+    'persistAfterLogin notifica a UI antes de unificar o cofre local',
+  );
+  const authStateSlice = authSrc.slice(
+    authSrc.indexOf('sdk.onAuthStateChanged'),
+    authSrc.indexOf('setTimeout(() => {', authSrc.indexOf('sdk.onAuthStateChanged')),
+  );
+  assert.ok(
+    authStateSlice.indexOf('notifyListeners()') < authStateSlice.indexOf('mergeStorageBestEffort(fbUser'),
+    'onAuthStateChanged notifica a UI antes de unificar o cofre local',
+  );
+  const storageSrc = fs.readFileSync(path.join(ROOT, 'js/api/storage.js'), 'utf8');
+  assert.ok(
+    (storageSrc.match(/withIdbTimeout\(/g) || []).length >= 5,
+    'Definição + get/set/delete/getAllKeys do IndexedDB têm teto de tempo',
+  );
+  assert.ok(storageSrc.includes('IndexedDB bloqueado por outra conexão'), 'Abertura bloqueada do IDB rejeita em vez de pendurar');
+
+  // 2) IndexedDB bloqueado (outra conexão segurando o banco) não pode pendurar
+  //    a unificação para sempre: rejeita rápido e cai para o fallback local.
+  const prevIndexedDB = globalThis.indexedDB;
+  globalThis.indexedDB = {
+    open() {
+      const req = { result: null, error: null };
+      queueMicrotask(() => req.onblocked?.());
+      return req;
+    },
+  };
+  try {
+    const { unifyAndRestoreAccountStorage } = await import('../js/api/storage.js');
+    let raceTimer = null;
+    const startedAt = Date.now();
+    const result = await Promise.race([
+      unifyAndRestoreAccountStorage('blocked-idb-user', 'blocked-idb@test.dev'),
+      new Promise((_, reject) => {
+        raceTimer = setTimeout(() => reject(new Error('unify travou com IndexedDB bloqueado')), 15000);
+      }),
+    ]).finally(() => clearTimeout(raceTimer));
+    assert.ok(result && result.canonicalId && result.targetKey, 'Unificação conclui via fallback local');
+    assert.ok(Date.now() - startedAt < 15000, 'Unificação não fica pendurada com IDB bloqueado');
+  } finally {
+    if (prevIndexedDB === undefined) delete globalThis.indexedDB;
+    else globalThis.indexedDB = prevIndexedDB;
+  }
+
+  // 3) AuthGate libera a tela antes da sincronização em nuvem (segundo plano)
+  const gateSrc = fs.readFileSync(path.join(ROOT, 'js/components/auth-gate.js'), 'utf8');
+  assert.ok(!gateSrc.includes('await autoPullAndMergeFromCloudOnBoot'), 'Nuvem não bloqueia mais a entrada');
+  assert.ok(
+    gateSrc.indexOf('setAccountKey(nextCanonicalKey)') <
+      gateSrc.indexOf('autoPullAndMergeFromCloudOnBoot()'),
+    'setAccountKey acontece antes de disparar a sincronização',
+  );
+
+  // 4) Service worker força precache novo na web ao mudar assets
+  const swSrc = fs.readFileSync(path.join(ROOT, 'sw.js'), 'utf8');
+  assert.ok(swSrc.includes('-atomic-v3'), 'Conjunto precacheado da web é renovado (atomic-v3)');
 });
 
 const elapsedMs = Math.round(performance.now() - t0);

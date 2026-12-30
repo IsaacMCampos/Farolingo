@@ -4548,14 +4548,31 @@ ${explainHtml}
     }
     return String(uid || "local-device");
   }
+  var idbUnavailableUntilMs = 0;
   function openIdb() {
     if (typeof indexedDB === "undefined") {
       cachedIdbPromise = null;
       return Promise.reject(new Error("IndexedDB indisponível"));
     }
+    if (Date.now() < idbUnavailableUntilMs) {
+      return Promise.reject(new Error("IndexedDB temporariamente indisponível"));
+    }
     if (cachedIdbPromise) return cachedIdbPromise;
     const p = new Promise((resolve2, reject) => {
+      let settled = false;
+      let openTimer = null;
+      let blockedTimer = null;
+      const fail = (err) => {
+        if (settled) return;
+        settled = true;
+        if (openTimer) clearTimeout(openTimer);
+        if (blockedTimer) clearTimeout(blockedTimer);
+        idbUnavailableUntilMs = Date.now() + 3e4;
+        cachedIdbPromise = null;
+        reject(err);
+      };
       const req = indexedDB.open(IDB_NAME, 1);
+      openTimer = setTimeout(() => fail(new Error("IndexedDB demorou demais para abrir")), 4e3);
       req.onupgradeneeded = () => {
         const db = req.result;
         if (!db.objectStoreNames.contains(IDB_STORE)) {
@@ -4563,6 +4580,16 @@ ${explainHtml}
         }
       };
       req.onsuccess = () => {
+        if (settled) {
+          try {
+            req.result.close();
+          } catch {
+          }
+          return;
+        }
+        settled = true;
+        if (openTimer) clearTimeout(openTimer);
+        if (blockedTimer) clearTimeout(blockedTimer);
         const db = req.result;
         db.onversionchange = () => {
           try {
@@ -4576,12 +4603,13 @@ ${explainHtml}
         };
         resolve2(db);
       };
-      req.onerror = () => {
-        cachedIdbPromise = null;
-        reject(req.error);
-      };
+      req.onerror = () => fail(req.error || new Error("IndexedDB falhou ao abrir"));
       req.onblocked = () => {
-        cachedIdbPromise = null;
+        if (blockedTimer) clearTimeout(blockedTimer);
+        blockedTimer = setTimeout(
+          () => fail(new Error("IndexedDB bloqueado por outra conexão")),
+          1200
+        );
       };
     });
     cachedIdbPromise = p.catch((err) => {
@@ -4589,6 +4617,25 @@ ${explainHtml}
       throw err;
     });
     return cachedIdbPromise;
+  }
+  var IDB_OP_TIMEOUT_MS = 4e3;
+  function withIdbTimeout(promise, label) {
+    return new Promise((resolve2, reject) => {
+      const timer = setTimeout(
+        () => reject(new Error(`Tempo esgotado no IndexedDB: ${label}`)),
+        IDB_OP_TIMEOUT_MS
+      );
+      promise.then(
+        (value) => {
+          clearTimeout(timer);
+          resolve2(value);
+        },
+        (err) => {
+          clearTimeout(timer);
+          reject(err);
+        }
+      );
+    });
   }
   function quarantineCorruptRawString(sourceKey, rawText, parseErr) {
     const quarantineKey = `${IDB_LS_FALLBACK_PREFIX}${sourceKey}.corrupt-${Date.now()}`;
@@ -4631,12 +4678,15 @@ ${explainHtml}
   async function idbGet(key) {
     try {
       const db = await openIdb();
-      const fromIdb = await new Promise((resolve2, reject) => {
-        const tx = db.transaction(IDB_STORE, "readonly");
-        const r = tx.objectStore(IDB_STORE).get(key);
-        r.onsuccess = () => resolve2(r.result || null);
-        r.onerror = () => reject(r.error);
-      });
+      const fromIdb = await withIdbTimeout(
+        new Promise((resolve2, reject) => {
+          const tx = db.transaction(IDB_STORE, "readonly");
+          const r = tx.objectStore(IDB_STORE).get(key);
+          r.onsuccess = () => resolve2(r.result || null);
+          r.onerror = () => reject(r.error);
+        }),
+        "get"
+      );
       if (fromIdb !== null && fromIdb !== void 0) return fromIdb;
       return readScopedLocalFallback(key);
     } catch {
@@ -4646,12 +4696,15 @@ ${explainHtml}
   async function idbSet(key, value) {
     try {
       const db = await openIdb();
-      await new Promise((resolve2, reject) => {
-        const tx = db.transaction(IDB_STORE, "readwrite");
-        const r = tx.objectStore(IDB_STORE).put(value, key);
-        r.onsuccess = () => resolve2(true);
-        r.onerror = () => reject(r.error);
-      });
+      await withIdbTimeout(
+        new Promise((resolve2, reject) => {
+          const tx = db.transaction(IDB_STORE, "readwrite");
+          const r = tx.objectStore(IDB_STORE).put(value, key);
+          r.onsuccess = () => resolve2(true);
+          r.onerror = () => reject(r.error);
+        }),
+        "set"
+      );
       lastStorageError = null;
       lastSuccessfulSaveMs = Date.now();
       try {
@@ -4692,12 +4745,15 @@ ${explainHtml}
     }
     try {
       const db = await openIdb();
-      await new Promise((resolve2, reject) => {
-        const tx = db.transaction(IDB_STORE, "readwrite");
-        const r = tx.objectStore(IDB_STORE).delete(key);
-        r.onsuccess = () => resolve2(true);
-        r.onerror = () => reject(r.error);
-      });
+      await withIdbTimeout(
+        new Promise((resolve2, reject) => {
+          const tx = db.transaction(IDB_STORE, "readwrite");
+          const r = tx.objectStore(IDB_STORE).delete(key);
+          r.onsuccess = () => resolve2(true);
+          r.onerror = () => reject(r.error);
+        }),
+        "delete"
+      );
     } catch {
     }
   }
@@ -4705,12 +4761,15 @@ ${explainHtml}
     const keys = /* @__PURE__ */ new Set();
     try {
       const db = await openIdb();
-      const idbKeys = await new Promise((resolve2, reject) => {
-        const tx = db.transaction(IDB_STORE, "readonly");
-        const r = tx.objectStore(IDB_STORE).getAllKeys();
-        r.onsuccess = () => resolve2(Array.isArray(r.result) ? r.result.map(String) : []);
-        r.onerror = () => reject(r.error);
-      });
+      const idbKeys = await withIdbTimeout(
+        new Promise((resolve2, reject) => {
+          const tx = db.transaction(IDB_STORE, "readonly");
+          const r = tx.objectStore(IDB_STORE).getAllKeys();
+          r.onsuccess = () => resolve2(Array.isArray(r.result) ? r.result.map(String) : []);
+          r.onerror = () => reject(r.error);
+        }),
+        "getAllKeys"
+      );
       idbKeys.forEach((k) => keys.add(k));
     } catch {
     }
@@ -4769,7 +4828,7 @@ ${explainHtml}
   function mergeLocalAccountStates(target, source) {
     return mergeAccountStatesBidirectional(target, source);
   }
-  async function unifyAndRestoreAccountStorage(uid, email = "") {
+  async function unifyAndRestoreAccountStorageImpl(uid, email = "") {
     const normEmail = normalizeAccountEmail(email);
     const canonicalId = getCanonicalAccountId(uid, normEmail);
     const targetKey = `${IDB_MAIN_KEY}:${canonicalId}`;
@@ -4836,6 +4895,17 @@ ${explainHtml}
       }
     }
     return { canonicalId, targetKey, unified: changed };
+  }
+  var unifyInFlight = /* @__PURE__ */ new Map();
+  async function unifyAndRestoreAccountStorage(uid, email = "") {
+    const key = getCanonicalAccountId(uid, email);
+    const pending = unifyInFlight.get(key);
+    if (pending) return pending;
+    const job = unifyAndRestoreAccountStorageImpl(uid, email).finally(() => {
+      if (unifyInFlight.get(key) === job) unifyInFlight.delete(key);
+    });
+    unifyInFlight.set(key, job);
+    return job;
   }
   async function wipeAllLocalAccountsStorage() {
     const allKeys = await idbListAllKeys();
@@ -15538,16 +15608,18 @@ if (window.Farolingo) {
           isCachedSession: true
         };
         writeSavedUserToStorage(fbUser);
-        await unifyAndRestoreAccountStorage(fbUser.uid, fbUser.email || "").catch(() => {
-        });
-      } else if (cachedUser && typeof navigator !== "undefined" && navigator.onLine !== false) {
-        cachedUser = null;
-        try {
-          localStorage.removeItem(SAVED_AUTH_KEY);
-        } catch {
+        notifyListeners();
+        void mergeStorageBestEffort(fbUser.uid, fbUser.email || "");
+      } else {
+        if (cachedUser && typeof navigator !== "undefined" && navigator.onLine !== false) {
+          cachedUser = null;
+          try {
+            localStorage.removeItem(SAVED_AUTH_KEY);
+          } catch {
+          }
         }
+        notifyListeners();
       }
-      notifyListeners();
     });
   } else {
     liveFirebaseUser = null;
@@ -15574,14 +15646,48 @@ if (window.Farolingo) {
     "auth/too-many-requests": "Muitas tentativas. Aguarde um pouco e tente de novo.",
     "auth/network-request-failed": "Sem conexão com a internet. Você pode usar o modo local abaixo.",
     "auth/internal-error": "O provedor Google não respondeu ao carregar o login. Verifique sua conexão, libere apis.google.com no navegador e tente novamente.",
+    "auth/login-timeout": "O login demorou demais para responder. Verifique sua conexão — VPN, antivírus ou bloqueadores podem travar o Google/Firebase — e tente novamente, ou use o modo local offline abaixo.",
     "auth/popup-closed-by-user": "A janela do Google foi fechada antes de concluir.",
     "auth/popup-blocked": "O navegador bloqueou a janela do Google. Libere pop-ups para continuar.",
     "auth/requires-recent-login": "Por segurança, saia e entre novamente na conta antes de encerrá-la definitivamente.",
     "auth/unauthorized-domain": "Domínio não autorizado no Firebase. Use localhost, o app instalado ou E-mail e senha.",
     "auth/operation-not-supported-in-this-environment": "Ao abrir direto via arquivo (file://), o Google exige servidor local. Abra pelo Farolingo-Desktop.exe ou Farolingo-Android.apk para usar o Google."
   };
-  async function persistAfterLogin(credPromise) {
-    const cred = await credPromise;
+  var CREDENTIAL_TIMEOUT_MS = 25e3;
+  var MERGE_TIMEOUT_MS = 6e3;
+  function withTimeout(promise, timeoutMs, makeError) {
+    return new Promise((resolve2, reject) => {
+      const timer = setTimeout(() => reject(makeError()), timeoutMs);
+      Promise.resolve(promise).then(
+        (value) => {
+          clearTimeout(timer);
+          resolve2(value);
+        },
+        (err) => {
+          clearTimeout(timer);
+          reject(err);
+        }
+      );
+    });
+  }
+  function loginTimeoutError() {
+    const err = new Error("Tempo esgotado ao concluir o login.");
+    err.code = "auth/login-timeout";
+    return err;
+  }
+  async function mergeStorageBestEffort(uid, email) {
+    try {
+      await withTimeout(
+        unifyAndRestoreAccountStorage(uid, email || ""),
+        MERGE_TIMEOUT_MS,
+        () => new Error("Unificação do armazenamento local demorou demais")
+      );
+    } catch (err) {
+      recordDiagnostic("auth:merge-storage", err?.message || "Unificação local falhou", "warn");
+    }
+  }
+  async function persistAfterLogin(credPromise, { credentialTimeoutMs = CREDENTIAL_TIMEOUT_MS } = {}) {
+    const cred = credentialTimeoutMs > 0 ? await withTimeout(credPromise, credentialTimeoutMs, loginTimeoutError) : await credPromise;
     if (cred?.user) {
       liveFirebaseUser = cred.user;
       recordKnownEmailLogin(cred.user);
@@ -15593,8 +15699,8 @@ if (window.Farolingo) {
         isCachedSession: true
       };
       writeSavedUserToStorage(cred.user);
-      await unifyAndRestoreAccountStorage(cred.user.uid, cred.user.email || "");
       notifyListeners();
+      void mergeStorageBestEffort(cred.user.uid, cred.user.email || "");
     }
     return cred;
   }
@@ -15770,7 +15876,7 @@ if (window.Farolingo) {
       if (typeof provider.setCustomParameters === "function") {
         provider.setCustomParameters({ prompt: "select_account" });
       }
-      return persistAfterLogin(sdk.signInWithPopup(auth, provider));
+      return persistAfterLogin(sdk.signInWithPopup(auth, provider), { credentialTimeoutMs: 0 });
     },
     signInLocalDevice() {
       cachedUser = null;
@@ -15779,7 +15885,18 @@ if (window.Farolingo) {
       machineAuthChecked = true;
       notifyListeners();
     },
-    resetPassword: (rawEmail) => sdk.sendPasswordResetEmail(auth, normalizeAccountEmail(rawEmail)),
+    resetPassword: (rawEmail) => {
+      if (!sdk?.sendPasswordResetEmail) {
+        const err = new Error("Servidor de autenticação indisponível neste ambiente.");
+        err.code = "auth/network-request-failed";
+        return Promise.reject(err);
+      }
+      return withTimeout(
+        sdk.sendPasswordResetEmail(auth, normalizeAccountEmail(rawEmail)),
+        2e4,
+        loginTimeoutError
+      );
+    },
     /**
      * Restaura e unifica todos os baralhos/progresso espalhados no aparelho para o e-mail atual.
      */
@@ -40939,10 +41056,16 @@ ${cropping && imageUrl && jsx`<${ImageCropperModal}
         }
         if (user) {
           activeCanonicalKey = nextCanonicalKey;
-          await setStorageUser(user.uid, user.email || "");
-          await autoPullAndMergeFromCloudOnBoot();
+          try {
+            await setStorageUser(user.uid, user.email || "");
+          } catch {
+          }
+          setAccountKey(nextCanonicalKey);
+          autoPullAndMergeFromCloudOnBoot()?.catch?.(() => {
+          });
+        } else {
+          setAccountKey(nextCanonicalKey);
         }
-        setAccountKey(nextCanonicalKey);
       });
     }, []);
     if (accountKey === void 0) {

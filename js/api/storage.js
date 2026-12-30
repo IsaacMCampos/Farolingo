@@ -91,14 +91,35 @@ export function getCanonicalAccountId(uid, email = '') {
   return String(uid || 'local-device');
 }
 
+// Se a abertura do IndexedDB travar (outra aba/conexão segurando o banco),
+// rejeitamos rápido e entramos em cooldown: sem isso, cada operação relia a
+// abertura bloqueada e o login ficava pendurado para sempre em "Aguarde...".
+let idbUnavailableUntilMs = 0;
+
 function openIdb() {
   if (typeof indexedDB === 'undefined') {
     cachedIdbPromise = null;
     return Promise.reject(new Error('IndexedDB indisponível'));
   }
+  if (Date.now() < idbUnavailableUntilMs) {
+    return Promise.reject(new Error('IndexedDB temporariamente indisponível'));
+  }
   if (cachedIdbPromise) return cachedIdbPromise;
   const p = new Promise((resolve, reject) => {
+    let settled = false;
+    let openTimer = null;
+    let blockedTimer = null;
+    const fail = (err) => {
+      if (settled) return;
+      settled = true;
+      if (openTimer) clearTimeout(openTimer);
+      if (blockedTimer) clearTimeout(blockedTimer);
+      idbUnavailableUntilMs = Date.now() + 30000;
+      cachedIdbPromise = null;
+      reject(err);
+    };
     const req = indexedDB.open(IDB_NAME, 1);
+    openTimer = setTimeout(() => fail(new Error('IndexedDB demorou demais para abrir')), 4000);
     req.onupgradeneeded = () => {
       const db = req.result;
       if (!db.objectStoreNames.contains(IDB_STORE)) {
@@ -106,6 +127,15 @@ function openIdb() {
       }
     };
     req.onsuccess = () => {
+      if (settled) {
+        try {
+          req.result.close();
+        } catch {}
+        return;
+      }
+      settled = true;
+      if (openTimer) clearTimeout(openTimer);
+      if (blockedTimer) clearTimeout(blockedTimer);
       const db = req.result;
       db.onversionchange = () => {
         try {
@@ -118,12 +148,15 @@ function openIdb() {
       };
       resolve(db);
     };
-    req.onerror = () => {
-      cachedIdbPromise = null;
-      reject(req.error);
-    };
+    req.onerror = () => fail(req.error || new Error('IndexedDB falhou ao abrir'));
     req.onblocked = () => {
-      cachedIdbPromise = null;
+      // Graça curta: se outra conexão liberar, o sucesso chega antes; senão
+      // rejeitamos e os chamadores caem para o fallback em localStorage.
+      if (blockedTimer) clearTimeout(blockedTimer);
+      blockedTimer = setTimeout(
+        () => fail(new Error('IndexedDB bloqueado por outra conexão')),
+        1200,
+      );
     };
   });
   cachedIdbPromise = p.catch((err) => {
@@ -131,6 +164,28 @@ function openIdb() {
     throw err;
   });
   return cachedIdbPromise;
+}
+
+const IDB_OP_TIMEOUT_MS = 4000;
+
+/** Nenhuma operação no IndexedDB pode pendurar o chamador para sempre. */
+function withIdbTimeout(promise, label) {
+  return new Promise((resolve, reject) => {
+    const timer = setTimeout(
+      () => reject(new Error(`Tempo esgotado no IndexedDB: ${label}`)),
+      IDB_OP_TIMEOUT_MS,
+    );
+    promise.then(
+      (value) => {
+        clearTimeout(timer);
+        resolve(value);
+      },
+      (err) => {
+        clearTimeout(timer);
+        reject(err);
+      },
+    );
+  });
 }
 
 function quarantineCorruptRawString(sourceKey, rawText, parseErr) {
@@ -175,12 +230,15 @@ function readScopedLocalFallback(key) {
 async function idbGet(key) {
   try {
     const db = await openIdb();
-    const fromIdb = await new Promise((resolve, reject) => {
-      const tx = db.transaction(IDB_STORE, 'readonly');
-      const r = tx.objectStore(IDB_STORE).get(key);
-      r.onsuccess = () => resolve(r.result || null);
-      r.onerror = () => reject(r.error);
-    });
+    const fromIdb = await withIdbTimeout(
+      new Promise((resolve, reject) => {
+        const tx = db.transaction(IDB_STORE, 'readonly');
+        const r = tx.objectStore(IDB_STORE).get(key);
+        r.onsuccess = () => resolve(r.result || null);
+        r.onerror = () => reject(r.error);
+      }),
+      'get',
+    );
     if (fromIdb !== null && fromIdb !== undefined) return fromIdb;
     return readScopedLocalFallback(key);
   } catch {
@@ -191,12 +249,15 @@ async function idbGet(key) {
 async function idbSet(key, value) {
   try {
     const db = await openIdb();
-    await new Promise((resolve, reject) => {
-      const tx = db.transaction(IDB_STORE, 'readwrite');
-      const r = tx.objectStore(IDB_STORE).put(value, key);
-      r.onsuccess = () => resolve(true);
-      r.onerror = () => reject(r.error);
-    });
+    await withIdbTimeout(
+      new Promise((resolve, reject) => {
+        const tx = db.transaction(IDB_STORE, 'readwrite');
+        const r = tx.objectStore(IDB_STORE).put(value, key);
+        r.onsuccess = () => resolve(true);
+        r.onerror = () => reject(r.error);
+      }),
+      'set',
+    );
     lastStorageError = null;
     lastSuccessfulSaveMs = Date.now();
     try {
@@ -238,12 +299,15 @@ async function idbDelete(key) {
   } catch {}
   try {
     const db = await openIdb();
-    await new Promise((resolve, reject) => {
-      const tx = db.transaction(IDB_STORE, 'readwrite');
-      const r = tx.objectStore(IDB_STORE).delete(key);
-      r.onsuccess = () => resolve(true);
-      r.onerror = () => reject(r.error);
-    });
+    await withIdbTimeout(
+      new Promise((resolve, reject) => {
+        const tx = db.transaction(IDB_STORE, 'readwrite');
+        const r = tx.objectStore(IDB_STORE).delete(key);
+        r.onsuccess = () => resolve(true);
+        r.onerror = () => reject(r.error);
+      }),
+      'delete',
+    );
   } catch {}
 }
 
@@ -251,12 +315,15 @@ async function idbListAllKeys() {
   const keys = new Set();
   try {
     const db = await openIdb();
-    const idbKeys = await new Promise((resolve, reject) => {
-      const tx = db.transaction(IDB_STORE, 'readonly');
-      const r = tx.objectStore(IDB_STORE).getAllKeys();
-      r.onsuccess = () => resolve(Array.isArray(r.result) ? r.result.map(String) : []);
-      r.onerror = () => reject(r.error);
-    });
+    const idbKeys = await withIdbTimeout(
+      new Promise((resolve, reject) => {
+        const tx = db.transaction(IDB_STORE, 'readonly');
+        const r = tx.objectStore(IDB_STORE).getAllKeys();
+        r.onsuccess = () => resolve(Array.isArray(r.result) ? r.result.map(String) : []);
+        r.onerror = () => reject(r.error);
+      }),
+      'getAllKeys',
+    );
     idbKeys.forEach((k) => keys.add(k));
   } catch {}
   try {
@@ -332,7 +399,7 @@ export function mergeLocalAccountStates(target, source) {
  * conta E-mail/Senha criadas com o mesmo endereço, além de rascunhos locais) em
  * um único cofre canônico (`main_state:email:<email>`), removendo as duplicatas.
  */
-export async function unifyAndRestoreAccountStorage(uid, email = '') {
+async function unifyAndRestoreAccountStorageImpl(uid, email = '') {
   const normEmail = normalizeAccountEmail(email);
   const canonicalId = getCanonicalAccountId(uid, normEmail);
   const targetKey = `${IDB_MAIN_KEY}:${canonicalId}`;
@@ -419,6 +486,24 @@ export async function unifyAndRestoreAccountStorage(uid, email = '') {
   }
 
   return { canonicalId, targetKey, unified: changed };
+}
+
+const unifyInFlight = new Map();
+
+/**
+ * No login, a mesma unificação é pedida por `persistAfterLogin`,
+ * `onAuthStateChanged` e `setStorageUser` quase ao mesmo tempo. Chamadas
+ * concorrentes para a mesma conta compartilham uma única execução.
+ */
+export async function unifyAndRestoreAccountStorage(uid, email = '') {
+  const key = getCanonicalAccountId(uid, email);
+  const pending = unifyInFlight.get(key);
+  if (pending) return pending;
+  const job = unifyAndRestoreAccountStorageImpl(uid, email).finally(() => {
+    if (unifyInFlight.get(key) === job) unifyInFlight.delete(key);
+  });
+  unifyInFlight.set(key, job);
+  return job;
 }
 
 /** Limpa completamente todos os cofres locais de contas neste aparelho (usado se o usuário pedir reset total). */

@@ -329,17 +329,22 @@ if (sdk && app) {
         isCachedSession: true,
       };
       writeSavedUserToStorage(fbUser);
-      // Aguarda unificação local antes de notificar a UI (evita condição de corrida em C3)
-      await unifyAndRestoreAccountStorage(fbUser.uid, fbUser.email || '').catch(() => {});
-    } else if (cachedUser && typeof navigator !== 'undefined' && navigator.onLine !== false) {
-      // Se estamos online e o SDK Firebase confirmou ausência de sessão ativa (`fbUser === null`),
-      // evita manter "sessão fantasma" inválida; preserva `cachedUser` apenas em modo offline!
-      cachedUser = null;
-      try {
-        localStorage.removeItem(SAVED_AUTH_KEY);
-      } catch {}
+      // Libera a UI ANTES da unificação do cofre local: ela é uma etapa
+      // secundária (deduplicada em storage.js) e nunca pode prender o login
+      // em "Aguarde..." se o IndexedDB estiver lento ou bloqueado.
+      notifyListeners();
+      void mergeStorageBestEffort(fbUser.uid, fbUser.email || '');
+    } else {
+      if (cachedUser && typeof navigator !== 'undefined' && navigator.onLine !== false) {
+        // Se estamos online e o SDK Firebase confirmou ausência de sessão ativa (`fbUser === null`),
+        // evita manter "sessão fantasma" inválida; preserva `cachedUser` apenas em modo offline!
+        cachedUser = null;
+        try {
+          localStorage.removeItem(SAVED_AUTH_KEY);
+        } catch {}
+      }
+      notifyListeners();
     }
-    notifyListeners();
   });
 } else {
   liveFirebaseUser = null;
@@ -374,6 +379,8 @@ const ERROR_MESSAGES = {
   'auth/network-request-failed': 'Sem conexão com a internet. Você pode usar o modo local abaixo.',
   'auth/internal-error':
     'O provedor Google não respondeu ao carregar o login. Verifique sua conexão, libere apis.google.com no navegador e tente novamente.',
+  'auth/login-timeout':
+    'O login demorou demais para responder. Verifique sua conexão — VPN, antivírus ou bloqueadores podem travar o Google/Firebase — e tente novamente, ou use o modo local offline abaixo.',
   'auth/popup-closed-by-user': 'A janela do Google foi fechada antes de concluir.',
   'auth/popup-blocked': 'O navegador bloqueou a janela do Google. Libere pop-ups para continuar.',
   'auth/requires-recent-login':
@@ -384,8 +391,54 @@ const ERROR_MESSAGES = {
     'Ao abrir direto via arquivo (file://), o Google exige servidor local. Abra pelo Farolingo-Desktop.exe ou Farolingo-Android.apk para usar o Google.',
 };
 
-async function persistAfterLogin(credPromise) {
-  const cred = await credPromise;
+const CREDENTIAL_TIMEOUT_MS = 25000;
+const MERGE_TIMEOUT_MS = 6000;
+
+/**
+ * Nenhuma chamada de autenticação pode ficar pendurada para sempre (rede
+ * travada por VPN/antivírus, IndexedDB bloqueado etc.): o botão de login
+ * sempre recebe uma resposta — sucesso ou erro explicado — em tempo finito.
+ */
+export function withTimeout(promise, timeoutMs, makeError) {
+  return new Promise((resolve, reject) => {
+    const timer = setTimeout(() => reject(makeError()), timeoutMs);
+    Promise.resolve(promise).then(
+      (value) => {
+        clearTimeout(timer);
+        resolve(value);
+      },
+      (err) => {
+        clearTimeout(timer);
+        reject(err);
+      },
+    );
+  });
+}
+
+function loginTimeoutError() {
+  const err = new Error('Tempo esgotado ao concluir o login.');
+  err.code = 'auth/login-timeout';
+  return err;
+}
+
+/** Unificação do cofre local em segundo plano, com teto de tempo e diagnóstico. */
+async function mergeStorageBestEffort(uid, email) {
+  try {
+    await withTimeout(
+      unifyAndRestoreAccountStorage(uid, email || ''),
+      MERGE_TIMEOUT_MS,
+      () => new Error('Unificação do armazenamento local demorou demais'),
+    );
+  } catch (err) {
+    recordDiagnostic('auth:merge-storage', err?.message || 'Unificação local falhou', 'warn');
+  }
+}
+
+async function persistAfterLogin(credPromise, { credentialTimeoutMs = CREDENTIAL_TIMEOUT_MS } = {}) {
+  const cred =
+    credentialTimeoutMs > 0
+      ? await withTimeout(credPromise, credentialTimeoutMs, loginTimeoutError)
+      : await credPromise;
   if (cred?.user) {
     liveFirebaseUser = cred.user;
     recordKnownEmailLogin(cred.user);
@@ -397,8 +450,10 @@ async function persistAfterLogin(credPromise) {
       isCachedSession: true,
     };
     writeSavedUserToStorage(cred.user);
-    await unifyAndRestoreAccountStorage(cred.user.uid, cred.user.email || '');
+    // Libera a UI imediatamente; a unificação do cofre roda em segundo plano
+    // (deduplicada) e nunca bloqueia a entrada no app.
     notifyListeners();
+    void mergeStorageBestEffort(cred.user.uid, cred.user.email || '');
   }
   return cred;
 }
@@ -600,7 +655,9 @@ export const authService = {
     if (typeof provider.setCustomParameters === 'function') {
       provider.setCustomParameters({ prompt: 'select_account' });
     }
-    return persistAfterLogin(sdk.signInWithPopup(auth, provider));
+    // Sem timeout na credencial: o usuário pode levar tempo escolhendo a
+    // conta na janela do Google; o teto vale só para rede/persistência.
+    return persistAfterLogin(sdk.signInWithPopup(auth, provider), { credentialTimeoutMs: 0 });
   },
 
   signInLocalDevice() {
@@ -611,8 +668,18 @@ export const authService = {
     notifyListeners();
   },
 
-  resetPassword: (rawEmail) =>
-    sdk.sendPasswordResetEmail(auth, normalizeAccountEmail(rawEmail)),
+  resetPassword: (rawEmail) => {
+    if (!sdk?.sendPasswordResetEmail) {
+      const err = new Error('Servidor de autenticação indisponível neste ambiente.');
+      err.code = 'auth/network-request-failed';
+      return Promise.reject(err);
+    }
+    return withTimeout(
+      sdk.sendPasswordResetEmail(auth, normalizeAccountEmail(rawEmail)),
+      20000,
+      loginTimeoutError,
+    );
+  },
 
   /**
    * Restaura e unifica todos os baralhos/progresso espalhados no aparelho para o e-mail atual.

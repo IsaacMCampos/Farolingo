@@ -26,10 +26,18 @@ function AuthGate() {
       }
       if (user) {
         activeCanonicalKey = nextCanonicalKey;
-        await setStorageUser(user.uid, user.email || '');
-        await autoPullAndMergeFromCloudOnBoot();
+        try {
+          await setStorageUser(user.uid, user.email || '');
+        } catch {}
+        // Libera a entrada assim que o cofre local está pronto. A nuvem roda
+        // em segundo plano (o App chama de novo após o bootstrap e recarrega
+        // pelo evento CLOUD_PULLED_EVENT) — nunca segurar o usuário na tela
+        // de login por rede/sincronização lenta.
+        setAccountKey(nextCanonicalKey);
+        autoPullAndMergeFromCloudOnBoot()?.catch?.(() => {});
+      } else {
+        setAccountKey(nextCanonicalKey);
       }
-      setAccountKey(nextCanonicalKey);
     });
   }, []);
 
