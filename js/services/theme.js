@@ -5,7 +5,7 @@
  * ============================================================================
  *
  * Controla:
- *   - Modo claro / escuro / automático do sistema
+ *   - Modo claro / escuro / preto OLED / automático do sistema
  *   - Paletas visuais estilo Onigiri / Anki (variáveis CSS dinâmicas)
  *   - Largura e tamanho de fonte da tela de revisão
  *   - CSS customizado de extensões/temas importados do Anki
@@ -26,7 +26,7 @@ const listeners = new Set();
 function getPreference() {
   try {
     const saved = localStorage.getItem(THEME_KEY);
-    if (saved === 'light' || saved === 'dark' || saved === 'system') return saved;
+    if (saved === 'light' || saved === 'dark' || saved === 'oled' || saved === 'system') return saved;
   } catch {}
   return 'system';
 }
@@ -45,6 +45,10 @@ function resolve(pref = getPreference()) {
   return pref === 'system' ? (media.matches ? 'dark' : 'light') : pref;
 }
 
+function isDarkTheme(theme) {
+  return theme === 'dark' || theme === 'oled';
+}
+
 function resolveActivePalette(design, isDark) {
   const preset =
     design.presetId === 'custom' && design.customPalette
@@ -56,11 +60,14 @@ function resolveActivePalette(design, isDark) {
 function apply(pref = getPreference(), design = getDesignConfig()) {
   if (!hasWindow) return;
   const theme = resolve(pref);
-  const isDark = theme === 'dark';
+  const isDark = isDarkTheme(theme);
+  const isOled = theme === 'oled';
   const root = document.documentElement;
 
   root.classList.toggle('dark', isDark);
-  root.style.colorScheme = theme;
+  root.classList.toggle('oled', isOled);
+  root.dataset.theme = theme;
+  root.style.colorScheme = isDark ? 'dark' : 'light';
 
   const pal = resolveActivePalette(design, isDark);
   root.dataset.ankiPreset = design.presetId || 'farolingo';
@@ -68,15 +75,18 @@ function apply(pref = getPreference(), design = getDesignConfig()) {
   root.dataset.reviewerWidth = design.reviewerCardWidth || 'medium';
   root.dataset.reviewerFont = design.reviewerFontSize || 'medium';
 
-  root.style.setProperty('--ag-bg', pal.bg);
-  root.style.setProperty('--ag-surface', pal.surface);
-  root.style.setProperty('--ag-sidebar', pal.sidebar || pal.surface);
+  const pageBg = isOled ? '#000000' : pal.bg;
+  const surfaceBg = isOled ? '#000000' : pal.surface;
+  root.style.setProperty('--ag-bg', pageBg);
+  root.style.setProperty('--ag-page', isOled ? '#000000' : isDark ? '#0b0f17' : '#f6f7f9');
+  root.style.setProperty('--ag-surface', surfaceBg);
+  root.style.setProperty('--ag-sidebar', isOled ? '#000000' : pal.sidebar || pal.surface);
   root.style.setProperty('--ag-fg', pal.fg);
   root.style.setProperty('--ag-muted', pal.muted);
   root.style.setProperty('--ag-accent', pal.accent);
 
   const meta = document.querySelector('meta[name="theme-color"]');
-  if (meta) meta.setAttribute('content', pal.bg);
+  if (meta) meta.setAttribute('content', pageBg);
 
   // Injeta CSS customizado de extensões/temas Anki quando presente (sanitizado contra @import/url externo)
   let styleEl = document.getElementById(CUSTOM_STYLE_ID);

@@ -1361,3 +1361,512 @@ html.dark .ag-speed-qty-input:focus {
 
 
 
+
+/* ==========================================================================
+   Desempenho e fluidez — evita recomposição de camadas a cada frame
+   ========================================================================== */
+
+/* `backdrop-filter` força o navegador a re-rasterizar tudo abaixo da barra ou
+   modal a cada quadro (especialmente caro em WebKit2GTK/Linux e Android). */
+.backdrop-blur-sm,
+.backdrop-blur-md,
+.backdrop-blur-lg,
+.mat-fullscreen-back-btn,
+.ag-overlay,
+.ag-modal-backdrop {
+  -webkit-backdrop-filter: none !important;
+  backdrop-filter: none !important;
+}
+
+.ag-topbar { background-color: #ffffff; }
+.ag-bottom-nav { background-color: #ffffff; }
+.ag-overlay { background-color: rgba(15, 23, 42, 0.72); }
+html.dark .ag-topbar,
+html.dark .ag-bottom-nav { background-color: #0e141f; }
+html.dark .ag-overlay { background-color: rgba(3, 7, 15, 0.82); }
+html.oled .ag-topbar,
+html.oled .ag-bottom-nav { background-color: #000000; }
+html.oled .ag-overlay { background-color: rgba(0, 0, 0, 0.86); }
+
+.mat-fullscreen-back-btn {
+  background: rgba(15, 23, 42, 0.96);
+  box-shadow: none;
+}
+html.oled .mat-fullscreen-back-btn { background: #000000; }
+
+/* Animações contínuas consomem GPU/CPU mesmo quando o app está parado. */
+.animate-pulse,
+.animate-bounce { animation: none !important; }
+
+/* Transições longas ou de filtro deixam o scrolling pesado. */
+.transition {
+  transition-property: color, background-color, border-color, opacity, transform;
+  transition-duration: 0.12s;
+}
+
+/* Listas longas só são pintadas quando entram na área visível. */
+.ag-defer-paint {
+  content-visibility: auto;
+  contain-intrinsic-size: auto 240px;
+}
+
+/* ==========================================================================
+   3) Tema preto OLED (html.oled) — superfícies #000000 puras
+   Regras derivadas do tema escuro com fundos pretos absolutos e bordas
+   discretas para máxima economia de energia em telas OLED/AMOLED.
+   ========================================================================== */
+html.oled {
+  --ag-page: #000000;
+  --ag-surface: #000000;
+  --ag-border: #242428;
+  --ag-text: #ededf2;
+  color-scheme: dark;
+  scrollbar-color: #2c2c32 #000000;
+}
+html.oled body { background-color: #000000; color: var(--ag-text); }
+html.oled .ag-hero { background: #000000; border-color: #242428; }
+html.oled .ag-modal-dialog { background-color: #000000; border-color: #26262b; box-shadow: none; }
+html.oled .ag-icon-btn,
+html.oled .btn-duo-neutral { background: #000000; border-color: #2b2b30; color: #e4e4e9; box-shadow: none; }
+html.oled .ag-icon-btn:hover,
+html.oled .btn-duo-neutral:hover { background: #0d0d10; border-color: #3a3a42; }
+html.oled input:not([type='checkbox']):not([type='radio']):not([type='range']):not([type='file']),
+html.oled textarea,
+html.oled select { background-color: #000000; border-color: #2b2b30; color: #f2f2f5; }
+html.oled option { background: #000000; color: #f2f2f5; }
+html.oled .shadow-xl, html.oled .shadow-lg, html.oled .shadow-md, html.oled .shadow-2xl { box-shadow: none; }
+
+html.oled .ag-icon-btn:hover {
+  background: #000000;
+}
+html.oled .btn-duo-primary {
+  background: #000000;
+}
+html.oled .btn-duo-green {
+  background: #059669;
+}
+html.oled .btn-duo-neutral {
+  background: #000000;
+  border-color: #242428;
+}
+html.oled .btn-duo-neutral:hover {
+  background: #000000;
+  border-color: #242428;
+}
+html.oled .ag-hero {
+  background: #000000;
+  border-color: #242428;
+}
+html.oled input:not([type='checkbox']):not([type='radio']):not([type='range']):not([type='file']),
+html.oled textarea,
+html.oled select {
+  background-color: #000000;
+  border-color: #242428;
+}
+html.oled option {
+  background: #000000;
+}
+html.oled .rich-html-content pre {
+  background: #000000;
+  border: 1px solid #000000;
+}
+html.oled .rich-html-content th, html.oled .rich-html-content td {
+  border-color: #242428;
+}
+html.oled .rich-html-content th {
+  background: #000000;
+}
+html.oled .bg-amber-100 {
+  background-color: #000000;
+}
+html.oled .bg-amber-200 {
+  background-color: #000000;
+}
+html.oled .bg-amber-300 {
+  background-color: #000000;
+}
+html.oled .bg-amber-300\/90 {
+  background-color: color-mix(in srgb, #000000 90%, transparent);
+}
+html.oled .bg-amber-50 {
+  background-color: #000000;
+}
+html.oled .bg-amber-50\/40 {
+  background-color: color-mix(in srgb, #000000 40%, transparent);
+}
+html.oled .bg-amber-50\/70 {
+  background-color: color-mix(in srgb, #000000 70%, transparent);
+}
+html.oled .bg-amber-50\/80 {
+  background-color: color-mix(in srgb, #000000 80%, transparent);
+}
+html.oled .bg-amber-50\/90 {
+  background-color: color-mix(in srgb, #000000 90%, transparent);
+}
+html.oled .bg-amber-50\/95 {
+  background-color: color-mix(in srgb, #000000 95%, transparent);
+}
+html.oled .bg-emerald-100 {
+  background-color: #000000;
+}
+html.oled .bg-emerald-200 {
+  background-color: #000000;
+}
+html.oled .bg-emerald-300 {
+  background-color: #000000;
+}
+html.oled .bg-emerald-50 {
+  background-color: #000000;
+}
+html.oled .bg-emerald-50\/90 {
+  background-color: color-mix(in srgb, #000000 90%, transparent);
+}
+html.oled .bg-indigo-100 {
+  background-color: #000000;
+}
+html.oled .bg-indigo-300 {
+  background-color: #000000;
+}
+html.oled .bg-indigo-50 {
+  background-color: #000000;
+}
+html.oled .bg-indigo-50\/50 {
+  background-color: color-mix(in srgb, #000000 50%, transparent);
+}
+html.oled .bg-indigo-50\/70 {
+  background-color: color-mix(in srgb, #000000 70%, transparent);
+}
+html.oled .bg-indigo-50\/90 {
+  background-color: color-mix(in srgb, #000000 90%, transparent);
+}
+html.oled .bg-orange-100 {
+  background-color: #000000;
+}
+html.oled .bg-orange-50 {
+  background-color: #000000;
+}
+html.oled .bg-pink-100 {
+  background-color: #000000;
+}
+html.oled .bg-pink-50 {
+  background-color: #000000;
+}
+html.oled .bg-pink-50\/70 {
+  background-color: color-mix(in srgb, #000000 70%, transparent);
+}
+html.oled .bg-rose-100 {
+  background-color: #000000;
+}
+html.oled .bg-rose-300 {
+  background-color: #000000;
+}
+html.oled .bg-rose-50 {
+  background-color: #000000;
+}
+html.oled .bg-rose-50\/70 {
+  background-color: color-mix(in srgb, #000000 70%, transparent);
+}
+html.oled .bg-rose-50\/90 {
+  background-color: color-mix(in srgb, #000000 90%, transparent);
+}
+html.oled .bg-sky-100 {
+  background-color: #000000;
+}
+html.oled .bg-sky-300 {
+  background-color: #000000;
+}
+html.oled .bg-sky-50 {
+  background-color: #000000;
+}
+html.oled .bg-sky-50\/90 {
+  background-color: color-mix(in srgb, #000000 90%, transparent);
+}
+html.oled .bg-slate-100 {
+  background-color: #000000;
+}
+html.oled .bg-slate-200 {
+  background-color: #000000;
+}
+html.oled .bg-slate-200\/70 {
+  background-color: color-mix(in srgb, #000000 70%, transparent);
+}
+html.oled .bg-slate-200\/80 {
+  background-color: color-mix(in srgb, #000000 80%, transparent);
+}
+html.oled .bg-slate-50 {
+  background-color: #000000;
+}
+html.oled .bg-slate-50\/70 {
+  background-color: color-mix(in srgb, #000000 70%, transparent);
+}
+html.oled .bg-violet-100 {
+  background-color: #000000;
+}
+html.oled .bg-violet-50 {
+  background-color: #000000;
+}
+html.oled .bg-white {
+  background-color: #000000;
+}
+html.oled .bg-white\/80 {
+  background-color: color-mix(in srgb, #000000 80%, transparent);
+}
+html.oled .bg-white\/85 {
+  background-color: color-mix(in srgb, #000000 85%, transparent);
+}
+html.oled .bg-white\/90 {
+  background-color: color-mix(in srgb, #000000 90%, transparent);
+}
+html.oled .bg-white\/95 {
+  background-color: color-mix(in srgb, #000000 95%, transparent);
+}
+html.oled .border-amber-200 {
+  border-color: #242428;
+}
+html.oled .border-amber-200\/90 {
+  border-color: color-mix(in srgb, #242428 90%, transparent);
+}
+html.oled .border-amber-300 {
+  border-color: #242428;
+}
+html.oled .border-emerald-200 {
+  border-color: #242428;
+}
+html.oled .border-emerald-300 {
+  border-color: #242428;
+}
+html.oled .border-indigo-100 {
+  border-color: #242428;
+}
+html.oled .border-indigo-200 {
+  border-color: #242428;
+}
+html.oled .border-indigo-200\/80 {
+  border-color: color-mix(in srgb, #242428 80%, transparent);
+}
+html.oled .border-indigo-200\/90 {
+  border-color: color-mix(in srgb, #242428 90%, transparent);
+}
+html.oled .border-indigo-300 {
+  border-color: #242428;
+}
+html.oled .border-orange-200 {
+  border-color: #242428;
+}
+html.oled .border-pink-200 {
+  border-color: #242428;
+}
+html.oled .border-pink-200\/80 {
+  border-color: color-mix(in srgb, #242428 80%, transparent);
+}
+html.oled .border-rose-200 {
+  border-color: #242428;
+}
+html.oled .border-rose-300 {
+  border-color: #242428;
+}
+html.oled .border-rose-300\/40 {
+  border-color: color-mix(in srgb, #242428 40%, transparent);
+}
+html.oled .border-sky-200 {
+  border-color: #242428;
+}
+html.oled .border-sky-300 {
+  border-color: #242428;
+}
+html.oled .border-slate-100 {
+  border-color: #242428;
+}
+html.oled .border-slate-200 {
+  border-color: #242428;
+}
+html.oled .border-slate-200\/80 {
+  border-color: color-mix(in srgb, #242428 80%, transparent);
+}
+html.oled .border-slate-300 {
+  border-color: #242428;
+}
+html.oled .border-slate-300\/80 {
+  border-color: color-mix(in srgb, #242428 80%, transparent);
+}
+html.oled .focus\:bg-white:focus {
+  background-color: #000000;
+}
+html.oled .hover\:bg-amber-100:hover {
+  background-color: #000000;
+}
+html.oled .hover\:bg-amber-200\/70:hover {
+  background-color: color-mix(in srgb, #000000 70%, transparent);
+}
+html.oled .hover\:bg-emerald-100:hover {
+  background-color: #000000;
+}
+html.oled .hover\:bg-emerald-200:hover {
+  background-color: #000000;
+}
+html.oled .hover\:bg-indigo-100:hover {
+  background-color: #000000;
+}
+html.oled .hover\:bg-indigo-200:hover {
+  background-color: #000000;
+}
+html.oled .hover\:bg-indigo-50:hover {
+  background-color: #000000;
+}
+html.oled .hover\:bg-pink-50\/50:hover {
+  background-color: color-mix(in srgb, #000000 50%, transparent);
+}
+html.oled .hover\:bg-rose-100:hover {
+  background-color: #000000;
+}
+html.oled .hover\:bg-rose-50:hover {
+  background-color: #000000;
+}
+html.oled .hover\:bg-sky-100:hover {
+  background-color: #000000;
+}
+html.oled .hover\:bg-slate-100:hover {
+  background-color: #000000;
+}
+html.oled .hover\:bg-slate-200:hover {
+  background-color: #000000;
+}
+html.oled .hover\:bg-slate-200\/70:hover {
+  background-color: color-mix(in srgb, #000000 70%, transparent);
+}
+html.oled .hover\:bg-violet-100:hover {
+  background-color: #000000;
+}
+html.oled .hover\:bg-white:hover {
+  background-color: #000000;
+}
+html.oled .hover\:border-indigo-300:hover {
+  border-color: #242428;
+}
+html.oled .hover\:border-slate-300:hover {
+  border-color: #242428;
+}
+html.oled .bg-indigo-50\/40 {
+  background-color: color-mix(in srgb, #000000 40%, transparent);
+}
+html.oled .bg-rose-50\/60 {
+  background-color: color-mix(in srgb, #000000 60%, transparent);
+}
+html.oled .border-amber-200\/80 {
+  border-color: color-mix(in srgb, #242428 80%, transparent);
+}
+html.oled .hover\:bg-indigo-50\/40:hover {
+  background-color: color-mix(in srgb, #000000 40%, transparent);
+}
+html.oled .hover\:bg-slate-50:hover {
+  background-color: #000000;
+}
+html.oled .divide-slate-100 > :not([hidden]) ~ :not([hidden]) {
+  border-color: #242428;
+}
+html.oled .hover\:bg-slate-200\/60:hover {
+  background-color: rgba(0, 0, 0, 0.5);
+}
+html.oled .bg-emerald-100\/80 {
+  background-color: rgba(0, 0, 0, 0.45);
+}
+html.oled .bg-indigo-50\/60 {
+  background-color: rgba(0, 0, 0, 0.3);
+}
+html.oled .ag-modal-backdrop {
+  background-color: rgba(0, 0, 0, 0.8);
+}
+html.oled .ag-modal-dialog {
+  background-color: #000000;
+  border-color: #242428;
+  box-shadow: 0 28px 72px rgba(0, 0, 0, 0.75), 0 0 0 1px rgba(148, 163, 184, 0.08);
+}
+html.oled .bg-slate-300 {
+  background-color: #000000;
+}
+html.oled .bg-slate-50\/50 {
+  background-color: rgba(0, 0, 0, 0.55);
+}
+html.oled .ag-input-shell {
+  background-color: #000000;
+  border-color: #242428;
+}
+html.oled .ag-mm-canvas {
+  background: linear-gradient(180deg, #000000 0%, #000000 100%);
+  border-color: #242428;
+}
+html.oled .ag-mm-root {
+  background: linear-gradient(135deg, #000000 0%, #000000 100%);
+  border-color: #242428;
+}
+html.oled .ag-mm-stem {
+  background: #000000;
+}
+html.oled .ag-mm-rail {
+  background: #000000;
+}
+html.oled .ag-mm-branch {
+  background: #000000;
+  border-color: #242428;
+}
+html.oled .ag-mm-slot-empty {
+  background: #000000;
+  border-color: #242428;
+}
+html.oled .ag-mm-slot-empty:hover {
+  border-color: #818cf8;
+  background: #000000;
+}
+html.oled .ag-mm-slot-active {
+  background: #000000;
+  border-color: #818cf8;
+  box-shadow: 0 0 0 3px rgba(129, 140, 248, 0.22);
+}
+html.oled .ag-mm-slot-filled {
+  background: #000000;
+  border-color: #818cf8;
+}
+html.oled .ag-mm-slot-ok {
+  background: #000000;
+  border-color: #34d399;
+}
+html.oled .ag-mm-slot-err {
+  background: #000000;
+  border-color: #fb7185;
+}
+html.oled .ag-mm-sublist {
+  border-left-color: #242428;
+}
+html.oled .ag-seg-group {
+  background: #000000;
+  border-color: #242428;
+}
+html.oled .ag-seg-btn-active {
+  background: #000000;
+  border-color: #242428;
+}
+html.oled .ag-speed-input {
+  background: #000000;
+  border-color: #242428;
+}
+html.oled .ag-speed-qty-input {
+  background: #000000;
+  border-color: #242428;
+}
+
+/* Trilhas de progresso e superfícies elevadas continuam distinguíveis no preto absoluto */
+html.oled .bg-slate-300 { background-color: #1e1e24; }
+html.oled .ag-speed-flash-ok { background-color: rgba(16, 185, 129, 0.14) !important; }
+
+/* Utilitários da navegação enxuta */
+.w-52 { width: 13rem; }
+.z-40 { z-index: 40; }
+.my-1 { margin-top: 0.25rem; margin-bottom: 0.25rem; }
+.rounded-t-2xl { border-radius: 0.625rem 0.625rem 0 0; }
+@media (min-width: 640px) {
+  .sm\:py-6 { padding-top: 1.5rem; padding-bottom: 1.5rem; }
+}
+@media (min-width: 1024px) {
+  .lg\:w-56 { width: 14rem; }
+  .lg\:pl-56 { padding-left: 14rem; }
+}

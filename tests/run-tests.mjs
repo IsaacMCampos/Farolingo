@@ -52,19 +52,54 @@ function setupBrowserGlobals() {
     },
   };
 
+  const classSet = new Set();
+  const styleProps = new Map();
+  const metaThemeColor = {
+    attrs: { name: 'theme-color', content: '#f8fafc' },
+    getAttribute(name) {
+      return this.attrs[name] ?? null;
+    },
+    setAttribute(name, value) {
+      this.attrs[name] = String(value);
+    },
+  };
   globalThis.document = {
     compatMode: 'CSS1Compat',
     visibilityState: 'visible',
     documentElement: {
       dataset: {},
-      style: { setProperty() {} },
-      classList: { add() {}, remove() {}, toggle() {}, contains: () => false },
+      style: {
+        setProperty(name, value) {
+          styleProps.set(name, String(value));
+        },
+        getPropertyValue(name) {
+          return styleProps.get(name) || '';
+        },
+        removeProperty(name) {
+          styleProps.delete(name);
+        },
+      },
+      classList: {
+        add(...names) {
+          names.forEach((name) => classSet.add(name));
+        },
+        remove(...names) {
+          names.forEach((name) => classSet.delete(name));
+        },
+        toggle(name, force) {
+          const shouldAdd = force === undefined ? !classSet.has(name) : Boolean(force);
+          if (shouldAdd) classSet.add(name);
+          else classSet.delete(name);
+          return shouldAdd;
+        },
+        contains: (name) => classSet.has(name),
+      },
     },
     head: { appendChild() {} },
     body: { appendChild() {} },
     createElement: () => ({ style: {}, setAttribute() {}, appendChild() {} }),
     getElementById: () => null,
-    querySelector: () => null,
+    querySelector: (selector) => (selector === 'meta[name="theme-color"]' ? metaThemeColor : null),
     querySelectorAll: () => [],
     addEventListener() {},
     removeEventListener() {},
@@ -6350,6 +6385,53 @@ await test('91. Exclusão pela interface remove material/pasta, persiste e prese
   assert.ok(list.folders.includes(folder), 'Restaurar recria a pasta original no estado');
   assert.ok(list.materials.some((material) => material.id === inFolder.id));
   assert.ok((await loadStateAsync()).materialFolders.includes(folder));
+});
+
+await test('92. Login Google liberado pela CSP, tema preto OLED e interface/desempenho otimizados', async () => {
+  // 1) Causa raiz do auth/internal-error: Firebase signInWithPopup carrega
+  //    dinamicamente https://apis.google.com/js/api.js (gapi) e exige CSP que o permita.
+  for (const htmlFile of ['index.html', 'google-auth-bridge.html']) {
+    const html = fs.readFileSync(path.join(ROOT, htmlFile), 'utf8');
+    const csp = html.match(/http-equiv="Content-Security-Policy"\s+content="([^"]+)"/)?.[1] || '';
+    for (const directive of ['script-src', 'connect-src', 'frame-src']) {
+      const value = csp.match(new RegExp(directive + ' ([^;]+)'))?.[1] || '';
+      assert.ok(
+        value.includes('https://apis.google.com'),
+        `${htmlFile}: ${directive} deve permitir https://apis.google.com (gapi do login Google)`,
+      );
+    }
+    assert.ok(!/script-src[^;]*unsafe-inline/.test(csp));
+  }
+  const bridgeJs = fs.readFileSync(path.join(ROOT, 'js/google-auth-bridge.js'), 'utf8');
+  assert.ok(bridgeJs.includes("'auth/internal-error'"), 'Ponte OAuth explica auth/internal-error');
+
+  // 2) Tema preto OLED: preferência explícita, bootstrap sem flash e CSS #000000
+  const { themeService } = await import('../js/services/theme.js');
+  themeService.setPreference('oled');
+  assert.equal(themeService.getPreference(), 'oled');
+  assert.equal(themeService.resolve('oled'), 'oled');
+  assert.equal(document.documentElement.dataset.theme, 'oled');
+  assert.ok(document.documentElement.classList.contains('dark'), 'OLED também ativa regras escuras');
+  assert.ok(document.documentElement.classList.contains('oled'));
+  assert.equal(document.documentElement.style.colorScheme, 'dark');
+  assert.equal(document.documentElement.style.getPropertyValue('--ag-page'), '#000000');
+  assert.equal(document.querySelector('meta[name="theme-color"]')?.getAttribute('content'), '#000000');
+  themeService.setPreference('light');
+
+  const bootstrap = fs.readFileSync(path.join(ROOT, 'js/theme-bootstrap.js'), 'utf8');
+  assert.ok(bootstrap.includes("pref === 'oled'"), 'Bootstrap aplica OLED antes da pintura');
+  const themeCss = fs.readFileSync(path.join(ROOT, 'css/theme.css'), 'utf8');
+  assert.ok(themeCss.includes('html.oled {'));
+  assert.ok(themeCss.includes('html.oled .bg-white {'));
+  assert.ok(themeCss.includes('background-color: #000000'));
+  assert.ok(themeCss.includes('backdrop-filter: none !important'), 'Remove blur caro de barras/modais');
+
+  // 3) Interface enxuta e renderização mais leve
+  const appSrc = fs.readFileSync(path.join(ROOT, 'js/app.js'), 'utf8');
+  assert.ok(!appSrc.includes('backdrop-blur'), 'Barras fixas não usam backdrop-filter');
+  assert.ok(appSrc.includes('ag-topbar') && appSrc.includes('ag-bottom-nav'));
+  assert.ok(appSrc.includes('primary: true') && appSrc.includes('showMoreNav'), 'Navegação agrupa seções secundárias');
+  assert.ok(appSrc.includes('showProgressSummary'), 'Resumo de progresso fica recolhido por padrão');
 });
 
 const elapsedMs = Math.round(performance.now() - t0);

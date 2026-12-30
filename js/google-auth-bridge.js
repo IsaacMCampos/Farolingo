@@ -96,10 +96,20 @@ btn.addEventListener('click', async () => {
   } catch (err) {
     btn.disabled = false;
     statusMsg.textContent = '';
-    errorBox.textContent =
-      err?.code === 'auth/popup-closed-by-user'
-        ? 'A seleção de conta foi fechada. Toque novamente para escolher sua conta Google.'
-        : 'Não foi possível concluir o login agora (' + (err?.code || err?.message || 'erro') + ').';
+    const code = err?.code || 'erro';
+    const friendly = {
+      'auth/popup-closed-by-user':
+        'A seleção de conta foi fechada. Toque novamente para escolher sua conta Google.',
+      'auth/popup-blocked':
+        'O navegador bloqueou a janela do Google. Permita pop-ups para este endereço e tente novamente.',
+      'auth/network-request-failed':
+        'Sem conexão com o Google no momento. Verifique sua internet e tente novamente.',
+      'auth/unauthorized-domain':
+        'Este endereço não está autorizado no Firebase. Abra o aplicativo instalado ou entre com E-mail e senha.',
+      'auth/internal-error':
+        'O navegador não conseguiu carregar o seletor do Google (apis.google.com). Verifique a conexão, desative bloqueadores de script ou tente outro navegador.',
+    };
+    errorBox.textContent = friendly[code] || `Não foi possível concluir o login agora (${code}).`;
     errorBox.style.display = 'block';
   }
 });

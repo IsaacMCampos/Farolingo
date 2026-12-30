@@ -372,6 +372,8 @@ const ERROR_MESSAGES = {
   'auth/password-does-not-meet-requirements': 'A senha não atende às regras do projeto.',
   'auth/too-many-requests': 'Muitas tentativas. Aguarde um pouco e tente de novo.',
   'auth/network-request-failed': 'Sem conexão com a internet. Você pode usar o modo local abaixo.',
+  'auth/internal-error':
+    'O provedor Google não respondeu ao carregar o login. Verifique sua conexão, libere apis.google.com no navegador e tente novamente.',
   'auth/popup-closed-by-user': 'A janela do Google foi fechada antes de concluir.',
   'auth/popup-blocked': 'O navegador bloqueou a janela do Google. Libere pop-ups para continuar.',
   'auth/requires-recent-login':

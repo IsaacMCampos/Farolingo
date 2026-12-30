@@ -1013,7 +1013,7 @@ ${s.code || ""}
   function getPreference() {
     try {
       const saved = localStorage.getItem(THEME_KEY);
-      if (saved === "light" || saved === "dark" || saved === "system") return saved;
+      if (saved === "light" || saved === "dark" || saved === "oled" || saved === "system") return saved;
     } catch {
     }
     return "system";
@@ -1031,6 +1031,9 @@ ${s.code || ""}
   function resolve(pref = getPreference()) {
     return pref === "system" ? media.matches ? "dark" : "light" : pref;
   }
+  function isDarkTheme(theme) {
+    return theme === "dark" || theme === "oled";
+  }
   function resolveActivePalette(design, isDark) {
     const preset = design.presetId === "custom" && design.customPalette ? design.customPalette : ANKI_THEME_PRESETS.find((p) => p.id === design.presetId) || ANKI_THEME_PRESETS[0];
     return isDark ? preset.dark : preset.light;
@@ -1038,23 +1041,29 @@ ${s.code || ""}
   function apply(pref = getPreference(), design = getDesignConfig()) {
     if (!hasWindow) return;
     const theme = resolve(pref);
-    const isDark = theme === "dark";
+    const isDark = isDarkTheme(theme);
+    const isOled = theme === "oled";
     const root = document.documentElement;
     root.classList.toggle("dark", isDark);
-    root.style.colorScheme = theme;
+    root.classList.toggle("oled", isOled);
+    root.dataset.theme = theme;
+    root.style.colorScheme = isDark ? "dark" : "light";
     const pal = resolveActivePalette(design, isDark);
     root.dataset.ankiPreset = design.presetId || "farolingo";
     root.dataset.layoutMode = design.layoutMode || "classic";
     root.dataset.reviewerWidth = design.reviewerCardWidth || "medium";
     root.dataset.reviewerFont = design.reviewerFontSize || "medium";
-    root.style.setProperty("--ag-bg", pal.bg);
-    root.style.setProperty("--ag-surface", pal.surface);
-    root.style.setProperty("--ag-sidebar", pal.sidebar || pal.surface);
+    const pageBg = isOled ? "#000000" : pal.bg;
+    const surfaceBg = isOled ? "#000000" : pal.surface;
+    root.style.setProperty("--ag-bg", pageBg);
+    root.style.setProperty("--ag-page", isOled ? "#000000" : isDark ? "#0b0f17" : "#f6f7f9");
+    root.style.setProperty("--ag-surface", surfaceBg);
+    root.style.setProperty("--ag-sidebar", isOled ? "#000000" : pal.sidebar || pal.surface);
     root.style.setProperty("--ag-fg", pal.fg);
     root.style.setProperty("--ag-muted", pal.muted);
     root.style.setProperty("--ag-accent", pal.accent);
     const meta = document.querySelector('meta[name="theme-color"]');
-    if (meta) meta.setAttribute("content", pal.bg);
+    if (meta) meta.setAttribute("content", pageBg);
     let styleEl = document.getElementById(CUSTOM_STYLE_ID);
     if (design.customCss && design.customCss.trim()) {
       if (!styleEl && document.head) {
@@ -15564,6 +15573,7 @@ if (window.Farolingo) {
     "auth/password-does-not-meet-requirements": "A senha não atende às regras do projeto.",
     "auth/too-many-requests": "Muitas tentativas. Aguarde um pouco e tente de novo.",
     "auth/network-request-failed": "Sem conexão com a internet. Você pode usar o modo local abaixo.",
+    "auth/internal-error": "O provedor Google não respondeu ao carregar o login. Verifique sua conexão, libere apis.google.com no navegador e tente novamente.",
     "auth/popup-closed-by-user": "A janela do Google foi fechada antes de concluir.",
     "auth/popup-blocked": "O navegador bloqueou a janela do Google. Libere pop-ups para continuar.",
     "auth/requires-recent-login": "Por segurança, saia e entre novamente na conta antes de encerrá-la definitivamente.",
@@ -21839,19 +21849,21 @@ className="px-4 py-3 bg-indigo-50/70 border-t border-indigo-100 flex flex-wrap i
       let last = performance.now();
       const loop = (now) => {
         const dt = Math.min(50, now - last);
-        last = now;
-        if (!dragRef.current.active) {
-          rotRef.current.ry += dt * 75e-5;
-          drawScene();
+        if (dt >= 32 && document.visibilityState !== "hidden") {
+          last = now;
+          if (!dragRef.current.active) {
+            rotRef.current.ry += dt * 75e-5;
+            drawScene();
+          }
         }
         rafId = requestAnimationFrame(loop);
       };
       rafId = requestAnimationFrame(loop);
       return () => cancelAnimationFrame(rafId);
-    });
+    }, [autoSpin, resolvedMol]);
     useEffect6(() => {
       drawScene();
-    });
+    }, [resolvedMol, zoom, showHydrogens]);
     function drawScene() {
       const canvas = canvasRef.current;
       if (!canvas || !resolvedMol) return;
@@ -24075,17 +24087,29 @@ ${zoomedImageUrl && jsx`<${ModalPortal} onClose=${() => setZoomedImageUrl(null)}
   var MoonIcon = () => jsx`<svg ...${svgProps}>
   <path d="M21 12.8A9 9 0 1 1 11.2 3a7 7 0 0 0 9.8 9.8z" />
 </svg>`;
+  var OledIcon = () => jsx`<svg ...${svgProps}>
+  <circle cx="12" cy="12" r="9" />
+  <path d="M12 3a9 9 0 0 1 0 18z" fill="currentColor" stroke="none" />
+</svg>`;
+  var NEXT_PREFERENCE = { light: "dark", dark: "oled", oled: "light" };
+  var LABELS = {
+    light: { title: "Tema: claro. Clique para tema escuro", label: "Ativar tema escuro" },
+    dark: { title: "Tema: escuro. Clique para preto OLED", label: "Ativar tema preto OLED" },
+    oled: { title: "Tema: preto OLED. Clique para tema claro", label: "Ativar tema claro" }
+  };
   function ThemeToggle({ className = "" }) {
     const [theme, setTheme] = useState15(() => themeService.resolve(themeService.getPreference()));
     useEffect11(() => themeService.subscribe((s) => setTheme(s.theme)), []);
-    const isDark = theme === "dark";
+    const labels = LABELS[theme] || LABELS.light;
+    const Icon = theme === "oled" ? OledIcon : theme === "dark" ? SunIcon : MoonIcon;
     return jsx`<button
     type="button"
-    onClick=${() => themeService.setPreference(isDark ? "light" : "dark")}
-    title=${isDark ? "Mudar para o tema claro" : "Mudar para o tema escuro"}
-    aria-label=${isDark ? "Mudar para o tema claro" : "Mudar para o tema escuro"}
+    onClick=${() => themeService.setPreference(NEXT_PREFERENCE[theme] || "dark")}
+    title=${labels.title}
+    aria-label=${labels.label}
+    data-theme=${theme}
     className=${`ag-icon-btn ${className}`}>
-    ${isDark ? jsx`<${SunIcon} />` : jsx`<${MoonIcon} />`}
+    <${Icon} />
   </button>`;
   }
   registerOnAG({ ThemeToggle });
@@ -38070,7 +38094,9 @@ ${cropping && imageUrl && jsx`<${ImageCropperModal}
   function LiveAnalogClockWidget() {
     const [now, setNow] = useState33(() => /* @__PURE__ */ new Date());
     useEffect25(() => {
-      const id = setInterval(() => setNow(/* @__PURE__ */ new Date()), 1e3);
+      const id = setInterval(() => {
+        if (document.visibilityState === "visible") setNow(/* @__PURE__ */ new Date());
+      }, 1e3);
       return () => clearInterval(id);
     }, []);
     const sec = now.getSeconds();
@@ -39141,7 +39167,6 @@ ${cropping && imageUrl && jsx`<${ImageCropperModal}
     Settings2: Settings24,
     SlidersHorizontal: SlidersHorizontal4,
     Sparkles: Sparkles11,
-    Star: Star2,
     Stethoscope: Stethoscope3,
     Target: Target4,
     Trash2: Trash215,
@@ -39161,7 +39186,7 @@ ${cropping && imageUrl && jsx`<${ImageCropperModal}
     }
     render() {
       if (this.state.error) {
-        const wrapperClass = this.props.overlay ? "fixed inset-0 z-50 flex items-center justify-center bg-slate-900/60 backdrop-blur-sm p-6" : "min-h-screen flex items-center justify-center bg-slate-50 p-6";
+        const wrapperClass = this.props.overlay ? "fixed inset-0 z-50 flex items-center justify-center bg-slate-900/60 ag-overlay p-6" : "min-h-screen flex items-center justify-center bg-slate-50 p-6";
         const errDetail = String(this.state.error?.message || "").trim();
         return jsx`<div className=${wrapperClass}>
         <div className="max-w-md w-full rounded-2xl bg-white border border-slate-200 p-6 space-y-4 shadow-xl animate-pop">
@@ -39227,54 +39252,54 @@ ${cropping && imageUrl && jsx`<${ImageCropperModal}
     </svg>
   </div>`;
   }
-  function DesktopSidebar({ navItems, activeTab, onSelectTab, profile, dailyPct, onOpenSettings }) {
-    return jsx`<aside className="hidden lg:flex lg:w-68 lg:flex-col lg:fixed lg:inset-y-0 bg-white border-r border-slate-200 px-4 py-6 justify-between">
-    <div className="space-y-6">
-      <div className="px-3 flex items-center gap-3">
-        <${BrandLogo} />
-        <div className="font-black text-xl tracking-tight text-slate-900">Farolingo</div>
-      </div>
-
-      <nav className="space-y-1">
-        ${navItems.map((item) => {
+  function DesktopSidebar({ navItems, activeTab, onSelectTab, dailyPct }) {
+    const primary = navItems.filter((item) => item.primary);
+    const secondary = navItems.filter((item) => !item.primary);
+    const renderNavItem = (item, compact = false) => {
       const Icon = item.icon;
       const isActive = activeTab === item.id;
       return jsx`<button
-            key=${item.id}
-            type="button"
-            onClick=${() => onSelectTab(item.id)}
-            className=${`w-full flex items-center justify-between px-3.5 py-2.5 rounded-2xl text-sm font-bold transition cursor-pointer ${isActive ? "bg-indigo-50 text-indigo-700 border border-indigo-200" : "text-slate-600 hover:bg-slate-100 border border-transparent"}`}>
-            <span className="flex items-center gap-3">
-              <${Icon} className=${`w-5 h-5 ${isActive ? "text-indigo-600" : "text-slate-400"}`} />
-              ${item.label}
-            </span>
-            ${item.badge !== null && jsx`<span className="px-2 py-0.5 rounded-full bg-slate-200/80 text-slate-700 text-[11px] font-bold">
-                ${item.badge}
-              </span>`}
-          </button>`;
-    })}
+      key=${item.id}
+      type="button"
+      onClick=${() => onSelectTab(item.id)}
+      title=${item.label}
+      className=${`w-full flex items-center justify-between ${compact ? "px-3 py-2 text-xs" : "px-3.5 py-2.5 text-sm"} rounded-xl font-semibold transition cursor-pointer ${isActive ? "bg-indigo-50 text-indigo-700" : "text-slate-600 hover:bg-slate-100"}`}>
+      <span className="flex items-center gap-3 min-w-0">
+        <${Icon} className=${`${compact ? "w-4 h-4" : "w-5 h-5"} shrink-0 ${isActive ? "text-indigo-600" : "text-slate-400"}`} />
+        <span className="truncate">${item.label}</span>
+      </span>
+      ${item.badge !== null && jsx`<span className="px-1.5 py-0.5 rounded-full bg-slate-200/80 text-slate-700 text-[10px] font-bold shrink-0">
+          ${item.badge}
+        </span>`}
+    </button>`;
+    };
+    return jsx`<aside className="hidden lg:flex lg:w-56 lg:flex-col lg:fixed lg:inset-y-0 bg-white border-r border-slate-200 px-3.5 py-5 justify-between">
+    <div className="space-y-6">
+      <div className="px-2 flex items-center gap-2.5">
+        <${BrandLogo} sizeRem="2rem" iconPx=${18} />
+        <div className="font-black text-lg tracking-tight text-slate-900">Farolingo</div>
+      </div>
+
+      <nav className="space-y-1" aria-label="Navegação principal">
+        ${primary.map((item) => renderNavItem(item))}
       </nav>
+
+      <div className="pt-2 border-t border-slate-100 space-y-1">
+        <div className="px-3 pb-1 text-[10px] font-bold uppercase tracking-wider text-slate-400">
+          Mais
+        </div>
+        ${secondary.map((item) => renderNavItem(item, true))}
+      </div>
     </div>
 
-    <div className="rounded-2xl bg-slate-50 border border-slate-200 p-4 space-y-2.5">
-      <div className="flex items-center justify-between text-xs font-bold text-slate-700">
-        <span>Meta diária (${profile.daily_minutes} min)</span>
-        <span className="text-emerald-600">
-          ${profile.xp_today}/${profile.daily_xp_goal} XP
-        </span>
+    <div className="px-2 space-y-1.5">
+      <div className="flex items-center justify-between text-[11px] font-semibold text-slate-500">
+        <span>Meta de hoje</span>
+        <span>${dailyPct}%</span>
       </div>
-      <div className="h-2 bg-slate-200 rounded-full overflow-hidden">
-        <div
-          className="h-full bg-emerald-500 rounded-full transition-all duration-300"
-          style=${{ width: `${dailyPct}%` }} />
+      <div className="h-1.5 bg-slate-300 rounded-full overflow-hidden">
+        <div className="h-full bg-emerald-500 rounded-full" style=${{ width: `${dailyPct}%` }} />
       </div>
-      <button
-        type="button"
-        onClick=${onOpenSettings}
-        className="w-full pt-1 text-xs font-semibold text-indigo-600 hover:text-indigo-800 inline-flex items-center justify-center gap-1.5 cursor-pointer">
-        <${Settings24} className="w-3.5 h-3.5" />
-        Preferências de estudo
-      </button>
     </div>
   </aside>`;
   }
@@ -39284,78 +39309,112 @@ ${cropping && imageUrl && jsx`<${ImageCropperModal}
     isBrowserOnline = true,
     onOpenSearch,
     onOpenBackup,
-    onOpenSettings
+    onOpenSettings,
+    onOpenStats
   }) {
-    return jsx`<header className="sticky top-0 z-30 bg-white/90 backdrop-blur-md border-b border-slate-200 px-4 sm:px-8 py-3 flex flex-wrap items-center justify-between gap-x-4 gap-y-2">
-    <div className="flex items-center gap-2.5 lg:hidden">
-      <${BrandLogo} sizeRem="1.75rem" iconPx=${16} />
-      <span className="font-black text-lg text-slate-900">Farolingo</span>
+    const [menuOpen, setMenuOpen] = React.useState(false);
+    const menuRef = React.useRef(null);
+    useEffect26(() => {
+      if (!menuOpen) return void 0;
+      const onPointerDown = (e) => {
+        if (!menuRef.current?.contains(e.target)) setMenuOpen(false);
+      };
+      const onKeyDown = (e) => {
+        if (e.key === "Escape") setMenuOpen(false);
+      };
+      document.addEventListener("pointerdown", onPointerDown);
+      document.addEventListener("keydown", onKeyDown);
+      return () => {
+        document.removeEventListener("pointerdown", onPointerDown);
+        document.removeEventListener("keydown", onKeyDown);
+      };
+    }, [menuOpen]);
+    const syncActive = cloudStatus.syncing || cloudStatus.connected || cloudStatus.lastSyncedAt;
+    return jsx`<header className="ag-topbar sticky top-0 z-30 border-b border-slate-200 px-4 sm:px-8 py-2.5 flex items-center justify-between gap-3">
+    <div className="flex items-center gap-2.5 min-w-0">
+      <div className="flex items-center gap-2 lg:hidden">
+        <${BrandLogo} sizeRem="1.75rem" iconPx=${16} />
+        <span className="font-black text-base text-slate-900">Farolingo</span>
+      </div>
+      ${!isBrowserOnline ? jsx`<span
+              title="Sem conexão no momento. Seu progresso continua salvo neste aparelho."
+              className="text-[11px] font-semibold text-amber-600 lg:hidden">
+              Offline
+            </span>` : syncActive && jsx`<span
+              title=${cloudStatus.syncing ? "Sincronizando..." : "Sincronizado"}
+              className="hidden sm:inline-flex w-2 h-2 rounded-full bg-emerald-500" />`}
     </div>
 
-    <div className="hidden sm:flex items-center gap-2 text-xs font-semibold text-slate-500 min-w-0">
-      <span className="truncate max-w-md">
-        Olá, <strong className="text-slate-800">${profile.name}</strong>
-        ${profile.study_goal ? ` · ${profile.study_goal}` : ""}
-      </span>
-    </div>
-
-    <div className="flex flex-wrap items-center gap-2 sm:gap-2.5">
+    <div className="flex items-center gap-1.5 sm:gap-2">
       <button
         type="button"
         onClick=${onOpenSearch}
-        title="Buscar cartões ou editar em lote (Ctrl+K)"
-        className="px-3 py-1.5 rounded-lg border border-slate-200 hover:bg-slate-100 text-xs font-semibold text-slate-700 inline-flex items-center gap-1.5 cursor-pointer transition">
-        <${Search7} className="w-3.5 h-3.5 text-slate-500" />
-        <span className="hidden sm:inline">Buscar</span>
+        title="Buscar cartões (Ctrl+K)"
+        aria-label="Buscar cartões"
+        className="ag-icon-btn cursor-pointer">
+        <${Search7} className="w-4 h-4" />
       </button>
 
       <div
-        title="Dias seguidos estudando"
-        className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg bg-orange-50 border border-orange-200 text-orange-700 font-semibold text-xs">
+        title=${`${profile.streak_days} ${profile.streak_days === 1 ? "dia seguido" : "dias seguidos"} estudando`}
+        className="inline-flex items-center gap-1 px-2.5 py-1.5 rounded-lg bg-orange-50 border border-orange-200 text-orange-700 font-bold text-xs">
         <${Flame5}
-          className=${`w-4 h-4 ${profile.streak_days > 0 ? "fill-orange-500 text-orange-600" : "text-slate-400"}`} />
-        ${profile.streak_days} ${profile.streak_days === 1 ? "dia" : "dias"}
+          className=${`w-3.5 h-3.5 ${profile.streak_days > 0 ? "fill-orange-500 text-orange-600" : "text-slate-400"}`} />
+        ${profile.streak_days}
       </div>
-
-      <div
-        title="Pontos acumulados"
-        className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg bg-amber-50 border border-amber-200 text-amber-700 font-semibold text-xs">
-        <${Star2} className="w-4 h-4 fill-amber-400 text-amber-500" />
-        ${profile.xp_total} XP
-      </div>
-
-      <button
-        type="button"
-        onClick=${onOpenBackup}
-        title="Backup e uso em outros aparelhos"
-        className="px-3 py-1.5 rounded-lg border border-slate-200 hover:bg-slate-100 text-xs font-semibold text-slate-700 inline-flex items-center gap-1.5 cursor-pointer transition">
-        <${Cloud3} className="w-3.5 h-3.5" />
-        <span className="hidden sm:inline">Backup</span>
-      </button>
-
-      <button
-        type="button"
-        onClick=${onOpenSettings}
-        title="Preferências de estudo"
-        className="px-3 py-1.5 rounded-lg border border-slate-200 hover:bg-slate-100 text-xs font-semibold text-slate-700 inline-flex items-center gap-1.5 cursor-pointer transition">
-        <${Settings24} className="w-3.5 h-3.5" />
-        <span className="hidden sm:inline">Preferências</span>
-      </button>
 
       <${ThemeToggle} />
 
-      ${!isBrowserOnline ? jsx`<span
-              title="Sem conexão com a internet no momento. Seu progresso continua salvo neste aparelho."
-              className="hidden md:inline text-[11px] font-medium text-amber-600">
-              Sem internet
-            </span>` : (cloudStatus.syncing || cloudStatus.connected || cloudStatus.lastSyncedAt) && jsx`<span
-              title="Sincronização automática em tempo real ativa entre computador e celular"
-              className="hidden md:inline-flex items-center gap-1.5 text-[11px] font-medium text-slate-500">
-              <span className=${`w-2 h-2 rounded-full ${cloudStatus.syncing ? "bg-indigo-500 animate-pulse" : "bg-emerald-500"}`} />
-              ${cloudStatus.syncing ? "Sincronizando..." : "Sincronizado"}
-            </span>`}
-
-      <${UserMenu} />
+      <div className="relative" ref=${menuRef}>
+        <button
+          type="button"
+          onClick=${() => setMenuOpen((v) => !v)}
+          title="Mais opções"
+          aria-label="Mais opções"
+          aria-expanded=${menuOpen}
+          className="ag-icon-btn cursor-pointer">
+          <${Settings24} className="w-4 h-4" />
+        </button>
+        ${menuOpen && jsx`<div className="absolute right-0 mt-2 w-52 rounded-xl bg-white border border-slate-200 shadow-lg py-1.5 z-40 animate-pop">
+            <div className="px-3.5 py-1.5 text-[11px] font-semibold text-slate-500 truncate">
+              ${profile.name}
+            </div>
+            <button
+              type="button"
+              onClick=${() => {
+      setMenuOpen(false);
+      onOpenBackup();
+    }}
+              className="w-full px-3.5 py-2 text-left text-xs font-semibold text-slate-700 hover:bg-slate-100 inline-flex items-center gap-2 cursor-pointer">
+              <${Cloud3} className="w-3.5 h-3.5 text-slate-500" />
+              Backup e sincronização
+            </button>
+            <button
+              type="button"
+              onClick=${() => {
+      setMenuOpen(false);
+      onOpenSettings();
+    }}
+              className="w-full px-3.5 py-2 text-left text-xs font-semibold text-slate-700 hover:bg-slate-100 inline-flex items-center gap-2 cursor-pointer">
+              <${Settings24} className="w-3.5 h-3.5 text-slate-500" />
+              Preferências de estudo
+            </button>
+            ${onOpenStats && jsx`<button
+                type="button"
+                onClick=${() => {
+      setMenuOpen(false);
+      onOpenStats();
+    }}
+                className="w-full px-3.5 py-2 text-left text-xs font-semibold text-slate-700 hover:bg-slate-100 inline-flex items-center gap-2 cursor-pointer">
+                <${Trophy4} className="w-3.5 h-3.5 text-slate-500" />
+                Estatísticas
+              </button>`}
+            <div className="my-1 border-t border-slate-100"></div>
+            <div className="px-3.5 py-1">
+              <${UserMenu} />
+            </div>
+          </div>`}
+      </div>
     </div>
   </header>`;
   }
@@ -39363,12 +39422,10 @@ ${cropping && imageUrl && jsx`<${ImageCropperModal}
     mentor,
     decksCount,
     totalCards,
-    weakCardsCount,
     vacation,
     onResumeVacation,
     onStartDeck,
     onStartQuickMinutes,
-    onStartWeakSession,
     onSelectTab
   }) {
     return jsx`<section className="ag-hero rounded-2xl p-6 sm:p-7 relative overflow-hidden">
@@ -39433,13 +39490,6 @@ ${cropping && imageUrl && jsx`<${ImageCropperModal}
                     </button>
                   <//>`}
 
-        ${!vacation?.active && weakCardsCount > 0 && jsx`<button
-            type="button"
-            onClick=${onStartWeakSession}
-            className="px-4 py-3 rounded-xl bg-rose-500/90 hover:bg-rose-600 text-white font-semibold text-sm inline-flex items-center gap-2 cursor-pointer border border-rose-300/40">
-            <${Stethoscope3} className="w-4 h-4" />
-            Pontos fracos (${weakCardsCount})
-          </button>`}
       </div>
 
       ${!vacation?.active && totalCards > 0 && jsx`<div className="pt-1 flex flex-wrap items-center gap-2 text-xs text-slate-200">
@@ -40029,6 +40079,8 @@ ${cropping && imageUrl && jsx`<${ImageCropperModal}
     const [showGlobalSearch, setShowGlobalSearch] = useState34(false);
     const [showTrashModal, setShowTrashModal] = useState34(false);
     const [showWorkloadPanel, setShowWorkloadPanel] = useState34(false);
+    const [showProgressSummary, setShowProgressSummary] = useState34(false);
+    const [showMoreNav, setShowMoreNav] = useState34(false);
     const [trailIconPickerTarget, setTrailIconPickerTarget] = useState34(null);
     const [trailMoveModalState, setTrailMoveModalState] = useState34(null);
     const [expandedTodayFolders, setExpandedTodayFolders] = usePersistedUiState(
@@ -40281,13 +40333,13 @@ ${cropping && imageUrl && jsx`<${ImageCropperModal}
       100,
       Math.round((profile.xp_today || 0) / Math.max(1, profile.daily_xp_goal || 60) * 100)
     );
-    const materialsCount = Number(data?.materialsSummary?.totalCount || 0);
     const navItems = [
       {
         id: "trail",
         label: "Hoje",
         shortLabel: "Hoje",
         icon: Compass,
+        primary: true,
         badge: pendingDecks.length > 0 ? `${pendingDecks.length}` : null
       },
       {
@@ -40295,20 +40347,15 @@ ${cropping && imageUrl && jsx`<${ImageCropperModal}
         label: "Meus Baralhos",
         shortLabel: "Baralhos",
         icon: Library2,
-        badge: decks.length > 0 ? `${decks.length}` : null
-      },
-      {
-        id: "materials",
-        label: "Meus Materiais",
-        shortLabel: "Materiais",
-        icon: FolderOpen8,
-        badge: materialsCount > 0 ? `${materialsCount}` : null
+        primary: true,
+        badge: null
       },
       {
         id: "autogen",
         label: "Criar Cartões",
         shortLabel: "Criar",
         icon: Wand22,
+        primary: true,
         badge: null
       },
       {
@@ -40316,6 +40363,15 @@ ${cropping && imageUrl && jsx`<${ImageCropperModal}
         label: "Praticar",
         shortLabel: "Praticar",
         icon: Gamepad23,
+        primary: true,
+        badge: null
+      },
+      {
+        id: "materials",
+        label: "Meus Materiais",
+        shortLabel: "Materiais",
+        icon: FolderOpen8,
+        primary: false,
         badge: null
       },
       {
@@ -40323,13 +40379,15 @@ ${cropping && imageUrl && jsx`<${ImageCropperModal}
         label: "Estúdio Visual",
         shortLabel: "Visual",
         icon: FileCode28,
-        badge: stats.totalHtmlCards > 0 ? `${stats.totalHtmlCards}` : null
+        primary: false,
+        badge: null
       },
       {
         id: "stats",
         label: "Estatísticas",
         shortLabel: "Stats",
         icon: Trophy4,
+        primary: false,
         badge: null
       }
     ];
@@ -40353,32 +40411,29 @@ ${cropping && imageUrl && jsx`<${ImageCropperModal}
       navItems=${navItems}
       activeTab=${activeTab}
       onSelectTab=${setActiveTab}
-      profile=${profile}
-      dailyPct=${dailyPct}
-      onOpenSettings=${() => setShowOnboarding(true)} />
+      dailyPct=${dailyPct} />
 
-    <div className="flex-1 lg:pl-68 flex flex-col min-h-screen pb-20 lg:pb-8">
+    <div className="flex-1 lg:pl-56 flex flex-col min-h-screen pb-20 lg:pb-8">
       <${TopBar}
         profile=${profile}
         cloudStatus=${cloudStatus}
         isBrowserOnline=${isBrowserOnline}
         onOpenSearch=${() => setShowGlobalSearch(true)}
         onOpenBackup=${() => setShowSyncModal(true)}
-        onOpenSettings=${() => setShowOnboarding(true)} />
+        onOpenSettings=${() => setShowOnboarding(true)}
+        onOpenStats=${() => setActiveTab("stats")} />
 
-      <main className="max-w-6xl w-full mx-auto px-4 sm:px-8 py-6 sm:py-8 flex-1">
-        ${activeTab === "trail" && jsx`<div className="grid grid-cols-1 xl:grid-cols-3 gap-7 animate-pop">
-            <div className="xl:col-span-2 space-y-6">
+      <main className="max-w-5xl w-full mx-auto px-4 sm:px-8 py-5 sm:py-6 flex-1">
+        ${activeTab === "trail" && jsx`<div className="space-y-5">
+            <div className="space-y-5">
               <${TodayHeroBanner}
                 mentor=${mentor}
                 decksCount=${decks.length}
                 totalCards=${stats.totalCards}
-                weakCardsCount=${weakNotebook?.totalWeakCount ?? stats.weakCardsCount}
                 vacation=${vacation}
                 onResumeVacation=${handleResumeVacation}
                 onStartDeck=${(id) => startGuidedSession({ deckId: id, mode: "guided" })}
                 onStartQuickMinutes=${(m) => startGuidedSession({ quickMinutes: m, mode: "flashcard" })}
-                onStartWeakSession=${() => startGuidedSession({ weakOnly: true, mode: "guided", limit: 15 })}
                 onSelectTab=${setActiveTab} />
 
               <${ActiveExamPlansCard}
@@ -40412,7 +40467,14 @@ ${cropping && imageUrl && jsx`<${ImageCropperModal}
                   <h2 className="text-base sm:text-lg font-bold text-slate-900">
                     Para estudar hoje
                   </h2>
-                  <div className="flex items-center gap-2">
+                  <div className="flex flex-wrap items-center gap-2">
+                    ${!vacation?.active && weakNotebook?.totalWeakCount > 0 && jsx`<button
+                        type="button"
+                        onClick=${() => startGuidedSession({ weakOnly: true, mode: "guided", limit: 15 })}
+                        className="px-2.5 py-1 rounded-lg bg-rose-50 hover:bg-rose-100 text-rose-700 text-[11px] font-semibold inline-flex items-center gap-1 cursor-pointer">
+                        <${Stethoscope3} className="w-3.5 h-3.5" />
+                        Pontos fracos (${weakNotebook.totalWeakCount})
+                      </button>`}
                     ${hasPendingFolders && jsx`<button
                         type="button"
                         onClick=${() => {
@@ -40510,11 +40572,22 @@ ${cropping && imageUrl && jsx`<${ImageCropperModal}
                 evolution=${evolution}
                 onOpenFullStats=${() => setActiveTab("stats")}
                 onStudyFolder=${(folder) => startGuidedSession({ folderPrefix: folder, mode: "guided" })} />
-            </div>
 
-            <${ProgressOverviewSidebar}
-              stats=${stats}
-              onOpenBalancer=${() => setShowWorkloadPanel(true)} />
+              <div className="rounded-2xl bg-white border border-slate-200 overflow-hidden">
+                <button
+                  type="button"
+                  onClick=${() => setShowProgressSummary((v) => !v)}
+                  className="w-full px-5 py-3.5 flex items-center justify-between text-left text-xs font-semibold text-slate-600 hover:bg-slate-50 cursor-pointer">
+                  <span>Resumo de progresso e próximos 7 dias</span>
+                  ${showProgressSummary ? jsx`<${ChevronDown7} className="w-4 h-4" />` : jsx`<${ChevronRight8} className="w-4 h-4" />`}
+                </button>
+                ${showProgressSummary && jsx`<div className="px-5 pb-5">
+                    <${ProgressOverviewSidebar}
+                      stats=${stats}
+                      onOpenBalancer=${() => setShowWorkloadPanel(true)} />
+                  </div>`}
+              </div>
+            </div>
           </div>`}
 
         ${activeTab === "autogen" && jsx`<${AutoGeneratorView}
@@ -40569,21 +40642,53 @@ ${cropping && imageUrl && jsx`<${ImageCropperModal}
       </main>
     </div>
 
+    ${showMoreNav && jsx`<div className="lg:hidden fixed inset-0 z-40 ag-overlay flex items-end" onClick=${() => setShowMoreNav(false)}>
+        <div
+          className="w-full bg-white border-t border-slate-200 rounded-t-2xl p-4 space-y-2 animate-pop"
+          onClick=${(e) => e.stopPropagation()}>
+          <div className="text-xs font-bold text-slate-500 px-1 pb-1">Mais seções</div>
+          ${navItems.filter((item) => !item.primary).map((item) => {
+      const Icon = item.icon;
+      return jsx`<button
+                key=${item.id}
+                type="button"
+                onClick=${() => {
+        setActiveTab(item.id);
+        setShowMoreNav(false);
+      }}
+                className=${`w-full px-3 py-2.5 rounded-xl text-sm font-semibold inline-flex items-center gap-3 cursor-pointer ${activeTab === item.id ? "bg-indigo-50 text-indigo-700" : "text-slate-700"}`}>
+                <${Icon} className="w-4 h-4" />
+                ${item.label}
+              </button>`;
+    })}
+        </div>
+      </div>`}
+
     <nav
       style=${{ paddingBottom: "max(0.5rem, env(safe-area-inset-bottom))" }}
-      className="lg:hidden fixed bottom-0 inset-x-0 z-30 bg-white/95 backdrop-blur-md border-t border-slate-200 px-1.5 pt-2 flex justify-around">
-      ${navItems.map((item) => {
+      className="ag-bottom-nav lg:hidden fixed bottom-0 inset-x-0 z-30 border-t border-slate-200 px-1.5 pt-2 flex justify-around">
+      ${navItems.filter((item) => item.primary).map((item) => {
       const Icon = item.icon;
       const isActive = activeTab === item.id;
       return jsx`<button
-          key=${item.id}
-          type="button"
-          onClick=${() => setActiveTab(item.id)}
-          className=${`flex flex-col items-center gap-1 px-2 py-1 rounded-xl text-[10px] font-semibold cursor-pointer ${isActive ? "text-indigo-600" : "text-slate-500"}`}>
-          <${Icon} className="w-5 h-5" />
-          <span>${item.shortLabel}</span>
-        </button>`;
+            key=${item.id}
+            type="button"
+            onClick=${() => {
+        setActiveTab(item.id);
+        setShowMoreNav(false);
+      }}
+            className=${`flex flex-col items-center gap-1 px-2 py-1 rounded-xl text-[10px] font-semibold cursor-pointer ${isActive ? "text-indigo-600" : "text-slate-500"}`}>
+            <${Icon} className="w-5 h-5" />
+            <span>${item.shortLabel}</span>
+          </button>`;
     })}
+      <button
+        type="button"
+        onClick=${() => setShowMoreNav((v) => !v)}
+        className=${`flex flex-col items-center gap-1 px-2 py-1 rounded-xl text-[10px] font-semibold cursor-pointer ${showMoreNav || navItems.some((i) => !i.primary && i.id === activeTab) ? "text-indigo-600" : "text-slate-500"}`}>
+        <${SlidersHorizontal4} className="w-5 h-5" />
+        <span>Mais</span>
+      </button>
     </nav>
     <//>`}
 

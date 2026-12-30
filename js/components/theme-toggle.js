@@ -23,20 +23,35 @@ const MoonIcon = () => jsx`<svg ...${svgProps}>
   <path d="M21 12.8A9 9 0 1 1 11.2 3a7 7 0 0 0 9.8 9.8z" />
 </svg>`;
 
-/** Alterna entre tema claro e escuro (a escolha fica salva neste aparelho). */
+/** Ícone de contraste para o tema preto OLED (meio círculo preenchido). */
+const OledIcon = () => jsx`<svg ...${svgProps}>
+  <circle cx="12" cy="12" r="9" />
+  <path d="M12 3a9 9 0 0 1 0 18z" fill="currentColor" stroke="none" />
+</svg>`;
+
+const NEXT_PREFERENCE = { light: 'dark', dark: 'oled', oled: 'light' };
+const LABELS = {
+  light: { title: 'Tema: claro. Clique para tema escuro', label: 'Ativar tema escuro' },
+  dark: { title: 'Tema: escuro. Clique para preto OLED', label: 'Ativar tema preto OLED' },
+  oled: { title: 'Tema: preto OLED. Clique para tema claro', label: 'Ativar tema claro' },
+};
+
+/** Alterna entre tema claro, escuro e preto OLED (a escolha fica salva neste aparelho). */
 function ThemeToggle({ className = '' }) {
   const [theme, setTheme] = useState(() => themeService.resolve(themeService.getPreference()));
 
   useEffect(() => themeService.subscribe((s) => setTheme(s.theme)), []);
 
-  const isDark = theme === 'dark';
+  const labels = LABELS[theme] || LABELS.light;
+  const Icon = theme === 'oled' ? OledIcon : theme === 'dark' ? SunIcon : MoonIcon;
   return jsx`<button
     type="button"
-    onClick=${() => themeService.setPreference(isDark ? 'light' : 'dark')}
-    title=${isDark ? 'Mudar para o tema claro' : 'Mudar para o tema escuro'}
-    aria-label=${isDark ? 'Mudar para o tema claro' : 'Mudar para o tema escuro'}
+    onClick=${() => themeService.setPreference(NEXT_PREFERENCE[theme] || 'dark')}
+    title=${labels.title}
+    aria-label=${labels.label}
+    data-theme=${theme}
     className=${`ag-icon-btn ${className}`}>
-    ${isDark ? jsx`<${SunIcon} />` : jsx`<${MoonIcon} />`}
+    <${Icon} />
   </button>`;
 }
 

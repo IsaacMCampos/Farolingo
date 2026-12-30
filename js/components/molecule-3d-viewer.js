@@ -38,19 +38,22 @@ function Molecule3DViewer({ moleculeData }) {
     let last = performance.now();
     const loop = (now) => {
       const dt = Math.min(50, now - last);
-      last = now;
-      if (!dragRef.current.active) {
-        rotRef.current.ry += dt * 0.00075;
-        drawScene();
+      // Limita a rotação automática a ~30 fps e pausa quando a aba não está visível
+      if (dt >= 32 && document.visibilityState !== 'hidden') {
+        last = now;
+        if (!dragRef.current.active) {
+          rotRef.current.ry += dt * 0.00075;
+          drawScene();
+        }
       }
       rafId = requestAnimationFrame(loop);
     };
     rafId = requestAnimationFrame(loop);
     return () => cancelAnimationFrame(rafId);
-  });
+  }, [autoSpin, resolvedMol]);
   useEffect(() => {
     drawScene();
-  });
+  }, [resolvedMol, zoom, showHydrogens]);
   function drawScene() {
     const canvas = canvasRef.current;
     if (!canvas || !resolvedMol) return;
