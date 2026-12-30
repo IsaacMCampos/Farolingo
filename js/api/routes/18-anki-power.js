@@ -14,8 +14,9 @@ import {
   filterCardsByAnkiQuery,
   unburyCards,
 } from '../../core/anki-power-features.js';
+import { generateUniqueStableId } from '../../core/identity.js';
 import { parseHierarchicalDecksJson } from '../../core/json-deck-importer.js';
-import { normDeckPath } from '../helpers.js';
+import { findDecksByExactPath, normDeckPath } from '../helpers.js';
 import { addRoute } from '../router.js';
 import { hydrateLocalCard, jsonResponse, saveStateAsync } from '../storage.js';
 import { commitParsedHierarchicalDecks } from './17-json-decks.js';
@@ -122,7 +123,7 @@ addRoute(
     const newCard = {
       ...revTemplate,
       id: newId,
-      uid: `card-${nowMs}-${newId}`,
+      uid: generateUniqueStableId('card', state.cards, 'uid'),
     };
     state.cards.push(newCard);
     await saveStateAsync(state);
@@ -154,7 +155,7 @@ addRoute(
         state.cards.push({
           ...rev,
           id: newId,
-          uid: `card-${nowMs}-${newId}`,
+          uid: generateUniqueStableId('card', state.cards, 'uid'),
         });
         createdCount++;
       }
@@ -192,15 +193,16 @@ addRoute(
         case 'createDeck': {
           const clean = normDeckPath(params.deck || '');
           if (!clean) return reply(null, 'Deck name is required');
-          const existing = state.decks.find(
-            (d) => normDeckPath(d.title).toLowerCase() === clean.toLowerCase(),
-          );
-          if (existing) return reply(existing.id);
+          const exactMatches = findDecksByExactPath(state.decks, clean);
+          if (exactMatches.length > 1) {
+            return reply(null, 'Deck name is ambiguous; use a numeric deck id.');
+          }
+          if (exactMatches[0]) return reply(exactMatches[0].id);
           const newId = state.nextDeckId++;
           state.decks.push({
             id: newId,
-            uid: `deck-${nowMs}-${newId}`,
-            slug: `ac-deck-${nowMs}-${newId}`,
+            uid: generateUniqueStableId('deck', state.decks, 'uid'),
+            slug: generateUniqueStableId('deck', state.decks, 'slug'),
             title: clean,
             description: 'Criado via AnkiConnect',
             category: clean.split('::')[0] || 'Geral',
@@ -280,19 +282,17 @@ addRoute(
             }
 
             const expandedCards = [];
-            const noteId = nowMs * 100 + Math.floor(Math.random() * 99) + createdNoteIds.length;
+            const noteId = generateUniqueStableId('note', state.cards, 'note_id');
             for (const c of parsed.decks[0].cards) {
               const multi = expandMultiClozeSiblings({ ...c, note_id: String(noteId) }, nowMs);
               expandedCards.push(...multi);
             }
             parsed.decks[0].cards = expandedCards;
 
-            commitParsedHierarchicalDecks(state, parsed, { nowMs, mergeExisting: true });
+            const committed = commitParsedHierarchicalDecks(state, parsed, { nowMs, mergeExisting: true });
 
             if (/reversed/i.test(modelName)) {
-              const targetDeck = state.decks.find(
-                (d) => normDeckPath(d.title).toLowerCase() === deckName.toLowerCase(),
-              );
+              const targetDeck = state.decks.find((d) => d.id === committed.firstDeckId);
               if (targetDeck) {
                 const deckCards = state.cards.filter((c) => c.deck_id === targetDeck.id);
                 const lastAdded = deckCards[deckCards.length - 1];
@@ -301,7 +301,11 @@ addRoute(
                   const rev = buildReverseSiblingCard(lastAdded, deckCards, nowMs);
                   if (rev) {
                     const revId = state.nextCardId++;
-                    state.cards.push({ ...rev, id: revId, uid: `card-${nowMs}-${revId}` });
+                    state.cards.push({
+                      ...rev,
+                      id: revId,
+                      uid: generateUniqueStableId('card', state.cards, 'uid'),
+                    });
                   }
                 }
               }

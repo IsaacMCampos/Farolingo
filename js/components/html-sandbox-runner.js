@@ -1,7 +1,10 @@
 import { Icons, React, ReactDOM, jsx, registerOnAG } from '../env.js';
 import { buildFallbackInteractiveHtml } from '../core/card-fields.js';
+import { generateStableId } from '../core/identity.js';
 import { themeService } from '../services/theme.js';
 import { renderLatexInsideHtml } from '../utils/latex-render.js';
+import { SANDBOX_CSP_META } from '../utils/html-sanitizer.js';
+import { isTrustedSandboxMessage } from '../utils/sandbox-message.js';
 import { speakText } from '../utils/speech.js';
 
 const { useCallback, useEffect, useMemo, useRef, useState } = React;
@@ -69,6 +72,7 @@ function HtmlSandboxRunner({
   fallbackDistractors = [],
   fallbackExplanation = '',
   onComplete,
+  onIframeComplete,
   onHint,
   previewMode = false,
   compact = false,
@@ -168,37 +172,60 @@ function HtmlSandboxRunner({
   useEffect(() => {
     setCompletedData(null);
   }, [cardId, effectiveHtml, css, js, runKey]);
-  const channelId = useMemo(() => `farolingo-${cardId || 'preview'}-${runKey}`, [cardId, runKey]);
+  const channelId = useMemo(
+    () => `farolingo-${generateStableId('sandbox')}-${runKey}`,
+    [cardId, runKey, effectiveHtml, css, js],
+  );
   useEffect(() => {
     function handleMessage(event) {
       const inlineWin = iframeRef.current?.contentWindow || null;
       const fsWin = fullscreenIframeRef.current?.contentWindow || null;
-      if (
-        event.source &&
-        (inlineWin || fsWin) &&
-        event.source !== inlineWin &&
-        event.source !== fsWin
-      ) {
-        return;
-      }
+      // Uma origem opaca não é uma identidade: somente a janela exata e não
+      // nula de um iframe registrado pode enviar mensagens para este canal.
+      if (!isTrustedSandboxMessage(event, {
+        channelId,
+        inlineWindow: inlineWin,
+        fullscreenWindow: fsWin,
+      })) return;
       const data = event.data;
-      if (!data || data.channelId !== channelId) return;
       if (data.type === 'FAROLINGO_RESIZE') {
+        const rawHeight = Number(data.height);
+        if (!Number.isFinite(rawHeight)) return;
         const minH = compact ? 140 : 200;
-        const h = Math.min(760, Math.max(minH, Number(data.height || 260) + 16));
+        const h = Math.min(760, Math.max(minH, rawHeight + 16));
         setIframeHeight(h);
       } else if (data.type === 'FAROLINGO_SPEAK') {
-        speakText(data.text, data.lang || 'pt-BR');
+        if (typeof data.text !== 'string' || data.text.length > 2000) return;
+        const lang = typeof data.lang === 'string' && /^[a-zA-Z0-9-]{1,32}$/.test(data.lang)
+          ? data.lang
+          : 'pt-BR';
+        speakText(data.text, lang);
       } else if (data.type === 'FAROLINGO_HINT') {
+        if (typeof data.message !== 'string' || data.message.length > 500) return;
         if (onHint) onHint(data.message);
       } else if (data.type === 'FAROLINGO_COMPLETE') {
-        setCompletedData(data.payload);
-        if (onComplete) onComplete(data.payload);
+        const raw = data.payload && typeof data.payload === 'object' && !Array.isArray(data.payload)
+          ? data.payload
+          : {};
+        const accuracy = Number(raw.accuracy);
+        const rating = Number(raw.manualRating);
+        const payload = {
+          correct: typeof raw.correct === 'boolean' ? raw.correct : false,
+          accuracy: Number.isFinite(accuracy) ? Math.min(1, Math.max(0, accuracy)) : 0,
+          details: typeof raw.details === 'string' ? raw.details.slice(0, 500) : '',
+          manualRating: Number.isInteger(rating) && rating >= 1 && rating <= 4 ? rating : null,
+          automatic: true,
+        };
+        setCompletedData(payload);
+        // A autoavaliação nunca deve registrar XP/FSRS. `onComplete` é
+        // reservado exclusivamente aos botões manuais abaixo; previews que
+        // precisam apenas observar a conclusão usam `onIframeComplete`.
+        if (onIframeComplete) onIframeComplete(payload);
       }
     }
     window.addEventListener('message', handleMessage);
     return () => window.removeEventListener('message', handleMessage);
-  }, [channelId, onComplete, onHint, compact]);
+  }, [channelId, onIframeComplete, onHint, compact]);
   const srcDoc = useMemo(() => {
     const { bodyHtml, extractedCss, rootStyle, rootClass } =
       unwrapFullHtmlDocument(effectiveHtml);
@@ -212,6 +239,8 @@ function HtmlSandboxRunner({
     const safeCss = `${extractedCss}\n${css || ''}\n${addonCss}`.replace(/<\/style/gi, '<\\/style');
     const safeJs = `${addonScripts}\n${String(js || '')}`.replace(/<\/script/gi, '<\\/script');
     const safeKatexCss = String(katexCssRaw || '').replace(/<\/style/gi, '<\\/style');
+    const pageOrigin = typeof window !== 'undefined' && window.location?.origin;
+    const parentTargetOrigin = pageOrigin && pageOrigin !== 'null' ? pageOrigin : '*';
     const combinedClass = ['card', isDark ? 'nightMode night_mode' : '', rootClass]
       .filter(Boolean)
       .join(' ');
@@ -225,6 +254,7 @@ function HtmlSandboxRunner({
     return `<!doctype html>
 <html lang="pt-BR" class="${isDark ? 'dark nightMode' : ''}">
 <head>
+${SANDBOX_CSP_META}
 <meta charset="utf-8" />
 <meta name="viewport" content="width=device-width, initial-scale=1" />
 <style>
@@ -259,13 +289,17 @@ ${safeCss}
   };
 
   function post(type, extra) {
-    parent.postMessage(Object.assign({ channelId: CHANNEL, type: type }, extra || {}), '*');
+    parent.postMessage(
+      Object.assign({ version: 1, channelId: CHANNEL, type: type }, extra || {}),
+      ${JSON.stringify(parentTargetOrigin)}
+    );
   }
   window.__farolingoPost = post;
 
   window.Farolingo = {
     complete: function(opts) {
-      var payload = Object.assign({ correct: true, accuracy: 1, details: 'Concluído no módulo HTML!' }, opts || {});
+      // Não presumir acerto quando o módulo não informa uma avaliação.
+      var payload = Object.assign({ correct: false, accuracy: 0, details: 'Concluído no módulo HTML!' }, opts || {});
       post('FAROLINGO_COMPLETE', { payload: payload });
     },
     hint: function(message) {
@@ -420,6 +454,7 @@ ${showSource ? 'Ocultar código' : 'Ver HTML/CSS'}
   allow="fullscreen"
   allowFullScreen=${true}
   sandbox="allow-scripts"
+  referrerpolicy="no-referrer"
   srcDoc=${srcDoc}
   style=${{
     height: `${iframeHeight}px`,
@@ -447,6 +482,7 @@ ${
             allow="fullscreen"
             allowFullScreen=${true}
             sandbox="allow-scripts"
+            referrerpolicy="no-referrer"
             srcDoc=${srcDoc}
             className="block flex-1 w-full h-full min-h-0 border-0 m-0 p-0 bg-white" />
         </div>`,
@@ -483,7 +519,6 @@ ${
 }
 ${
   !previewMode &&
-  !completedData &&
   jsx`<div
 className="px-4 py-3 bg-indigo-50/70 border-t border-indigo-100 flex flex-wrap items-center justify-between gap-2 text-xs">
 <span
@@ -498,6 +533,8 @@ className="px-4 py-3 bg-indigo-50/70 border-t border-indigo-100 flex flex-wrap i
     type="button"
     onClick=${() =>
       onComplete?.({
+        source: 'user',
+        automatic: false,
         correct: false,
         accuracy: 0.4,
         details: 'Solicitou rever o arquivo HTML em breve.',
@@ -509,6 +546,8 @@ className="px-4 py-3 bg-indigo-50/70 border-t border-indigo-100 flex flex-wrap i
     type="button"
     onClick=${() =>
       onComplete?.({
+        source: 'user',
+        automatic: false,
         correct: true,
         accuracy: 1,
         details: 'Concluiu revisão visual do arquivo HTML/CSS!',

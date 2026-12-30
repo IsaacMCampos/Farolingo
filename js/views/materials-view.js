@@ -25,6 +25,7 @@ import {
   normalizeMaterialFolderPath,
 } from '../core/materials-tree.js';
 import { CLOUD_PULLED_EVENT, scheduleBackgroundCloudPush } from '../services/cloud-sync.js';
+import { getMaterialDeleteAction } from '../core/trash-bin.js';
 import { formatFolderBreadcrumb, usePersistedUiState } from '../utils/deck-tree.js';
 
 const { useCallback, useEffect, useMemo, useRef, useState } = React;
@@ -121,6 +122,7 @@ export function MaterialsView({
   const [kindFilter, setKindFilter] = useState('all'); // 'all' | 'html' | 'pdf' | 'markdown' | 'image'
   const [activeViewerId, setActiveViewerId] = useState(initialMaterialId || null);
   const [notice, setNotice] = useState('');
+  const [errorMessage, setErrorMessage] = useState('');
 
   // Modais leves de criação / movimentação
   const [showNewFolderModal, setShowNewFolderModal] = useState(false);
@@ -136,17 +138,28 @@ export function MaterialsView({
   const [moveTargetFolder, setMoveTargetFolder] = useState('');
   const [moveTargetTitle, setMoveTargetTitle] = useState('');
 
+  // Pastas e arquivos têm confirmações independentes. Compartilhar o mesmo
+  // estado fazia o clique no lixo de um arquivo abrir o modal de pasta.
   const [confirmDeleteFolder, setConfirmDeleteFolder] = useState('');
+  const [confirmDeleteItem, setConfirmDeleteItem] = useState('');
 
   const loadMaterials = useCallback(async ({ silent = false } = {}) => {
     if (!silent) setLoading(true);
     try {
       const res = await fetch('/api/materials');
-      if (res.ok) {
-        const json = await res.json();
-        setMaterials(Array.isArray(json.materials) ? json.materials : []);
-        setExplicitFolders(Array.isArray(json.folders) ? json.folders : []);
+      if (!res.ok) {
+        const payload = await res.json().catch(() => ({}));
+        setErrorMessage(payload.error || 'Não foi possível carregar os materiais.');
+        return false;
       }
+      const json = await res.json();
+      setMaterials(Array.isArray(json.materials) ? json.materials : []);
+      setExplicitFolders(Array.isArray(json.folders) ? json.folders : []);
+      setErrorMessage('');
+      return true;
+    } catch {
+      setErrorMessage('Falha de conexão ou resposta inválida ao carregar os materiais.');
+      return false;
     } finally {
       if (!silent) setLoading(false);
     }
@@ -389,37 +402,78 @@ export function MaterialsView({
 
   async function handleDeleteMaterial(item, e) {
     e?.stopPropagation?.();
-    if (confirmDeleteFolder !== `item:${item.id}`) {
-      setConfirmDeleteFolder(`item:${item.id}`);
+    setErrorMessage('');
+    const deleteAction = getMaterialDeleteAction(confirmDeleteItem, item);
+    if (deleteAction.type === 'confirm') {
+      setConfirmDeleteItem(deleteAction.itemId);
+      setConfirmDeleteFolder('');
       return;
     }
-    setConfirmDeleteFolder('');
-    const res = await fetch(`/api/materials/${item.id}`, { method: 'DELETE' });
-    if (res.ok) {
-      setNotice(`"${item.title}" movido para a Lixeira (você pode restaurá-lo quando quiser).`);
-      scheduleBackgroundCloudPush();
-      await loadMaterials();
+    if (deleteAction.type === 'invalid') {
+      setErrorMessage('Material inválido. Recarregue a lista e tente novamente.');
+      return;
+    }
+    setConfirmDeleteItem('');
+    let res;
+    try {
+      res = await fetch(deleteAction.url, { method: 'DELETE' });
+    } catch {
+      setErrorMessage('Falha de conexão. O arquivo não foi excluído; tente novamente.');
+      return;
+    }
+    if (!res.ok) {
+      const payload = await res.json().catch(() => ({}));
+      setErrorMessage(payload.error || 'Não foi possível mover o arquivo para a Lixeira.');
+      return;
+    }
+    setNotice(`"${item.title}" movido para a Lixeira. Você pode restaurá-lo quando quiser.`);
+    scheduleBackgroundCloudPush();
+    try {
+      const reloaded = await loadMaterials();
+      if (!reloaded) throw new Error('reload_failed');
       await onRefreshBootstrap?.();
+    } catch {
+      setErrorMessage('O arquivo foi movido para a Lixeira, mas a lista não pôde ser atualizada. Recarregue a aba.');
     }
   }
 
   async function handleConfirmDeleteFolder(prefix) {
-    const res = await fetch('/api/materials/folders/delete', {
-      method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({ prefix }),
-    });
-    if (res.ok) {
-      if (currentFolder === prefix || currentFolder.startsWith(`${prefix}::`)) {
-        const parts = prefix.split('::');
-        parts.pop();
-        setCurrentFolder(parts.join('::'));
-      }
-      setConfirmDeleteFolder('');
-      setNotice(`Pasta "${formatFolderBreadcrumb(prefix)}" movida para a Lixeira.`);
-      scheduleBackgroundCloudPush();
-      await loadMaterials();
+    setErrorMessage('');
+    // Nunca use este handler com uma confirmação de arquivo (`item:<id>`).
+    if (!prefix || String(prefix).startsWith('item:')) {
+      setErrorMessage('Selecione a pasta que deseja excluir.');
+      return;
+    }
+    let res;
+    try {
+      res = await fetch('/api/materials/folders/delete', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ prefix }),
+      });
+    } catch {
+      setErrorMessage('Falha de conexão. A pasta não foi excluída; tente novamente.');
+      return;
+    }
+    if (!res.ok) {
+      const payload = await res.json().catch(() => ({}));
+      setErrorMessage(payload.error || 'Não foi possível excluir a pasta.');
+      return;
+    }
+    if (currentFolder === prefix || currentFolder.startsWith(`${prefix}::`)) {
+      const parts = prefix.split('::');
+      parts.pop();
+      setCurrentFolder(parts.join('::'));
+    }
+    setConfirmDeleteFolder('');
+    setNotice(`Pasta "${formatFolderBreadcrumb(prefix)}" movida para a Lixeira.`);
+    scheduleBackgroundCloudPush();
+    try {
+      const reloaded = await loadMaterials();
+      if (!reloaded) throw new Error('reload_failed');
       await onRefreshBootstrap?.();
+    } catch {
+      setErrorMessage('A pasta foi movida para a Lixeira, mas a lista não pôde ser atualizada. Recarregue a aba.');
     }
   }
 
@@ -542,6 +596,23 @@ export function MaterialsView({
     }
 
     ${
+      errorMessage &&
+      jsx`<div role="alert" className="p-3.5 rounded-xl bg-rose-50 border border-rose-200 text-rose-900 text-xs font-semibold flex items-center justify-between gap-3">
+        <div className="flex items-center gap-2">
+          <${X} className="w-4 h-4 text-rose-600 shrink-0" />
+          <span>${errorMessage}</span>
+        </div>
+        <button
+          type="button"
+          onClick=${() => setErrorMessage('')}
+          className="text-rose-700 cursor-pointer"
+          aria-label="Fechar aviso de erro">
+          <${X} className="w-4 h-4" />
+        </button>
+      </div>`
+    }
+
+    ${
       isDragOver &&
       jsx`<div className="rounded-2xl border-2 border-dashed border-indigo-500 bg-indigo-50/70 p-6 text-center text-sm font-bold text-indigo-800">
         Solte seus arquivos (.html, .pdf, .md, .docx, .pptx ou imagens) para salvar em ${
@@ -650,7 +721,15 @@ export function MaterialsView({
                   <${Folder} className="w-5 h-5" />
                 </div>
                 <div className="min-w-0">
-                  <div className="font-bold text-sm text-slate-900 truncate">${folderNode.name}</div>
+                  <div className="font-bold text-sm text-slate-900 truncate" title=${folderNode.fullPath}>
+                    ${folderNode.name}
+                  </div>
+                  ${
+                    folderNode.fullPath.includes('::') &&
+                    jsx`<div className="text-[11px] text-slate-400 truncate" title=${formatFolderBreadcrumb(folderNode.fullPath)}>
+                      ${formatFolderBreadcrumb(folderNode.fullPath)}
+                    </div>`
+                  }
                   <div className="text-[11px] text-slate-500">
                     ${folderNode.totalItemsCount} ${folderNode.totalItemsCount === 1 ? 'arquivo' : 'arquivos'}
                     ${folderNode.children.length > 0 ? ` · ${folderNode.children.length} ${folderNode.children.length === 1 ? 'subpasta' : 'subpastas'}` : ''}
@@ -676,7 +755,10 @@ export function MaterialsView({
                 <button
                   type="button"
                   title="Excluir pasta"
-                  onClick=${() => setConfirmDeleteFolder(folderNode.fullPath)}
+                  onClick=${() => {
+                    setConfirmDeleteItem('');
+                    setConfirmDeleteFolder(folderNode.fullPath);
+                  }}
                   className="p-1.5 rounded-lg hover:bg-rose-50 text-slate-400 hover:text-rose-600 cursor-pointer">
                   <${Trash2} className="w-3.5 h-3.5" />
                 </button>
@@ -776,9 +858,8 @@ export function MaterialsView({
 
                         <div className="text-[11px] text-slate-400 flex flex-wrap items-center gap-2">
                           ${
-                            isSearchingOrFiltering &&
                             item.folder &&
-                            jsx`<span className="text-slate-600 font-medium">
+                            jsx`<span className="text-slate-600 font-medium" title=${formatFolderBreadcrumb(item.folder)}>
                               📁 ${formatFolderBreadcrumb(item.folder)}
                             </span>`
                           }
@@ -825,7 +906,7 @@ export function MaterialsView({
                       </button>
 
                       ${
-                        confirmDeleteFolder === `item:${item.id}`
+                        confirmDeleteItem === String(item.id)
                           ? jsx`<div className="inline-flex items-center gap-1 bg-rose-50 border border-rose-200 rounded-lg px-1.5 py-1">
                               <button
                                 type="button"
@@ -837,7 +918,7 @@ export function MaterialsView({
                                 type="button"
                                 onClick=${(e) => {
                                   e.stopPropagation();
-                                  setConfirmDeleteFolder('');
+                                  setConfirmDeleteItem('');
                                 }}
                                 className="px-1.5 py-0.5 rounded text-[11px] font-semibold text-slate-600 hover:bg-white cursor-pointer">
                                 Não

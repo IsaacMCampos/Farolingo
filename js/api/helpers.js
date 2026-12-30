@@ -8,5 +8,13 @@ function normDeckPath(raw = '') {
     .join('::');
 }
 
-registerOnAG({ normDeckPath });
-export { normDeckPath };
+function findDecksByExactPath(decks, rawPath) {
+  const clean = normDeckPath(rawPath);
+  if (!clean) return [];
+  return (Array.isArray(decks) ? decks : []).filter(
+    (deck) => normDeckPath(deck?.title) === clean,
+  );
+}
+
+registerOnAG({ normDeckPath, findDecksByExactPath });
+export { normDeckPath, findDecksByExactPath };

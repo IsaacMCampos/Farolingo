@@ -1,4 +1,6 @@
 import { importApkgInBrowser } from '../../apkg/apkg-import.js';
+import { generateUniqueStableId } from '../../core/identity.js';
+import { findDecksByExactPath, normDeckPath } from '../helpers.js';
 import { addRoute } from '../router.js';
 import { createSafetySnapshot, jsonResponse, saveStateAsync } from '../storage.js';
 
@@ -13,41 +15,32 @@ addRoute(
       const buf = await file.arrayBuffer();
       const parsed = await importApkgInBrowser(buf, file.name.replace(/\.apkg$/i, ''));
 
-      const safetySnapshot = await createSafetySnapshot(`Antes de importar ${file.name || '.apkg'}`).catch(
-        () => null,
-      );
-
-      const deckIdByPath = {};
+      const deckIdByPath = new Map();
       let createdDecksCount = 0;
       let reusedDecksCount = 0;
 
       function getOrMakeSubdeck(rawPath) {
-        const cleanPath = String(rawPath || parsed.title || 'Importado Anki')
-          .split('::')
-          .map((s) => s.trim())
-          .filter(Boolean)
-          .join('::');
-        if (deckIdByPath[cleanPath]) return deckIdByPath[cleanPath];
-        const existing = (state.decks || []).find(
-          (d) =>
-            String(d.title || '')
-              .split('::')
-              .map((s) => s.trim())
-              .filter(Boolean)
-              .join('::')
-              .toLowerCase() === cleanPath.toLowerCase(),
-        );
+        const cleanPath = normDeckPath(rawPath || parsed.title || 'Importado Anki');
+        if (deckIdByPath.has(cleanPath)) return deckIdByPath.get(cleanPath);
+        const exactMatches = findDecksByExactPath(state.decks, cleanPath);
+        if (exactMatches.length > 1) {
+          const error = new Error(`Caminho de baralho ambíguo no APKG: ${cleanPath}.`);
+          error.code = 'STATE_INTEGRITY_ERROR';
+          throw error;
+        }
+        const existing = exactMatches[0] || null;
         if (existing) {
           existing.updated_at_ms = nowMs;
-          deckIdByPath[cleanPath] = existing.id;
+          deckIdByPath.set(cleanPath, existing.id);
           reusedDecksCount++;
           return existing.id;
         }
         const id = state.nextDeckId++;
-        const slug = `apkg-${nowMs}-${Object.keys(deckIdByPath).length}`;
+        const uid = generateUniqueStableId('deck', state.decks, 'uid');
+        const slug = generateUniqueStableId('deck', state.decks, 'slug');
         state.decks.push({
           id,
-          uid: slug,
+          uid,
           slug,
           title: cleanPath,
           description: parsed.description,
@@ -59,13 +52,50 @@ addRoute(
           created_at: nowMs,
           updated_at_ms: nowMs,
         });
-        deckIdByPath[cleanPath] = id;
+        deckIdByPath.set(cleanPath, id);
         createdDecksCount++;
         return id;
       }
 
+      // Valida todos os caminhos e UIDs antes de qualquer escrita no estado.
+      const seenApkgCardUids = new Set();
+      for (const card of parsed.cards || []) {
+        const cleanPath = normDeckPath(card?.deck_path || parsed.title || 'Importado Anki');
+        if (findDecksByExactPath(state.decks, cleanPath).length > 1) {
+          const error = new Error(`Caminho de baralho ambíguo no APKG: ${cleanPath}.`);
+          error.code = 'STATE_INTEGRITY_ERROR';
+          throw error;
+        }
+        const uid = String(card?.uid || '').trim();
+        if (uid) {
+          if (seenApkgCardUids.has(uid)) {
+            const error = new Error(`UID de cartão duplicado no APKG: ${uid}.`);
+            error.code = 'STATE_INTEGRITY_ERROR';
+            throw error;
+          }
+          seenApkgCardUids.add(uid);
+        }
+      }
+      const safetySnapshot = await createSafetySnapshot(`Antes de importar ${file.name || '.apkg'}`).catch(
+        () => null,
+      );
+
+      const existingCardByUid = new Map();
+      for (const card of state.cards || []) {
+        if (!card?.uid) continue;
+        const uid = String(card.uid);
+        existingCardByUid.set(uid, existingCardByUid.has(uid) ? null : card);
+      }
+      for (const card of parsed.cards || []) {
+        const uid = String(card?.uid || '').trim();
+        if (uid && existingCardByUid.get(uid) === null) {
+          const error = new Error(`UID de cartão ambíguo no estado: ${uid}.`);
+          error.code = 'STATE_INTEGRITY_ERROR';
+          throw error;
+        }
+      }
       const existingCardSigs = new Set(
-        (state.cards || []).map(
+        (state.cards || []).filter((c) => !c.uid).map(
           (c) => `${c.deck_id}:::${String(c.front || '').trim()}:::${String(c.back || '').trim()}`,
         ),
       );
@@ -74,19 +104,27 @@ addRoute(
       let skippedDuplicatesCount = 0;
 
       for (const c of parsed.cards) {
+        const importedUid = String(c.uid || '').trim();
+        const existingUidCard = importedUid ? existingCardByUid.get(importedUid) || null : null;
         const targetId = getOrMakeSubdeck(c.deck_path || parsed.title);
+        if (existingUidCard) {
+          existingUidCard.deck_id = targetId;
+          existingUidCard.updated_at_ms = nowMs;
+          continue;
+        }
         const sig = `${targetId}:::${String(c.front || '').trim()}:::${String(c.back || '').trim()}`;
-        if (existingCardSigs.has(sig)) {
+        if (!importedUid && existingCardSigs.has(sig)) {
           skippedDuplicatesCount++;
           continue;
         }
-        existingCardSigs.add(sig);
+        if (!importedUid) existingCardSigs.add(sig);
         const hasReviewHistory = Number(c.reps || 0) > 0 || (c.state && c.state !== 'new');
         const newCardId = state.nextCardId++;
-        state.cards.push({
+        const uid = importedUid || generateUniqueStableId('card', state.cards, 'uid');
+        const inserted = {
           ...c,
           id: newCardId,
-          uid: c.uid || `card-${nowMs}-${newCardId}`,
+          uid,
           deck_id: targetId,
           suspended: Boolean(c.suspended),
           taught: c.taught !== undefined ? Boolean(c.taught) : hasReviewHistory,
@@ -96,13 +134,15 @@ addRoute(
           created_at_ms: nowMs,
           updated_at_ms: nowMs,
           fsrs_updated_at_ms: nowMs,
-        });
+        };
+        state.cards.push(inserted);
+        if (importedUid) existingCardByUid.set(importedUid, inserted);
         addedCount++;
       }
       await saveStateAsync(state);
       return jsonResponse({
         ok: true,
-        deckId: Object.values(deckIdByPath)[0] || null,
+        deckId: deckIdByPath.values().next().value || null,
         title: parsed.title,
         importedCount: addedCount,
         skippedDuplicatesCount,

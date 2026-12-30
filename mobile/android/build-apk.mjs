@@ -12,6 +12,7 @@
  */
 
 import { execFileSync } from 'node:child_process';
+import crypto from 'node:crypto';
 import fs from 'node:fs';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
@@ -37,7 +38,21 @@ const ZIPALIGN = fs.existsSync(path.join(BUILD_TOOLS, 'zipalign'))
 const APKSIGNER = fs.existsSync(path.join(BUILD_TOOLS, 'apksigner'))
   ? path.join(BUILD_TOOLS, 'apksigner')
   : 'apksigner';
-const HAS_FULL_SDK = fs.existsSync(AAPT2) && fs.existsSync(D8) && fs.existsSync(ANDROID_JAR);
+const HAS_FULL_SDK =
+  fs.existsSync(AAPT2) &&
+  fs.existsSync(D8) &&
+  fs.existsSync(ANDROID_JAR) &&
+  fs.existsSync(ZIPALIGN) &&
+  fs.existsSync(APKSIGNER);
+const nativeProvenanceHash = crypto.createHash('sha256');
+for (const nativeFile of [
+  path.join(__dirname, 'AndroidManifest.xml'),
+  path.join(__dirname, 'src/app/farolingo/mobile/LocalAssetServer.java'),
+  path.join(__dirname, 'src/app/farolingo/mobile/MainActivity.java'),
+]) {
+  nativeProvenanceHash.update(path.relative(ROOT, nativeFile));
+  nativeProvenanceHash.update(fs.readFileSync(nativeFile));
+}
 
 fs.rmSync(WORK, { recursive: true, force: true });
 fs.mkdirSync(WORK, { recursive: true });
@@ -190,20 +205,13 @@ if (HAS_FULL_SDK) {
   execFileSync('zip', ['-q', '-j', unsignedUnalignedApk, path.join(dexDir, 'classes.dex')], {
     stdio: 'inherit',
   });
-} else if (fs.existsSync(OUT_APK)) {
-  const repackDir = path.join(WORK, 'repack');
-  fs.mkdirSync(repackDir, { recursive: true });
-  execFileSync('unzip', ['-q', OUT_APK, '-d', repackDir], { stdio: 'inherit' });
-  fs.rmSync(path.join(repackDir, 'META-INF'), { recursive: true, force: true });
-  fs.rmSync(path.join(repackDir, 'assets'), { recursive: true, force: true });
-  fs.cpSync(assetsRoot, path.join(repackDir, 'assets'), { recursive: true });
-  execFileSync(
-    'zip',
-    ['-q', '-r', '-n', '.arsc:.wasm:.png:.webp', unsignedUnalignedApk, '.'],
-    { cwd: repackDir, stdio: 'inherit' },
-  );
 } else {
-  throw new Error('Android SDK não encontrado e nenhum APK base disponível para reempacotamento.');
+  // Nunca reempacotar um APK antigo: classes.dex, manifesto e recursos nativos
+  // precisam ser compilados desta revisão, não reutilizados de um artefato anterior.
+  throw new Error(
+    'Android SDK completo é obrigatório (aapt2, d8, android.jar, zipalign e apksigner). ' +
+      'Nenhum APK base ou DEX anterior será reutilizado.',
+  );
 }
 
 // 5) Alinha em 4 bytes (zipalign) e assina (v1 + v2 + v3) com keystore persistente
@@ -211,53 +219,19 @@ if (HAS_FULL_SDK) {
 const alignedApk = path.join(WORK, 'aligned.apk');
 execFileSync(ZIPALIGN, ['-p', '-f', '4', unsignedUnalignedApk, alignedApk], { stdio: 'inherit' });
 
-const strictRelease = process.env.FAROLINGO_RELEASE_STRICT === '1';
-if (
-  strictRelease &&
-  (!process.env.FAROLINGO_ANDROID_KEYSTORE || !process.env.FAROLINGO_ANDROID_KS_PASS)
-) {
+// Chaves never belong in the repository or in source defaults. Development and
+// release keystores must be supplied separately through the environment.
+const keystorePath = process.env.FAROLINGO_ANDROID_KEYSTORE;
+const keystorePass = process.env.FAROLINGO_ANDROID_KS_PASS;
+const keyAlias = process.env.FAROLINGO_ANDROID_KEY_ALIAS || 'farolingo';
+if (!keystorePath || !keystorePass) {
   throw new Error(
-    'FAROLINGO_RELEASE_STRICT=1 exige FAROLINGO_ANDROID_KEYSTORE e FAROLINGO_ANDROID_KS_PASS definidos no ambiente.',
+    'Defina FAROLINGO_ANDROID_KEYSTORE e FAROLINGO_ANDROID_KS_PASS no ambiente; ' +
+      'não há keystore ou senha padrão no repositório.',
   );
 }
-
-const keystorePath =
-  process.env.FAROLINGO_ANDROID_KEYSTORE || path.join(__dirname, 'farolingo-dev-local.jks');
-const keystorePass =
-  process.env.FAROLINGO_ANDROID_KS_PASS || 'farolingo-local-dev-only-key';
-const keyAlias = process.env.FAROLINGO_ANDROID_KEY_ALIAS || 'farolingo';
-
 if (!fs.existsSync(keystorePath)) {
-  if (strictRelease) {
-    throw new Error(`Keystore de release não encontrada em: ${keystorePath}`);
-  }
-  execFileSync(
-    'keytool',
-    [
-      '-genkeypair',
-      '-v',
-      '-keystore',
-      keystorePath,
-      '-storepass:env',
-      'FAROLINGO_APKSIGNER_PASS',
-      '-keypass:env',
-      'FAROLINGO_APKSIGNER_PASS',
-      '-alias',
-      keyAlias,
-      '-keyalg',
-      'RSA',
-      '-keysize',
-      '2048',
-      '-validity',
-      '10000',
-      '-dname',
-      'CN=Farolingo, OU=Mobile, O=Farolingo, L=Sao Paulo, ST=SP, C=BR',
-    ],
-    {
-      stdio: 'pipe',
-      env: { ...TOOL_ENV, FAROLINGO_APKSIGNER_PASS: keystorePass },
-    },
-  );
+  throw new Error(`Keystore externa não encontrada em: ${keystorePath}`);
 }
 
 // Senha transmitida exclusivamente via variável de ambiente (nunca exposta em argv / ps)
@@ -303,3 +277,4 @@ const verifyOutput = execFileSync(APKSIGNER, ['verify', '--verbose', OUT_APK], {
 const sizeMb = (fs.statSync(OUT_APK).size / (1024 * 1024)).toFixed(2);
 console.log(verifyOutput.trim());
 console.log(`✓ APK Android gerado e assinado com sucesso: Farolingo-Android.apk (${sizeMb} MB)!`);
+console.log(`Proveniência nativa SHA-256: ${nativeProvenanceHash.digest('hex')}`);

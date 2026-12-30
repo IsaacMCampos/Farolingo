@@ -367,9 +367,9 @@ function HtmlStudioView({ decks, templates = [], onSavedAndPractice, onRefresh }
                   js=${jsCode}
                   previewMode=${true}
                   onHint=${(msg) => setTestAlert(`Dica exibida: ${msg}`)}
-                  onComplete=${(payload) =>
+                  onIframeComplete=${(payload) =>
                     setTestAlert(
-                      `Resposta validada (${Math.round((payload.accuracy ?? 1) * 100)}% de acerto).`,
+                      `Resposta validada (${Math.round((payload.accuracy ?? 0) * 100)}% de acerto).`,
                     )} />
 
                 ${

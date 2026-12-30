@@ -5,7 +5,8 @@
  * ============================================================================
  */
 
-import { normDeckPath } from '../helpers.js';
+import { findDecksByExactPath, normDeckPath } from '../helpers.js';
+import { generateUniqueStableId } from '../../core/identity.js';
 import { addRoute } from '../router.js';
 import { hydrateLocalCard, jsonResponse, saveStateAsync } from '../storage.js';
 import {
@@ -42,15 +43,35 @@ addRoute(
   ({ pathname, method }) => pathname === '/api/cards' && method === 'POST',
   async ({ body, nowMs, state }) => {
     const incomingDeckRef = body.deck_id ?? body.deckId;
-    const rawDeckId =
-      incomingDeckRef && incomingDeckRef !== '__new__' ? Number(incomingDeckRef) : null;
-    let deckId = Number.isFinite(rawDeckId) && rawDeckId > 0 ? rawDeckId : null;
+    const hasDeckRef = incomingDeckRef !== undefined && incomingDeckRef !== null && incomingDeckRef !== '' && incomingDeckRef !== '__new__';
+    const rawDeckId = hasDeckRef ? Number(incomingDeckRef) : null;
+    let deckId = Number.isSafeInteger(rawDeckId) && rawDeckId > 0 ? rawDeckId : null;
+    if (hasDeckRef && !deckId) {
+      return jsonResponse({ error: 'Baralho de destino inválido.' }, 400);
+    }
     const requestedNewDeckTitle = normDeckPath(body.new_deck_title || body.newDeckTitle || '');
+    const rawFront = String(body.front || '').trim();
+    const rawBack = String(body.back || '').trim();
+    const wantReverse = Boolean(body.createReverse || body.mode === 'reverse');
+    const isCloze =
+      body.mode === 'cloze' ||
+      body.note_type === 'cloze' ||
+      body.card_type === 'cloze' ||
+      /\{\{c\d+::/i.test(rawFront) ||
+      /\{\{c\d+::/i.test(String(body.cloze_sentence || ''));
+    if (!rawFront) {
+      return jsonResponse({ error: 'Preencha a frente (ou frase Cloze) do cartão.' }, 400);
+    }
+    if (!isCloze && !rawBack) {
+      return jsonResponse({ error: 'Preencha o verso (resposta) do cartão.' }, 400);
+    }
 
     if (!deckId && requestedNewDeckTitle) {
-      const existingDeck = (state.decks || []).find(
-        (d) => normDeckPath(d.title).toLowerCase() === requestedNewDeckTitle.toLowerCase(),
-      );
+      const exactMatches = findDecksByExactPath(state.decks, requestedNewDeckTitle);
+      if (exactMatches.length > 1) {
+        return jsonResponse({ error: 'Caminho de baralho ambíguo; informe deckId.' }, 409);
+      }
+      const existingDeck = exactMatches[0] || null;
       if (existingDeck) {
         deckId = existingDeck.id;
         existingDeck.updated_at_ms = nowMs;
@@ -58,8 +79,8 @@ addRoute(
         deckId = state.nextDeckId++;
         state.decks.push({
           id: deckId,
-          uid: `deck-${nowMs}-${deckId}`,
-          slug: `deck-${nowMs}`,
+          uid: generateUniqueStableId('deck', state.decks, 'uid'),
+          slug: generateUniqueStableId('deck', state.decks, 'slug'),
           title: requestedNewDeckTitle,
           description: 'Baralho personalizado criado manualmente.',
           category: requestedNewDeckTitle.includes('::')
@@ -81,23 +102,6 @@ addRoute(
     const targetDeck = (state.decks || []).find((d) => d.id === deckId);
     if (!targetDeck) {
       return jsonResponse({ error: 'Baralho de destino não encontrado.' }, 404);
-    }
-
-    const rawFront = String(body.front || '').trim();
-    const rawBack = String(body.back || '').trim();
-    const wantReverse = Boolean(body.createReverse || body.mode === 'reverse');
-    const isCloze =
-      body.mode === 'cloze' ||
-      body.note_type === 'cloze' ||
-      body.card_type === 'cloze' ||
-      /\{\{c\d+::/i.test(rawFront) ||
-      /\{\{c\d+::/i.test(String(body.cloze_sentence || ''));
-
-    if (!rawFront) {
-      return jsonResponse({ error: 'Preencha a frente (ou frase Cloze) do cartão.' }, 400);
-    }
-    if (!isCloze && !rawBack) {
-      return jsonResponse({ error: 'Preencha o verso (resposta) do cartão.' }, 400);
     }
 
     const cleanTags = (Array.isArray(body.tags) ? body.tags : [])
@@ -167,7 +171,9 @@ addRoute(
       };
     }
 
-    const expanded = isCloze ? expandMultiClozeSiblings(baseTemplate, nowMs) : [baseTemplate];
+    const expanded = isCloze
+      ? expandMultiClozeSiblings(baseTemplate, nowMs, state.cards)
+      : [baseTemplate];
     const desiredRetention = targetDeck.exam_mode ? 0.95 : 0.9;
     const createdHydrated = [];
 
@@ -178,7 +184,7 @@ addRoute(
       const inserted = {
         ...item,
         id: cardId,
-        uid: `card-${nowMs}-${cardId}`,
+        uid: generateUniqueStableId('card', state.cards, 'uid'),
         deck_id: deckId,
         word_bank: {
           correctBlocks: correctWbBlocks,
@@ -219,7 +225,7 @@ addRoute(
           revInserted = {
             ...rev,
             id: revId,
-            uid: `card-${nowMs}-${revId}`,
+            uid: generateUniqueStableId('card', state.cards, 'uid'),
             created_at_ms: nowMs,
             updated_at_ms: nowMs,
             fsrs_updated_at_ms: nowMs,
@@ -376,7 +382,14 @@ addRoute(
     const target = state.cards.find((c) => c.id === cardId);
     if (!target) return jsonResponse({ error: 'Não encontrado' }, 404);
 
-    if (body.deck_id) target.deck_id = Number(body.deck_id);
+    const requestedDeckId = body.deck_id ?? body.deckId;
+    if (requestedDeckId !== undefined) {
+      const nextDeckId = Number(requestedDeckId);
+      if (!Number.isSafeInteger(nextDeckId) || !state.decks.some((d) => d.id === nextDeckId)) {
+        return jsonResponse({ error: 'Baralho de destino não encontrado.' }, 404);
+      }
+      target.deck_id = nextDeckId;
+    }
     if (body.card_type !== undefined) target.card_type = String(body.card_type);
     if (body.note_type !== undefined) target.note_type = String(body.note_type);
     if (body.title !== undefined) target.title = String(body.title).trim();
@@ -440,7 +453,7 @@ addRoute(
       const revTemplate = buildReverseSiblingCard(target, deckCards, nowMs);
       if (revTemplate) {
         const revId = state.nextCardId++;
-        createdReverse = { ...revTemplate, id: revId, uid: `card-${nowMs}-${revId}` };
+        createdReverse = { ...revTemplate, id: revId, uid: generateUniqueStableId('card', state.cards, 'uid') };
         state.cards.push(createdReverse);
       }
     }

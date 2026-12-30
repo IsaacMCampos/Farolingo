@@ -443,6 +443,7 @@ ${s.code || ""}
     lpar: "(",
     rpar: ")"
   };
+  var SANDBOX_CSP_META = `<meta http-equiv="Content-Security-Policy" content="default-src 'none'; script-src 'unsafe-inline'; worker-src 'none'; style-src 'unsafe-inline'; img-src data: blob:; media-src data: blob:; font-src data:; connect-src 'none'; frame-src 'none'; object-src 'none'; base-uri 'none'; form-action 'none'">`;
   function decodeEntitiesAndStripControls(raw = "") {
     let s = String(raw ?? "");
     for (let pass = 0; pass < 3; pass++) {
@@ -461,7 +462,7 @@ ${s.code || ""}
     }
     return s.replace(/[\u0000-\u0020\u007f-\u009f]+/g, "");
   }
-  function isSafeUrlScheme(rawUrl = "", { allowDataImage = true, allowDataAudio = true, allowExternalHttp = true } = {}) {
+  function isSafeUrlScheme(rawUrl = "", { allowDataImage = true, allowDataAudio = true, allowExternalHttp = true, allowBlob = false } = {}) {
     const trimmed = String(rawUrl ?? "").trim();
     if (!trimmed) return true;
     const normalized = decodeEntitiesAndStripControls(trimmed).toLowerCase();
@@ -476,15 +477,20 @@ ${s.code || ""}
       )) {
         return true;
       }
-      if (allowDataImage && normalized.startsWith("data:image/svg+xml")) {
+      if (allowDataImage && /^data:image\/svg\+xml(?:(?:;charset=[a-z0-9-]+)|(?:;utf8))?(?:;base64)?,/i.test(trimmed)) {
         try {
           const commaIdx = trimmed.indexOf(",");
-          if (commaIdx === -1) return false;
           const meta = trimmed.slice(0, commaIdx).toLowerCase();
-          const payload = trimmed.slice(commaIdx + 1);
-          const decodedSvg = meta.includes(";base64") ? typeof atob === "function" ? atob(payload) : Buffer.from(payload, "base64").toString("utf8") : decodeURIComponent(payload);
-          const check = decodeEntitiesAndStripControls(decodedSvg).toLowerCase();
-          if (check.includes("<script") || check.includes("javascript:") || check.includes("data:text/html") || check.includes("foreignobject") || /<[a-z][^>]*\bon[a-z]+\s*=/i.test(decodedSvg)) {
+          const rawPayload = trimmed.slice(commaIdx + 1);
+          const payload = decodeURIComponent(rawPayload);
+          const decodedSvg = meta.includes(";base64") ? typeof atob === "function" ? atob(payload.replace(/\s/g, "")) : Buffer.from(payload.replace(/\s/g, ""), "base64").toString("utf8") : payload;
+          const rawCheck = decodeEntitiesAndStripControls(decodedSvg).toLowerCase();
+          if (rawCheck.includes("<script") || rawCheck.includes("<iframe") || rawCheck.includes("<foreignobject") || rawCheck.includes("<image") || rawCheck.includes("javascript:") || rawCheck.includes("data:text/html") || rawCheck.includes("blob:") || /<[a-z][^>]*\bon[a-z]+\s*=/i.test(decodedSvg) || /(?:href|src)\s*=\s*["']\s*(?:https?:|\/\/|data:|blob:)/i.test(decodedSvg) || /(?:url|image-set)\s*\(/i.test(decodedSvg)) {
+            return false;
+          }
+          const cleanSvg = sanitizeSvgMarkup(decodedSvg);
+          const check = decodeEntitiesAndStripControls(cleanSvg).toLowerCase();
+          if (!check.includes("<svg") || check.includes("<script") || check.includes("<iframe") || check.includes("<foreignobject") || check.includes("<image") || check.includes("javascript:") || check.includes("data:text/html") || check.includes("blob:") || /<[a-z][^>]*\bon[a-z]+\s*=/i.test(cleanSvg) || /(?:href|src)\s*=\s*["']\s*(?:https?:|\/\/|data:|blob:)/i.test(cleanSvg) || /(?:url|image-set)\s*\(/i.test(cleanSvg)) {
             return false;
           }
           return true;
@@ -497,34 +503,88 @@ ${s.code || ""}
       }
       return false;
     }
-    if (normalized.startsWith("blob:")) {
-      return true;
-    }
+    if (normalized.startsWith("blob:")) return allowBlob;
     if (allowExternalHttp && (normalized.startsWith("https://") || normalized.startsWith("http://"))) {
       return true;
     }
-    if (normalized.startsWith("mailto:")) {
-      return true;
-    }
+    if (normalized.startsWith("mailto:")) return true;
     return false;
+  }
+  function sanitizeSrcset(rawValue = "") {
+    const candidates = String(rawValue ?? "").split(",");
+    const safe = [];
+    for (const candidate of candidates) {
+      const match = /^\s*(\S+)(?:\s+(\d+(?:\.\d+)?[wx]))?\s*$/.exec(candidate);
+      if (!match) continue;
+      const [, url, descriptor] = match;
+      if (!isSafeUrlScheme(url, { allowExternalHttp: false, allowBlob: false })) continue;
+      if (descriptor && !/^(?:\d+(?:\.\d+)?[wx])$/.test(descriptor)) continue;
+      safe.push(`${url}${descriptor ? ` ${descriptor}` : ""}`);
+    }
+    return safe.join(", ");
+  }
+  function splitCssDeclarations(input = "") {
+    const declarations = [];
+    let start = 0;
+    let quote = "";
+    let depth = 0;
+    let comment = false;
+    for (let i = 0; i < input.length; i++) {
+      const ch = input[i];
+      const next = input[i + 1] || "";
+      if (comment) {
+        if (ch === "*" && next === "/") {
+          comment = false;
+          i++;
+        }
+        continue;
+      }
+      if (quote) {
+        if (ch === "\\" && next) i++;
+        else if (ch === quote) quote = "";
+        continue;
+      }
+      if (ch === "/" && next === "*") {
+        comment = true;
+        i++;
+        continue;
+      }
+      if (ch === '"' || ch === "'") {
+        quote = ch;
+        continue;
+      }
+      if (ch === "(") depth++;
+      else if (ch === ")" && depth > 0) depth--;
+      else if (ch === ";" && depth === 0) {
+        declarations.push(input.slice(start, i));
+        start = i + 1;
+      }
+    }
+    declarations.push(input.slice(start));
+    return declarations;
+  }
+  function cssDeclIsDangerous(value = "") {
+    const inspected = decodeEntitiesAndStripControls(value).toLowerCase();
+    return /(?:url|image-set|image|src|expression|binding|behavior)\s*\(/.test(inspected) || /@import\b/.test(inspected) || /(?:javascript|vbscript|data\s*:\s*text\/|data\s*:\s*image\/svg|blob\s*:|file\s*:|https?\s*:|\/\/)/.test(inspected) || /<\/?(?:style|script)\b/i.test(inspected) || /-moz-binding\s*:/.test(inspected) || /behavior\s*:/.test(inspected);
   }
   function sanitizeInlineCss(rawStyle = "") {
     const s = String(rawStyle ?? "").trim();
     if (!s) return "";
-    const inspected = decodeEntitiesAndStripControls(s).toLowerCase();
-    if (inspected.includes("expression(") || inspected.includes("javascript:") || inspected.includes("vbscript:") || inspected.includes("@import") || inspected.includes("-moz-binding") || inspected.includes("behavior:") || inspected.includes("url(")) {
-      return s.split(";").map((decl) => decl.trim()).filter((decl) => {
-        if (!decl) return false;
-        const low = decodeEntitiesAndStripControls(decl).toLowerCase();
-        return !low.includes("url(") && !low.includes("expression(") && !low.includes("javascript:") && !low.includes("vbscript:") && !low.includes("@import") && !low.includes("-moz-binding") && !low.includes("behavior:");
-      }).join("; ");
-    }
-    return s;
+    return splitCssDeclarations(s).map((decl) => decl.trim()).filter((decl) => {
+      if (!decl) return false;
+      const colon = decl.indexOf(":");
+      if (colon <= 0) return false;
+      const property = decl.slice(0, colon).trim().toLowerCase();
+      if (!/^-?[a-z][a-z0-9-]*$/.test(property) || property.startsWith("--")) return false;
+      return !cssDeclIsDangerous(decl.slice(colon + 1));
+    }).join("; ");
   }
   function sanitizeThemeCss(rawCss = "") {
-    const s = String(rawCss ?? "");
-    if (!s) return "";
-    return s.replace(/<\/style/gi, "").replace(/@import\b[^;]*;?/gi, "").replace(/expression\s*\([^)]*\)/gi, "none").replace(/-moz-binding\s*:[^;\}]+;?/gi, "").replace(/behavior\s*:[^;\}]+;?/gi, "").replace(/url\s*\(\s*(['"]?)\s*(?:javascript:|vbscript:|data:text\/|https?:|\/\/)[^)]*\1\s*\)/gi, "none");
+    let s = String(rawCss ?? "").replace(/\/\*[\s\S]*?(?:\*\/|$)/g, "").replace(/<script\b[^>]*>[\s\S]*?<\/script>/gi, "").replace(/<\/style/gi, "").replace(/@import\b[^;]*;?/gi, "");
+    if (!s.trim()) return "";
+    if (cssDeclIsDangerous(s)) return "";
+    s = s.replace(/<[^>]*>/g, "");
+    return s;
   }
   var DROP_WITH_CONTENT_TAGS = /* @__PURE__ */ new Set([
     "script",
@@ -776,8 +836,14 @@ ${s.code || ""}
       if (!cleanRef.startsWith("#")) return null;
       return `${lower}="${escapeHtmlAttr(rawValue.trim())}"`;
     }
+    if ((lower === "srcset" || lower === "imagesrcset") && (tagLower === "img" || tagLower === "source")) {
+      const cleanSrcset = sanitizeSrcset(rawValue);
+      return cleanSrcset ? `${lower}="${escapeHtmlAttr(cleanSrcset)}"` : null;
+    }
+    if (lower === "srcset" || lower === "imagesrcset") return null;
     if (URL_ATTRS.has(lower)) {
-      if (!isSafeUrlScheme(rawValue)) {
+      const isResourceUrl = (tagLower === "img" || tagLower === "source" || tagLower === "audio" || tagLower === "video" || tagLower === "track") && (lower === "src" || lower === "poster");
+      if (!isSafeUrlScheme(rawValue, { allowExternalHttp: !isResourceUrl, allowBlob: false })) {
         return `${lower}="#"`;
       }
       const extraTargetRel = tagLower === "a" && lower === "href" ? ' rel="noopener noreferrer"' : "";
@@ -1466,6 +1532,55 @@ ${s.code || ""}
     uint8ToBase64
   });
 
+  // js/core/identity.js
+  var fallbackIdCounter = 0;
+  var issuedUniqueIds = /* @__PURE__ */ new Set();
+  function generateStableId(prefix = "item") {
+    const cleanPrefix = String(prefix || "item").replace(/[^a-zA-Z0-9_-]/g, "-").slice(0, 48) || "item";
+    try {
+      if (globalThis.crypto?.randomUUID) return `${cleanPrefix}-${globalThis.crypto.randomUUID()}`;
+      if (globalThis.crypto?.getRandomValues) {
+        const bytes = new Uint8Array(16);
+        globalThis.crypto.getRandomValues(bytes);
+        return `${cleanPrefix}-${Array.from(bytes, (b) => b.toString(16).padStart(2, "0")).join("")}`;
+      }
+    } catch {
+    }
+    fallbackIdCounter = (fallbackIdCounter + 1) % 4294967295;
+    const random = Math.random().toString(36).slice(2) + Math.random().toString(36).slice(2);
+    return `${cleanPrefix}-${random}-${fallbackIdCounter.toString(36)}`;
+  }
+  function generateUniqueStableId(prefix, collection, field = "uid") {
+    const values = Array.isArray(collection) ? collection : [];
+    const used = new Set(
+      values.filter((value) => value && value?.[field]).map((value) => String(value[field]))
+    );
+    const base = generateStableId(prefix);
+    const isUsed = (value) => used.has(value) || issuedUniqueIds.has(`${field}:${value}`);
+    let candidate = base;
+    let suffix = 2;
+    while (isUsed(candidate)) candidate = `${base}-${suffix++}`;
+    issuedUniqueIds.add(`${field}:${candidate}`);
+    if (issuedUniqueIds.size > 1e4) issuedUniqueIds.delete(issuedUniqueIds.values().next().value);
+    return candidate;
+  }
+  function ensureUniqueIdentity(item, collection, kind = "item") {
+    if (!item || typeof item !== "object") return item;
+    const values = Array.isArray(collection) ? collection : [];
+    const usedUids = new Set(values.filter((v) => v && v !== item && v.uid).map((v) => String(v.uid)));
+    const usedSlugs = new Set(values.filter((v) => v && v !== item && v.slug).map((v) => String(v.slug)));
+    if (!item.uid || usedUids.has(String(item.uid))) {
+      item.uid = generateUniqueStableId(kind, values.filter((v) => v !== item), "uid");
+    }
+    if (kind === "deck") {
+      if (!item.slug || usedSlugs.has(String(item.slug)) || String(item.slug) === String(item.uid)) {
+        item.slug = generateUniqueStableId("deck", values.filter((v) => v !== item), "slug");
+      }
+    }
+    return item;
+  }
+  registerOnAG({ ensureUniqueIdentity, generateStableId, generateUniqueStableId });
+
   // js/core/fsrs.js
   var DEFAULT_FSRS_WEIGHTS = [
     0.40255,
@@ -1494,13 +1609,32 @@ ${s.code || ""}
   function clamp(val, min, max) {
     return Math.min(max, Math.max(min, val));
   }
+  function isFiniteNumber(value) {
+    return typeof value === "number" && Number.isFinite(value);
+  }
+  function parseRating(value) {
+    const rating = Number(value);
+    if (!Number.isFinite(rating) || !Number.isInteger(rating) || rating < 1 || rating > 4) {
+      throw new RangeError("Rating FSRS deve ser um número inteiro entre 1 e 4.");
+    }
+    return rating;
+  }
+  function finiteOr(value, fallback) {
+    const parsed = Number(value);
+    return Number.isFinite(parsed) ? parsed : fallback;
+  }
   function calculateRetrievability(card, nowMs = Date.now()) {
+    if (!isFiniteNumber(nowMs)) throw new RangeError("Timestamp FSRS inválido.");
     if (!card || card.state === "new" || !card.stability || card.stability <= 0) {
       return 0;
     }
-    const lastReview = card.last_review_ms || nowMs;
+    const stability = Number(card.stability);
+    const lastReview = card.last_review_ms ? Number(card.last_review_ms) : nowMs;
+    if (!Number.isFinite(stability) || !Number.isFinite(lastReview)) {
+      throw new RangeError("Dados FSRS inválidos no cartão.");
+    }
     const elapsedDays = Math.max(0, (nowMs - lastReview) / 864e5);
-    const r = Math.pow(1 + FACTOR * elapsedDays / card.stability, DECAY);
+    const r = Math.pow(1 + FACTOR * elapsedDays / stability, DECAY);
     return clamp(r, 0, 1);
   }
   function initStability(rating, w = DEFAULT_FSRS_WEIGHTS) {
@@ -1537,16 +1671,22 @@ ${s.code || ""}
     return clamp(Math.round(raw * 10) / 10, 0.5, 36500);
   }
   function scheduleCard(card, rating, nowMs = Date.now(), weights = DEFAULT_FSRS_WEIGHTS, stabilityMultiplier = 1, desiredRetention = DESIRED_RETENTION) {
-    const g = clamp(Math.round(rating), 1, 4);
-    const sMult = clamp(Number(stabilityMultiplier || 1), 0.65, 1.2);
-    const targetR = clamp(Number(desiredRetention || DESIRED_RETENTION), 0.8, 0.97);
+    const g = parseRating(rating);
+    const sMult = clamp(finiteOr(stabilityMultiplier, 1), 0.65, 1.2);
+    const targetR = clamp(finiteOr(desiredRetention, DESIRED_RETENTION), 0.8, 0.97);
+    if (!isFiniteNumber(nowMs)) throw new RangeError("Timestamp FSRS inválido.");
+    const rawLastReviewMs = card.last_review_ms;
+    const lastReviewMs = rawLastReviewMs === null || rawLastReviewMs === void 0 || rawLastReviewMs === "" ? null : Number(rawLastReviewMs);
+    if (lastReviewMs !== null && !Number.isFinite(lastReviewMs)) {
+      throw new RangeError("Timestamp da última revisão do cartão é inválido.");
+    }
     const prevState = card.state || "new";
-    const prevS = Number(card.stability || 0);
-    const prevD = Number(card.difficulty || 5);
-    const prevEase = Number(card.ease_factor || 2.5);
-    const reps = Number(card.reps || 0) + 1;
-    let lapses = Number(card.lapses || 0);
-    const elapsedDays = card.last_review_ms ? Math.max(0, (nowMs - card.last_review_ms) / 864e5) : 0;
+    const prevS = Math.max(0, finiteOr(card.stability, 0));
+    const prevD = Math.min(10, Math.max(1, finiteOr(card.difficulty, 5)));
+    const prevEase = Math.min(3.5, Math.max(1.3, finiteOr(card.ease_factor, 2.5)));
+    const reps = Math.max(0, Math.round(finiteOr(card.reps, 0))) + 1;
+    let lapses = Math.max(0, Math.round(finiteOr(card.lapses, 0)));
+    const elapsedDays = lastReviewMs ? Math.max(0, (nowMs - lastReviewMs) / 864e5) : 0;
     let stability;
     let difficulty;
     let newState;
@@ -1686,10 +1826,26 @@ ${s.code || ""}
     exerciseMode = "quiz",
     cardState = "new"
   }) {
-    const clampedMs = clamp(Number(responseTimeMs || 6e3), 400, 12e4);
+    if (manualRating !== null && manualRating !== void 0 && (!Number.isFinite(Number(manualRating)) || !Number.isInteger(Number(manualRating)) || Number(manualRating) < 1 || Number(manualRating) > 4)) {
+      throw new RangeError("Rating manual deve ser um número inteiro entre 1 e 4.");
+    }
+    const parsedResponseMs = Number(responseTimeMs ?? 6e3);
+    const parsedHints = Number(hintsUsed ?? 0);
+    const parsedAttempts = Number(attempts ?? 1);
+    const parsedAccuracy = accuracy === null || accuracy === void 0 ? null : Number(accuracy);
+    if (!Number.isFinite(parsedResponseMs) || parsedResponseMs < 0) {
+      throw new RangeError("Tempo de resposta inválido.");
+    }
+    if (!Number.isFinite(parsedHints) || !Number.isFinite(parsedAttempts)) {
+      throw new RangeError("Dicas e tentativas devem ser números finitos.");
+    }
+    if (parsedAccuracy !== null && (!Number.isFinite(parsedAccuracy) || parsedAccuracy < 0 || parsedAccuracy > 1)) {
+      throw new RangeError("Precisão deve ser um número entre 0 e 1.");
+    }
+    const clampedMs = clamp(parsedResponseMs, 400, 12e4);
     const secStr = `${(clampedMs / 1e3).toFixed(1)}s`;
-    const hints = Math.max(0, Number(hintsUsed || 0));
-    const tries = Math.max(1, Number(attempts || 1));
+    const hints = Math.max(0, parsedHints);
+    const tries = Math.max(1, parsedAttempts);
     const fastMs = isMathOrCalc ? 15e3 : 8500;
     const slowMs = isMathOrCalc ? 38e3 : 22e3;
     const verySlowMs = isMathOrCalc ? 55e3 : 35e3;
@@ -1809,7 +1965,7 @@ ${s.code || ""}
         xpAwarded: 18
       };
     }
-    const effectiveScore = accuracy !== null && accuracy !== void 0 ? Number(accuracy) : correct ? 1 : 0;
+    const effectiveScore = parsedAccuracy !== null ? parsedAccuracy : correct ? 1 : 0;
     if (!correct || effectiveScore < 0.5) {
       return {
         rating: 1,
@@ -1860,7 +2016,9 @@ ${s.code || ""}
     };
   }
   function getLocalDateKey(ms = Date.now()) {
+    if (!isFiniteNumber(ms)) throw new RangeError("Timestamp local inválido.");
     const d = new Date(ms);
+    if (Number.isNaN(d.getTime())) throw new RangeError("Timestamp local fora do intervalo suportado.");
     const y = d.getFullYear();
     const m = String(d.getMonth() + 1).padStart(2, "0");
     const day = String(d.getDate()).padStart(2, "0");
@@ -1995,7 +2153,7 @@ ${s.code || ""}
       savedMath.push(m);
       return `M${idx}`;
     });
-    const cleaned = masked.replace(/<style\b[^>]*>[\s\S]*?<\/style>/gi, " ").replace(/<script\b[^>]*>[\s\S]*?<\/script>/gi, " ").replace(/<br\s*\/?>/gi, " ").replace(/<\/(p|div|li|tr|h[1-6]|dt|dd|blockquote)>/gi, " ").replace(/<\/?[a-zA-Z][^>]*>/g, "").replace(/&nbsp;/gi, " ").replace(/&amp;/gi, "&").replace(/&lt;/gi, "<").replace(/&gt;/gi, ">").replace(/&quot;/gi, '"').replace(/&#39;/g, "'").replace(/\*\*(.+?)\*\*/g, "$1").replace(/__(.+?)__/g, "$1").replace(/\s+/g, " ").trim();
+    const cleaned = masked.replace(/<style\b[^>]*>[\s\S]*?<\/style>/gi, " ").replace(/<script\b[^>]*>[\s\S]*?<\/script>/gi, " ").replace(/<br\s*\/?>/gi, " ").replace(/<\/(p|div|li|tr|h[1-6]|dt|dd|blockquote)>/gi, " ").replace(/<\/?[a-zA-Z][^>]*>/g, "").replace(/&nbsp;/gi, " ").replace(/&amp;/gi, "&").replace(/&quot;/gi, '"').replace(/&#39;/g, "'").replace(/\*\*(.+?)\*\*/g, "$1").replace(/__(.+?)__/g, "$1").replace(/\s+/g, " ").trim();
     return cleaned.replace(/\uE010M(\d+)\uE011/g, (_, idx) => savedMath[Number(idx)]);
   }
   function splitPreservingMath(str = "") {
@@ -2349,7 +2507,7 @@ ${s.code || ""}
   }
   function buildReverseSiblingCard(sourceCard, allCardsInDeck = [], nowMs = Date.now()) {
     if (!sourceCard || !sourceCard.front || !sourceCard.back) return null;
-    const noteId = sourceCard.note_id || `note-${sourceCard.uid || sourceCard.id}-${nowMs}`;
+    const noteId = sourceCard.note_id || generateUniqueStableId("note", allCardsInDeck, "note_id");
     sourceCard.note_id = noteId;
     if (sourceCard.card_ord === void 0) sourceCard.card_ord = 0;
     const alreadyExists = (allCardsInDeck || []).some(
@@ -2394,7 +2552,7 @@ ${s.code || ""}
       updated_at_ms: nowMs
     };
   }
-  function expandMultiClozeSiblings(cardTemplate, nowMs = Date.now()) {
+  function expandMultiClozeSiblings(cardTemplate, nowMs = Date.now(), existingCards = []) {
     const tpl = typeof cardTemplate === "string" ? { front: cardTemplate, cloze_sentence: cardTemplate } : cardTemplate || {};
     const sourceSentence = String(tpl.cloze_sentence || tpl.front || "");
     if (!/\{\{c\d+::/i.test(sourceSentence)) {
@@ -2408,7 +2566,8 @@ ${s.code || ""}
     if (sortedOrds.length <= 1) {
       return [tpl];
     }
-    const sharedNoteId = tpl.note_id || `cloze-note-${nowMs}-${Math.random().toString(36).slice(2, 8)}`;
+    const sharedNoteId = tpl.note_id || generateUniqueStableId("note", existingCards, "note_id");
+    const sourceCardUid = String(tpl.uid || tpl.cardUid || tpl.card_uid || "").trim();
     return sortedOrds.map((ord, idx) => {
       const activeAnswers = [];
       const tailoredSentence = segs.map((seg) => {
@@ -2422,7 +2581,7 @@ ${s.code || ""}
       const promptWithBlank = maskClozeAsBlank(sourceSentence, ord);
       const joinedTarget = activeAnswers.join(" · ") || tpl.cloze_target || "";
       const tags = Array.from(/* @__PURE__ */ new Set([...tpl.tags || [], "modo-cloze", `c${ord}`]));
-      return {
+      const sibling = {
         ...tpl,
         note_id: sharedNoteId,
         note_type: "cloze",
@@ -2436,6 +2595,8 @@ ${s.code || ""}
         cloze_target: stripHtmlKeepMath(joinedTarget) || joinedTarget,
         tags
       };
+      if (sourceCardUid) sibling.uid = `${sourceCardUid}::cloze-${ord}`;
+      return sibling;
     });
   }
   var ANKI_OPERATOR_REGEX = /(?:^|\s)(-?(?:deck|tag|is|flag|prop|rated|added|front|back|nid|cid):|\bOR\b)/i;
@@ -3027,8 +3188,8 @@ ${explainHtml}
       quiz_answer: cleanStr(v.quiz_answer),
       distractors: toStringList(v.distractors)
     }));
-    const rawMentalSteps = Array.isArray(card.mental_steps) ? card.mental_steps : tryParseJsonObj(card.mental_steps);
-    out.mental_steps = (Array.isArray(rawMentalSteps) ? rawMentalSteps : []).filter((st) => st && typeof st === "object").map((st, idx) => ({
+    const rawMentalSteps = getMentalSteps(card.mental_steps);
+    out.mental_steps = rawMentalSteps.filter((st) => st && typeof st === "object").map((st, idx) => ({
       prompt: cleanStr(st.prompt ?? st.question ?? st.front ?? `Etapa ${idx + 1}`),
       answer: cleanStr(st.answer ?? st.mental_answer ?? st.back ?? ""),
       hint: cleanStr(st.hint ?? ""),
@@ -3276,7 +3437,255 @@ ${explainHtml}
     }
     return false;
   }
-  registerOnAG({ buildCompleteWordBankBlocks, buildFallbackInteractiveHtml, extractCoreAnswerOnly, extractQuizThesisLine, isCalculationExerciseCard, isLanguageDeckMeta, isLanguageSubjectCard, isTheoreticalWordBankCard, normalizeHydratedCardFields, resolvePairLabels });
+  function getMentalSteps(raw = []) {
+    if (Array.isArray(raw)) return raw;
+    if (typeof raw === "string" && raw.trim()) {
+      try {
+        const parsed = JSON.parse(raw);
+        if (Array.isArray(parsed)) return parsed;
+      } catch {
+      }
+    }
+    return [];
+  }
+  function cleanMentalSpeedPrompt(raw = "") {
+    const unwrapped = unwrapAllClozeText(String(raw ?? ""));
+    return stripLatexToPlainMath(stripHtmlKeepMath(unwrapped)).replace(/^[•▪▸‣·\-*]+\s*/, "").replace(/\s+/g, " ").trim();
+  }
+  function extractShortMentalAnswer(card = {}) {
+    if (!card || typeof card !== "object") return "";
+    if (card.mental_answer !== void 0 && card.mental_answer !== null && String(card.mental_answer).trim()) {
+      return stripHtmlKeepMath(unwrapAllClozeText(String(card.mental_answer))).trim();
+    }
+    const clozeAnswer = stripHtmlKeepMath(unwrapAllClozeText(String(card.cloze_target ?? ""))).trim();
+    if (clozeAnswer) return clozeAnswer;
+    const mentalSteps = getMentalSteps(card.mental_steps);
+    const stepAnswer = [...mentalSteps].reverse().find((step) => String(step?.answer ?? "").trim())?.answer;
+    if (stepAnswer !== void 0 && stepAnswer !== null && String(stepAnswer).trim()) {
+      return stripHtmlKeepMath(unwrapAllClozeText(String(stepAnswer))).trim();
+    }
+    const quizAns = stripHtmlKeepMath(unwrapAllClozeText(String(card.quiz_answer ?? ""))).trim();
+    const firstBackLine = stripHtmlKeepMath(
+      unwrapAllClozeText(
+        String(card.back ?? "").split(/---\s*passo\s*---|<br\s*\/?>|\n/i)[0] || ""
+      )
+    ).replace(/^[•▪▸‣·\-*]+\s*/, "").trim();
+    if (firstBackLine && firstBackLine.length <= 36) {
+      return firstBackLine.replace(/\.$/, "").trim();
+    }
+    if (quizAns && quizAns.length <= 48) {
+      return quizAns.replace(/\.$/, "").trim();
+    }
+    if (quizAns) {
+      const shortClause = quizAns.split(/\s*(?:,|—|–|;\s|pois\b|porque\b|cuj[ao]s?\b|que\s)/i)[0]?.trim();
+      if (shortClause && shortClause.length >= 2 && shortClause.length <= 34) {
+        return shortClause;
+      }
+    }
+    const thesis = stripHtmlKeepMath(
+      unwrapAllClozeText(extractQuizThesisLine(card.back ?? "", card.quiz_answer ?? ""))
+    ).trim();
+    const core = stripHtmlKeepMath(unwrapAllClozeText(extractCoreAnswerOnly(card.back ?? ""))).trim();
+    return (core && core.length <= 48 ? core : thesis) || firstBackLine || "Confirmar";
+  }
+  function isMentalSpeedCandidate(card = {}) {
+    if (!card || card.suspended || card.card_type === "html_interactive") return false;
+    const hasPrompt = Boolean(
+      cleanMentalSpeedPrompt(card.front ?? "") || cleanMentalSpeedPrompt(card.title ?? "") || cleanMentalSpeedPrompt(card.cloze_sentence ?? "")
+    );
+    if (!hasPrompt) return false;
+    const answer = extractShortMentalAnswer(card);
+    return Boolean(answer && answer !== "Confirmar");
+  }
+  registerOnAG({ buildCompleteWordBankBlocks, buildFallbackInteractiveHtml, extractCoreAnswerOnly, extractQuizThesisLine, extractShortMentalAnswer, getMentalSteps, isCalculationExerciseCard, isLanguageDeckMeta, isLanguageSubjectCard, isMentalSpeedCandidate, isTheoreticalWordBankCard, normalizeHydratedCardFields, resolvePairLabels });
+
+  // js/core/state-integrity.js
+  function asArray(value) {
+    return Array.isArray(value) ? value : [];
+  }
+  function isRecord(value) {
+    return Boolean(value && typeof value === "object" && !Array.isArray(value));
+  }
+  function hasRef(value) {
+    return value !== void 0 && value !== null && String(value).trim() !== "";
+  }
+  function uniqueIndex(items, getKey) {
+    const result = /* @__PURE__ */ new Map();
+    for (const item of items) {
+      const key = getKey(item);
+      if (!hasRef(key)) continue;
+      const normalized = String(key);
+      if (result.has(normalized)) result.set(normalized, null);
+      else result.set(normalized, item);
+    }
+    return result;
+  }
+  function quarantineRecord(value, reason) {
+    return isRecord(value) ? { ...value, quarantineReason: reason, quarantinedAtMs: Date.now() } : { value: value ?? null, quarantineReason: reason, quarantinedAtMs: Date.now() };
+  }
+  function stableStringify(value) {
+    if (Array.isArray(value)) return `[${value.map(stableStringify).join(",")}]`;
+    if (value && typeof value === "object") {
+      return `{${Object.keys(value).sort().filter((key) => key !== "quarantineReason" && key !== "quarantinedAtMs").map((key) => `${JSON.stringify(key)}:${stableStringify(value[key])}`).join(",")}}`;
+    }
+    return JSON.stringify(value) ?? "undefined";
+  }
+  function quarantineIdentity(entry) {
+    if (!isRecord(entry)) return `value:${stableStringify(entry)}`;
+    if (entry.rev_uid) return `rev:${entry.rev_uid}`;
+    if (entry.uid && (entry.deck_id !== void 0 || entry.front !== void 0)) {
+      return `card:${entry.uid}`;
+    }
+    return `record:${stableStringify(entry)}`;
+  }
+  function mergeQuarantineRecords(...groups) {
+    const merged = [];
+    const seen = /* @__PURE__ */ new Set();
+    for (const group of groups) {
+      for (const entry of asArray(group)) {
+        const key = `${quarantineIdentity(entry)}|${entry?.quarantineReason || ""}`;
+        if (seen.has(key)) continue;
+        seen.add(key);
+        merged.push(entry);
+      }
+    }
+    return merged;
+  }
+  function appendQuarantine(target, entry) {
+    const merged = mergeQuarantineRecords(target, [entry]);
+    target.splice(0, target.length, ...merged);
+  }
+  function validateStateIntegrity(state) {
+    const errors = [];
+    if (!isRecord(state)) return ["Estado inválido."];
+    for (const field of ["decks", "cards", "revlog", "materials"]) {
+      if (field in state && !Array.isArray(state[field])) {
+        errors.push(`Campo ${field} deve ser uma lista.`);
+      }
+    }
+    const decks = asArray(state.decks);
+    const cards = asArray(state.cards);
+    const deckIds = /* @__PURE__ */ new Map();
+    const deckUids = /* @__PURE__ */ new Map();
+    const deckSlugs = /* @__PURE__ */ new Set();
+    for (const deck of decks) {
+      if (!isRecord(deck)) {
+        errors.push("Baralho inválido.");
+        continue;
+      }
+      if (!hasRef(deck.id)) errors.push("Baralho sem ID numérico.");
+      else if (deckIds.has(String(deck.id))) errors.push(`ID de baralho duplicado: ${deck.id}`);
+      else deckIds.set(String(deck.id), deck);
+      if (hasRef(deck.uid)) {
+        if (deckUids.has(String(deck.uid))) errors.push(`UID de baralho duplicado: ${deck.uid}`);
+        else deckUids.set(String(deck.uid), deck);
+      }
+      if (hasRef(deck.slug)) {
+        if (deckSlugs.has(String(deck.slug))) errors.push(`Slug de baralho duplicado: ${deck.slug}`);
+        deckSlugs.add(String(deck.slug));
+      }
+    }
+    const cardUids = /* @__PURE__ */ new Map();
+    const cardIds = /* @__PURE__ */ new Map();
+    for (const card of cards) {
+      if (!isRecord(card)) {
+        errors.push("Cartão inválido.");
+        continue;
+      }
+      if (!hasRef(card.id)) errors.push("Cartão sem ID numérico.");
+      else if (cardIds.has(String(card.id))) errors.push(`ID de cartão duplicado: ${card.id}`);
+      else cardIds.set(String(card.id), card);
+      if (!hasRef(card.deck_id) || !deckIds.has(String(card.deck_id))) {
+        errors.push(`Cartão ${card.id ?? card.uid ?? "?"} referencia baralho inexistente: ${card.deck_id ?? "sem referência"}`);
+      }
+      if (hasRef(card.uid)) {
+        if (cardUids.has(String(card.uid))) errors.push(`UID de cartão duplicado: ${card.uid}`);
+        else cardUids.set(String(card.uid), card);
+      }
+    }
+    const revUids = /* @__PURE__ */ new Set();
+    for (const entry of asArray(state.revlog)) {
+      if (!isRecord(entry)) {
+        errors.push("Revisão inválida no histórico.");
+        continue;
+      }
+      const hasUidRef = hasRef(entry.card_uid);
+      const hasIdRef = hasRef(entry.card_id);
+      const uidCard = hasUidRef ? cardUids.get(String(entry.card_uid)) : null;
+      const idCard = hasIdRef ? cardIds.get(String(entry.card_id)) : null;
+      if (!hasUidRef && !hasIdRef) {
+        errors.push("Revisão sem referência a cartão.");
+      } else {
+        if (hasUidRef && !uidCard) {
+          errors.push(`Revisão referencia UID de cartão inexistente: ${entry.card_uid}`);
+        }
+        if (hasIdRef && !idCard) {
+          errors.push(`Revisão referencia ID de cartão inexistente: ${entry.card_id}`);
+        }
+        if (hasUidRef && hasIdRef && uidCard !== idCard) {
+          errors.push(`Revisão tem card_id e card_uid apontando para cartões diferentes.`);
+        }
+      }
+      if (hasRef(entry.rev_uid)) {
+        if (revUids.has(String(entry.rev_uid))) errors.push(`rev_uid duplicado: ${entry.rev_uid}`);
+        revUids.add(String(entry.rev_uid));
+      }
+    }
+    return errors;
+  }
+  function quarantineOrphanRevlog(state) {
+    if (!isRecord(state)) return state;
+    const cards = asArray(state.cards);
+    const byId = uniqueIndex(cards.filter(isRecord), (card) => card.id);
+    const byUid = uniqueIndex(cards.filter(isRecord), (card) => card.uid);
+    const kept = [];
+    const quarantined = asArray(state.quarantinedRevlog).slice();
+    for (const entry of asArray(state.revlog)) {
+      if (!isRecord(entry)) {
+        appendQuarantine(quarantined, quarantineRecord(entry, "malformed_review"));
+        continue;
+      }
+      const hasUidRef = hasRef(entry.card_uid);
+      const hasIdRef = hasRef(entry.card_id);
+      const uidCard = hasUidRef ? byUid.get(String(entry.card_uid)) : null;
+      const idCard = hasIdRef ? byId.get(String(entry.card_id)) : null;
+      let card = null;
+      let reason = "";
+      if (!hasUidRef && !hasIdRef) reason = "missing_card_reference";
+      else if (hasUidRef && !uidCard) reason = "card_uid_not_found";
+      else if (hasIdRef && !idCard) reason = "card_id_not_found";
+      else if (hasUidRef && hasIdRef && uidCard !== idCard) reason = "conflicting_card_references";
+      else card = uidCard || idCard;
+      if (reason || !card) {
+        appendQuarantine(quarantined, quarantineRecord(entry, reason || "card_not_found"));
+        continue;
+      }
+      if (!hasUidRef && hasRef(card.uid)) entry.card_uid = card.uid;
+      if (!hasIdRef && hasRef(card.id)) entry.card_id = card.id;
+      kept.push(entry);
+    }
+    state.revlog = kept;
+    if (quarantined.length) state.quarantinedRevlog = quarantined;
+    return state;
+  }
+  function quarantineOrphanCards(state) {
+    if (!isRecord(state)) return state;
+    const decks = asArray(state.decks).filter(isRecord);
+    const ids = new Set(decks.filter((deck) => hasRef(deck.id)).map((deck) => String(deck.id)));
+    const kept = [];
+    const quarantined = asArray(state.quarantinedCards).slice();
+    for (const card of asArray(state.cards)) {
+      if (isRecord(card) && hasRef(card.deck_id) && ids.has(String(card.deck_id))) {
+        kept.push(card);
+      } else {
+        appendQuarantine(quarantined, quarantineRecord(card, "deck_not_found"));
+      }
+    }
+    state.cards = kept;
+    if (quarantined.length) state.quarantinedCards = quarantined;
+    quarantineOrphanRevlog(state);
+    return state;
+  }
 
   // js/core/state-merge.js
   var CARD_CONTENT_FIELDS = [
@@ -3337,14 +3746,54 @@ ${explainHtml}
   ];
   var TOMBSTONE_RETENTION_MS = 180 * 24 * 60 * 60 * 1e3;
   function maxNextId(items, currentNext = 1) {
-    let maxVal = Math.max(1, Number(currentNext || 1));
+    const parsedCurrent = Number(currentNext);
+    let maxVal = Number.isSafeInteger(parsedCurrent) && parsedCurrent >= 1 ? parsedCurrent : 1;
     if (Array.isArray(items)) {
-      for (let i = 0; i < items.length; i++) {
-        const candidate = Number(items[i]?.id || 0) + 1;
-        if (candidate > maxVal) maxVal = candidate;
+      for (const item of items) {
+        const id = Number(item?.id);
+        if (!Number.isSafeInteger(id) || id < 0 || id >= Number.MAX_SAFE_INTEGER) continue;
+        maxVal = Math.max(maxVal, id + 1);
       }
     }
     return maxVal;
+  }
+  function stableHash(text = "") {
+    let hash = 2166136261;
+    for (let i = 0; i < text.length; i++) {
+      hash ^= text.charCodeAt(i);
+      hash = Math.imul(hash, 16777619);
+    }
+    return (hash >>> 0).toString(36);
+  }
+  function indexUniqueBy(items, getKey) {
+    const result = /* @__PURE__ */ new Map();
+    for (const item of items || []) {
+      const key = getKey(item);
+      if (!key) continue;
+      if (result.has(key)) result.set(key, null);
+      else result.set(key, item);
+    }
+    return result;
+  }
+  function canonicalItemKey(item) {
+    const uid = item?.uid;
+    return uid === void 0 || uid === null || String(uid).trim() === "" ? "" : String(uid);
+  }
+  function trashItemKey(item, fallback = "") {
+    return canonicalItemKey(item) || (item?.trash_id ? `trash:${item.trash_id}` : fallback);
+  }
+  function looksLikeLegacyDeckUid(deck) {
+    const uid = String(deck.uid || "");
+    const slug = String(deck.slug || "");
+    return !uid || uid === slug || /^deck-\d+(?:-\d+)?$/.test(uid) || /^deck-\d+$/.test(slug);
+  }
+  function looksLikeLegacyCardUid(card) {
+    const uid = String(card.uid || "");
+    return !uid || uid.includes("::card-") || /^card-\d+(?:-\d+)?$/.test(uid);
+  }
+  function looksLikeLegacyMaterialUid(material) {
+    const uid = String(material.uid || "");
+    return !uid || /^mat-\d+(?:-\d+)?(?:-\d+)?$/.test(uid);
   }
   function pruneTimestampMap(mapObj, nowMs = Date.now(), maxEntries = 2e4) {
     if (!mapObj || typeof mapObj !== "object") return {};
@@ -3364,6 +3813,8 @@ ${explainHtml}
     if (!Array.isArray(state.revlog)) state.revlog = [];
     if (!Array.isArray(state.materials)) state.materials = [];
     if (!Array.isArray(state.materialFolders)) state.materialFolders = [];
+    if (!Array.isArray(state.quarantinedCards)) state.quarantinedCards = [];
+    if (!Array.isArray(state.quarantinedRevlog)) state.quarantinedRevlog = [];
     if (!state.folderMeta || typeof state.folderMeta !== "object") state.folderMeta = {};
     if (!state.deletedMaterialFolders || typeof state.deletedMaterialFolders !== "object") {
       state.deletedMaterialFolders = {};
@@ -3383,25 +3834,60 @@ ${explainHtml}
     if (!state.deletedRegistry.decks) state.deletedRegistry.decks = {};
     if (!state.deletedRegistry.cards) state.deletedRegistry.cards = {};
     if (!state.deletedRegistry.materials) state.deletedRegistry.materials = {};
-    const deckUidById = {};
+    const deckAliasById = {};
+    const deckAliasCounts = /* @__PURE__ */ new Map();
     for (const d of state.decks) {
-      if (!d.slug) d.slug = `deck-${d.created_at || fallbackNowMs}-${d.id}`;
-      if (!d.uid) d.uid = d.slug;
+      if (!d || typeof d !== "object") continue;
+      const base = String(d.slug || d.title || "").trim();
+      if (!base) continue;
+      const occurrence = deckAliasCounts.get(base) || 0;
+      deckAliasCounts.set(base, occurrence + 1);
+      const alias = `legacy-deck:${base}:${occurrence}`;
+      if (looksLikeLegacyDeckUid(d) && !d.legacyUid) d.legacyUid = alias;
+      deckAliasById[d.id] = d.legacyUid ? `legacy:${d.legacyUid}` : d.uid ? `uid:${d.uid}` : `id:${d.id}`;
+    }
+    const cardAliasCounts = /* @__PURE__ */ new Map();
+    for (const c of state.cards) {
+      if (!c || typeof c !== "object" || !looksLikeLegacyCardUid(c)) continue;
+      const deckAlias = deckAliasById[c.deck_id] || `deck-id:${c.deck_id}`;
+      const content = [c.note_id || "", c.front || "", c.back || "", c.card_ord ?? c.cloze_ord ?? 0].join("::");
+      const base = `${deckAlias}::${content}`;
+      const occurrence = cardAliasCounts.get(base) || 0;
+      cardAliasCounts.set(base, occurrence + 1);
+      if (!c.legacyUid) c.legacyUid = `legacy-card:${stableHash(base)}:${occurrence}`;
+    }
+    const materialAliasCounts = /* @__PURE__ */ new Map();
+    for (const m of state.materials) {
+      if (!m || typeof m !== "object" || !looksLikeLegacyMaterialUid(m)) continue;
+      const base = [m.folder || "", m.title || "", m.kind || ""].join("::");
+      const occurrence = materialAliasCounts.get(base) || 0;
+      materialAliasCounts.set(base, occurrence + 1);
+      if (!m.legacyUid) m.legacyUid = `legacy-material:${stableHash(base)}:${occurrence}`;
+    }
+    const deckUidById = {};
+    const usedDeckUids = /* @__PURE__ */ new Set();
+    const usedDeckSlugs = /* @__PURE__ */ new Set();
+    for (const d of state.decks) {
+      if (!d || typeof d !== "object") continue;
+      if (!d.uid || usedDeckUids.has(String(d.uid))) {
+        d.uid = generateUniqueStableId("deck", state.decks.filter((item) => item !== d), "uid");
+      }
+      if (!d.slug || usedDeckSlugs.has(String(d.slug)) || String(d.slug) === String(d.uid)) {
+        d.slug = generateUniqueStableId("deck", state.decks.filter((item) => item !== d), "slug");
+      }
+      usedDeckUids.add(String(d.uid));
+      usedDeckSlugs.add(String(d.slug));
       if (!d.updated_at_ms) d.updated_at_ms = Number(d.created_at || 1);
       deckUidById[d.id] = d.uid;
     }
     const cardUidById = {};
+    const usedCardUids = /* @__PURE__ */ new Set();
     for (const c of state.cards) {
-      if (!c.uid) {
-        const dUid = deckUidById[c.deck_id] || `d${c.deck_id}`;
-        const baseText = `${c.front || ""}::${c.back || ""}::${c.cloze_ord || 0}`.slice(0, 100);
-        let hash = 2166136261;
-        for (let i = 0; i < baseText.length; i++) {
-          hash ^= baseText.charCodeAt(i);
-          hash = Math.imul(hash, 16777619);
-        }
-        c.uid = `${dUid}::card-${(hash >>> 0).toString(36)}-${c.id}`;
+      if (!c || typeof c !== "object") continue;
+      if (!c.uid || usedCardUids.has(String(c.uid))) {
+        c.uid = generateUniqueStableId("card", state.cards.filter((item) => item !== c), "uid");
       }
+      usedCardUids.add(String(c.uid));
       cardUidById[c.id] = c.uid;
       if (!c.updated_at_ms) {
         c.updated_at_ms = Number(c.last_review_ms || c.created_at_ms || 1);
@@ -3416,9 +3902,26 @@ ${explainHtml}
         c.state = "relearning";
       }
     }
+    const usedMaterialUids = /* @__PURE__ */ new Set();
     for (const m of state.materials) {
-      if (!m.uid) m.uid = `mat-${m.created_at_ms || fallbackNowMs}-${m.id}`;
+      if (!m || typeof m !== "object") continue;
+      if (!m.uid || usedMaterialUids.has(String(m.uid))) {
+        m.uid = generateUniqueStableId("material", state.materials.filter((item) => item !== m), "uid");
+      }
+      usedMaterialUids.add(String(m.uid));
       if (!m.updated_at_ms) m.updated_at_ms = Number(m.created_at_ms || 1);
+    }
+    if (state.materialFolderCreatedAt && typeof state.materialFolderCreatedAt === "object") {
+      for (const folder of Object.keys(state.materialFolderCreatedAt)) {
+        if (!folder) continue;
+        const createdAt = Number(state.materialFolderCreatedAt[folder] || 0);
+        const deletedAt = Number(state.deletedMaterialFolders?.[folder] || 0);
+        if (deletedAt > 0 && createdAt <= deletedAt) {
+          state.materialFolders = state.materialFolders.filter((item) => item !== folder);
+          continue;
+        }
+        if (!state.materialFolders.includes(folder)) state.materialFolders.push(folder);
+      }
     }
     for (let i = 0; i < state.revlog.length; i++) {
       const r = state.revlog[i];
@@ -3431,9 +3934,14 @@ ${explainHtml}
         r.rev_uid = `${cRef}:${Number(r.reviewed_at_ms || 0)}:${Number(r.rating || 0)}:${Number(r.elapsed_ms || 0)}`;
       }
     }
+    quarantineOrphanRevlog(state);
+    state.nextDeckId = maxNextId(state.decks, state.nextDeckId);
+    state.nextCardId = maxNextId(state.cards, state.nextCardId);
+    state.nextMaterialId = maxNextId(state.materials, state.nextMaterialId);
+    state.nextRevlogId = maxNextId(state.revlog, state.nextRevlogId);
     if (state.trash) {
       for (const b of state.trash.decks || []) {
-        const k = b?.deck?.uid || b?.deck?.slug;
+        const k = canonicalItemKey(b?.deck);
         const delMs = Number(b?.deleted_at_ms || 0);
         if (k && delMs > Number(state.deletedRegistry.decks[k] || 0)) {
           state.deletedRegistry.decks[k] = delMs;
@@ -3463,6 +3971,14 @@ ${explainHtml}
     }
     ensureStableSyncIds(local);
     ensureStableSyncIds(remote);
+    local.quarantinedCards = mergeQuarantineRecords(
+      local.quarantinedCards,
+      remote.quarantinedCards
+    );
+    local.quarantinedRevlog = mergeQuarantineRecords(
+      local.quarantinedRevlog,
+      remote.quarantinedRevlog
+    );
     const lp = local.profile || {};
     const rp = remote.profile || {};
     const remoteProfileNewer = Number(rp.updated_at_ms || 0) > Number(lp.updated_at_ms || 0);
@@ -3538,19 +4054,18 @@ ${explainHtml}
       local.trashEmptiedAtMs = effectiveTrashEmptiedMs;
     }
     const mergedDeckTrashMap = /* @__PURE__ */ new Map();
-    for (const b of [...lTrash.decks || [], ...rTrash.decks || []]) {
+    for (const [index, b] of [...lTrash.decks || [], ...rTrash.decks || []].entries()) {
       if (!b?.deck) continue;
-      const key = b.deck.uid || b.deck.slug || b.trash_id || b.deck.title;
+      const canonicalKey = canonicalItemKey(b.deck);
+      const key = trashItemKey(b.deck, b.trash_id ? `trash:${b.trash_id}` : `unidentified-deck:${index}`);
       const delMs = Number(b.deleted_at_ms || 0);
-      if (key && delMs > Number(mergedDeletedDecks[key] || 0)) {
-        mergedDeletedDecks[key] = delMs;
+      if (canonicalKey && delMs > Number(mergedDeletedDecks[canonicalKey] || 0)) {
+        mergedDeletedDecks[canonicalKey] = delMs;
       }
       if (effectiveTrashEmptiedMs > 0 && delMs <= effectiveTrashEmptiedMs) continue;
       const purgeMs = Math.max(
         Number(purgedLog[`deck:${key}`] || 0),
-        b.deck.slug ? Number(purgedLog[`deck:${b.deck.slug}`] || 0) : 0,
-        b.trash_id ? Number(purgedLog[`deck:${b.trash_id}`] || 0) : 0,
-        b.deck.title ? Number(purgedLog[`deck:${b.deck.title}`] || 0) : 0
+        b.trash_id ? Number(purgedLog[`deck:${b.trash_id}`] || 0) : 0
       );
       if (purgeMs >= delMs && purgeMs > 0) continue;
       if (Number(restoredLog[`deck:${key}`] || 0) > delMs) continue;
@@ -3560,18 +4075,17 @@ ${explainHtml}
       }
     }
     const mergedCardTrashMap = /* @__PURE__ */ new Map();
-    for (const c of [...lTrash.cards || [], ...rTrash.cards || []]) {
+    for (const [index, c] of [...lTrash.cards || [], ...rTrash.cards || []].entries()) {
       if (!c) continue;
-      const key = c.uid || `${c.original_deck_title || ""}::${c.front || ""}`;
-      const sigKey = `${c.original_deck_title || ""}::${c.front || ""}`;
+      const canonicalKey = canonicalItemKey(c);
+      const key = trashItemKey(c, c.trash_card_id ? `trash:${c.trash_card_id}` : `unidentified-card:${index}`);
       const delMs = Number(c.deleted_at_ms || 0);
-      if (key && delMs > Number(mergedDeletedCards[key] || 0)) {
-        mergedDeletedCards[key] = delMs;
+      if (canonicalKey && delMs > Number(mergedDeletedCards[canonicalKey] || 0)) {
+        mergedDeletedCards[canonicalKey] = delMs;
       }
       if (effectiveTrashEmptiedMs > 0 && delMs <= effectiveTrashEmptiedMs) continue;
       const purgeMs = Math.max(
         Number(purgedLog[`card:${key}`] || 0),
-        Number(purgedLog[`card:${sigKey}`] || 0),
         c.trash_card_id ? Number(purgedLog[`card:${c.trash_card_id}`] || 0) : 0
       );
       if (purgeMs >= delMs && purgeMs > 0) continue;
@@ -3582,18 +4096,17 @@ ${explainHtml}
       }
     }
     const mergedMatTrashMap = /* @__PURE__ */ new Map();
-    for (const m of [...lTrash.materials || [], ...rTrash.materials || []]) {
+    for (const [index, m] of [...lTrash.materials || [], ...rTrash.materials || []].entries()) {
       if (!m) continue;
-      const key = m.uid || `${m.folder || ""}::${m.title || ""}`;
-      const sigKey = `${m.folder || ""}::${m.title || ""}`;
+      const canonicalKey = canonicalItemKey(m);
+      const key = trashItemKey(m, m.trash_material_id ? `trash:${m.trash_material_id}` : `unidentified-material:${index}`);
       const delMs = Number(m.deleted_at_ms || 0);
-      if (key && delMs > Number(mergedDeletedMaterials[key] || 0)) {
-        mergedDeletedMaterials[key] = delMs;
+      if (canonicalKey && delMs > Number(mergedDeletedMaterials[canonicalKey] || 0)) {
+        mergedDeletedMaterials[canonicalKey] = delMs;
       }
       if (effectiveTrashEmptiedMs > 0 && delMs <= effectiveTrashEmptiedMs) continue;
       const purgeMs = Math.max(
         Number(purgedLog[`mat:${key}`] || 0),
-        Number(purgedLog[`mat:${sigKey}`] || 0),
         m.trash_material_id ? Number(purgedLog[`mat:${m.trash_material_id}`] || 0) : 0
       );
       if (purgeMs >= delMs && purgeMs > 0) continue;
@@ -3615,27 +4128,19 @@ ${explainHtml}
       materials: Array.from(mergedMatTrashMap.values()).sort((a, b) => Number(b.deleted_at_ms || 0) - Number(a.deleted_at_ms || 0)).slice(0, 150)
     };
     function isDeckTrashed(deck) {
-      const key = deck.uid || deck.slug || deck.title;
+      const key = canonicalItemKey(deck);
+      if (!key) return false;
       const deckTs = Number(deck.updated_at_ms || deck.created_at || 0);
-      const purgeMs = Math.max(
-        Number(purgedLog[`deck:${key}`] || 0),
-        deck.slug ? Number(purgedLog[`deck:${deck.slug}`] || 0) : 0,
-        !deck.uid && deck.title ? Number(purgedLog[`deck:${deck.title}`] || 0) : 0
-      );
+      const purgeMs = Number(purgedLog[`deck:${key}`] || 0);
       const restMs = Number(restoredLog[`deck:${key}`] || 0);
       if (purgeMs > 0 && purgeMs >= deckTs && purgeMs >= restMs) {
         return true;
       }
-      const regDelMs = Math.max(
-        Number(local.deletedRegistry.decks[key] || 0),
-        deck.slug ? Number(local.deletedRegistry.decks[deck.slug] || 0) : 0
-      );
+      const regDelMs = Number(local.deletedRegistry.decks[key] || 0);
       if (regDelMs > 0 && regDelMs >= deckTs && regDelMs > restMs) {
         return true;
       }
-      const trashed = mergedDeckTrashMap.get(key) || Array.from(mergedDeckTrashMap.values()).find(
-        (b) => deck.slug && b.deck?.slug === deck.slug || b.deck?.title === deck.title && !deck.uid
-      );
+      const trashed = mergedDeckTrashMap.get(key);
       if (!trashed) return false;
       return Number(trashed.deleted_at_ms || 0) >= deckTs && Number(trashed.deleted_at_ms || 0) > restMs;
     }
@@ -3652,12 +4157,14 @@ ${explainHtml}
     }
     local.nextDeckId = maxNextId(local.decks, local.nextDeckId);
     const remoteDeckIdToLocalId = {};
+    const localDeckByUid = indexUniqueBy(local.decks, (d) => d?.uid);
     for (const rd of remote.decks || []) {
       if (isDeckTrashed(rd)) continue;
-      const found = local.decks.find((ld) => rd.uid && ld.uid === rd.uid || rd.slug && ld.slug === rd.slug) || local.decks.find((ld) => ld.title === rd.title);
+      const found = rd.uid ? localDeckByUid.get(rd.uid) : null;
       if (found) {
         remoteDeckIdToLocalId[rd.id] = found.id;
         found.uid = found.uid || rd.uid || found.slug;
+        if (rd.legacyUid && !found.legacyUid) found.legacyUid = rd.legacyUid;
         found.crowns = Math.max(Number(found.crowns || 0), Number(rd.crowns || 0));
         if (Number(rd.updated_at_ms || 0) > Number(found.updated_at_ms || 0)) {
           found.title = rd.title;
@@ -3675,52 +4182,50 @@ ${explainHtml}
         local.decks.push({ ...rd, id: newId });
       }
     }
-    function isCardTrashed(card, deckTitle = "") {
+    function isCardTrashed(card) {
+      const key = canonicalItemKey(card);
+      if (!key) return false;
       const cardTs = Number(card.updated_at_ms || 0);
-      const sigKey = `${deckTitle}::${card.front || ""}`;
-      const purgeMs = Math.max(
-        card.uid ? Number(purgedLog[`card:${card.uid}`] || 0) : 0,
-        !card.uid ? Number(purgedLog[`card:${sigKey}`] || 0) : 0
-      );
-      const restMs = Math.max(
-        card.uid ? Number(restoredLog[`card:${card.uid}`] || 0) : 0,
-        Number(restoredLog[`card:${sigKey}`] || 0)
-      );
+      const purgeMs = Number(purgedLog[`card:${key}`] || 0);
+      const restMs = Number(restoredLog[`card:${key}`] || 0);
       if (purgeMs > 0 && purgeMs >= cardTs && purgeMs >= restMs) {
         return true;
       }
-      const regDelMs = card.uid ? Number(local.deletedRegistry.cards[card.uid] || 0) : 0;
+      const regDelMs = Number(local.deletedRegistry.cards[key] || 0);
       if (regDelMs > 0 && regDelMs >= cardTs && regDelMs > restMs) {
         return true;
       }
-      const byUid = card.uid ? mergedCardTrashMap.get(card.uid) : null;
-      const bySig = !card.uid ? mergedCardTrashMap.get(sigKey) : null;
-      const trashed = byUid || bySig;
+      const trashed = mergedCardTrashMap.get(key);
       if (!trashed) return false;
       return Number(trashed.deleted_at_ms || 0) >= cardTs && Number(trashed.deleted_at_ms || 0) > restMs;
     }
     const localDeckTitleById = Object.fromEntries(local.decks.map((d) => [d.id, d.title]));
     local.cards = local.cards.filter((c) => !isCardTrashed(c, localDeckTitleById[c.deck_id] || ""));
     local.nextCardId = maxNextId(local.cards, local.nextCardId);
-    const localCardByUid = /* @__PURE__ */ new Map();
+    const localCardByUid = indexUniqueBy(local.cards, (c) => c?.uid);
     const localCardById = /* @__PURE__ */ new Map();
     for (const lc of local.cards) {
-      if (lc.uid) localCardByUid.set(lc.uid, lc);
       localCardById.set(lc.id, lc);
     }
     const remoteCardIdToLocalId = {};
     for (const rc of remote.cards || []) {
       const mappedDeckId = remoteDeckIdToLocalId[rc.deck_id];
-      if (!mappedDeckId) continue;
+      if (!mappedDeckId) {
+        local.quarantinedCards = mergeQuarantineRecords(local.quarantinedCards, [
+          {
+            ...rc,
+            quarantineReason: "deck_not_found",
+            quarantinedAtMs: Date.now()
+          }
+        ]);
+        continue;
+      }
       const dTitle = localDeckTitleById[mappedDeckId] || "";
       if (isCardTrashed(rc, dTitle)) continue;
-      const found = rc.uid ? localCardByUid.get(rc.uid) || local.cards.find(
-        (lc) => !lc.uid && lc.deck_id === mappedDeckId && lc.front === rc.front && (lc.back || "") === (rc.back || "")
-      ) : local.cards.find(
-        (lc) => lc.deck_id === mappedDeckId && lc.front === rc.front && (lc.back || "") === (rc.back || "")
-      );
+      const found = rc.uid ? localCardByUid.get(rc.uid) : null;
       if (found) {
         remoteCardIdToLocalId[rc.id] = found.id;
+        if (rc.legacyUid && !found.legacyUid) found.legacyUid = rc.legacyUid;
         if (!found.uid && rc.uid) {
           found.uid = rc.uid;
           localCardByUid.set(found.uid, found);
@@ -3751,36 +4256,31 @@ ${explainHtml}
       }
     }
     function isMaterialTrashed(mat) {
+      const key = canonicalItemKey(mat);
+      if (!key) return false;
       const matTs = Number(mat.updated_at_ms || 0);
-      const sigKey = `${mat.folder || ""}::${mat.title || ""}`;
-      const purgeMs = Math.max(
-        mat.uid ? Number(purgedLog[`mat:${mat.uid}`] || 0) : 0,
-        !mat.uid ? Number(purgedLog[`mat:${sigKey}`] || 0) : 0
-      );
-      const restMs = Math.max(
-        mat.uid ? Number(restoredLog[`mat:${mat.uid}`] || 0) : 0,
-        Number(restoredLog[`mat:${sigKey}`] || 0)
-      );
+      const purgeMs = Number(purgedLog[`mat:${key}`] || 0);
+      const restMs = Number(restoredLog[`mat:${key}`] || 0);
       if (purgeMs > 0 && purgeMs >= matTs && purgeMs >= restMs) {
         return true;
       }
-      const regDelMs = mat.uid ? Number(local.deletedRegistry.materials[mat.uid] || 0) : 0;
+      const regDelMs = Number(local.deletedRegistry.materials[key] || 0);
       if (regDelMs > 0 && regDelMs >= matTs && regDelMs > restMs) {
         return true;
       }
-      const trashed = (mat.uid ? mergedMatTrashMap.get(mat.uid) : null) || (!mat.uid ? mergedMatTrashMap.get(sigKey) : null);
+      const trashed = mergedMatTrashMap.get(key);
       if (!trashed) return false;
       return Number(trashed.deleted_at_ms || 0) >= matTs && Number(trashed.deleted_at_ms || 0) > restMs;
     }
     local.materials = (local.materials || []).filter((m) => !isMaterialTrashed(m));
     local.nextMaterialId = maxNextId(local.materials, local.nextMaterialId);
+    const localMaterialByUid = indexUniqueBy(local.materials, (m) => m?.uid);
     for (const rm of remote.materials || []) {
       if (isMaterialTrashed(rm)) continue;
-      const foundMat = (rm.uid ? local.materials.find((lm) => lm.uid === rm.uid) : null) || local.materials.find(
-        (lm) => lm.title === rm.title && (lm.folder || "") === (rm.folder || "") && lm.kind === rm.kind
-      );
+      const foundMat = rm.uid ? localMaterialByUid.get(rm.uid) : null;
       if (foundMat) {
         foundMat.uid = foundMat.uid || rm.uid;
+        if (rm.legacyUid && !foundMat.legacyUid) foundMat.legacyUid = rm.legacyUid;
         if (Number(rm.updated_at_ms || 0) > Number(foundMat.updated_at_ms || 0)) {
           const preservedBase64 = rm.omittedLargeBinary && foundMat.dataBase64 ? foundMat.dataBase64 : rm.dataBase64;
           Object.assign(foundMat, {
@@ -3830,7 +4330,9 @@ ${explainHtml}
     const allMatFolders = /* @__PURE__ */ new Set([
       ...local.materialFolders || [],
       ...remote.materialFolders || [],
-      ...local.materials.map((m) => m.folder).filter(Boolean)
+      ...Object.keys(createdFolders),
+      ...local.materials.map((m) => m.folder).filter(Boolean),
+      ...(remote.materials || []).map((m) => m.folder).filter(Boolean)
     ]);
     local.materialFolders = Array.from(allMatFolders).filter((f) => {
       const delTs = Number(deletedFolders[f] || 0);
@@ -3852,11 +4354,39 @@ ${explainHtml}
       seenLegacyRevSigs.add(`${r.card_id}:${r.reviewed_at_ms}`);
     }
     for (const r of remote.revlog || []) {
-      const localByUid = r.card_uid ? localCardByUid.get(r.card_uid) : null;
-      const mappedCardId = localByUid?.id || remoteCardIdToLocalId[r.card_id] || r.card_id;
-      const remoteOrigSig = `${r.card_id}:${r.reviewed_at_ms}`;
+      const hasUidRef = Boolean(r?.card_uid);
+      const hasIdRef = r?.card_id !== void 0 && r?.card_id !== null;
+      const byUid = hasUidRef ? localCardByUid.get(String(r.card_uid)) : null;
+      const mappedRemoteId = hasIdRef ? remoteCardIdToLocalId[r.card_id] : void 0;
+      const byMappedId = mappedRemoteId !== void 0 ? localCardById.get(mappedRemoteId) : null;
+      let targetCard = null;
+      let quarantineReason = "";
+      if (!r || typeof r !== "object") {
+        quarantineReason = "malformed_review";
+      } else if (!hasUidRef && !hasIdRef) {
+        quarantineReason = "missing_card_reference";
+      } else if (hasUidRef && !byUid) {
+        quarantineReason = "card_uid_not_found";
+      } else if (!hasUidRef && !byMappedId) {
+        quarantineReason = "card_id_not_found";
+      } else if (hasUidRef && hasIdRef && mappedRemoteId !== void 0 && byMappedId?.id !== byUid?.id) {
+        quarantineReason = "conflicting_card_references";
+      } else {
+        targetCard = byUid || byMappedId;
+      }
+      if (quarantineReason || !targetCard) {
+        local.quarantinedRevlog = mergeQuarantineRecords(local.quarantinedRevlog, [
+          {
+            ...r && typeof r === "object" ? r : { value: r ?? null },
+            quarantineReason: quarantineReason || "card_not_found",
+            quarantinedAtMs: Date.now()
+          }
+        ]);
+        continue;
+      }
+      const mappedCardId = targetCard.id;
       const sig = `${mappedCardId}:${r.reviewed_at_ms}`;
-      if (r.rev_uid && (seenRevUids.has(r.rev_uid) || deletedRevlogSigs[r.rev_uid]) || seenLegacyRevSigs.has(sig) || deletedRevlogSigs[sig] || deletedRevlogSigs[remoteOrigSig]) {
+      if (r.rev_uid && (seenRevUids.has(r.rev_uid) || deletedRevlogSigs[r.rev_uid]) || seenLegacyRevSigs.has(sig) || deletedRevlogSigs[sig]) {
         continue;
       }
       if (r.rev_uid) seenRevUids.add(r.rev_uid);
@@ -3864,7 +4394,7 @@ ${explainHtml}
       local.revlog.push({
         ...r,
         card_id: mappedCardId,
-        card_uid: r.card_uid || localCardById.get(mappedCardId)?.uid || void 0
+        card_uid: targetCard.uid || r.card_uid || void 0
       });
     }
     const effectiveXpResetMs = Math.max(lpUndoTs, rpUndoTs);
@@ -3939,6 +4469,11 @@ ${explainHtml}
         local.vacation = remote.vacation;
       }
     }
+    quarantineOrphanCards(local);
+    ensureStableSyncIds(local);
+    quarantineOrphanRevlog(local);
+    local.quarantinedCards = mergeQuarantineRecords(local.quarantinedCards, remote.quarantinedCards);
+    local.quarantinedRevlog = mergeQuarantineRecords(local.quarantinedRevlog, remote.quarantinedRevlog);
     local.lastModifiedMs = Math.max(
       Number(local.lastModifiedMs || 0),
       Number(remote.lastModifiedMs || 0)
@@ -3973,6 +4508,7 @@ ${explainHtml}
   try {
     if (typeof BroadcastChannel !== "undefined") {
       storageBroadcastChannel = new BroadcastChannel("farolingo_state_sync_v1");
+      if (typeof storageBroadcastChannel.unref === "function") storageBroadcastChannel.unref();
       storageBroadcastChannel.onmessage = (ev) => {
         const msg = ev?.data;
         if (!msg || msg.tabId === TAB_INSTANCE_ID || !userKey || msg.userKey !== userKey) return;
@@ -4326,6 +4862,7 @@ ${explainHtml}
     let mutated = false;
     const prevVersion = Number(state.schemaVersion || 1);
     ensureStableSyncIds(state, nowMs);
+    quarantineOrphanCards(state);
     if (!state.trash || typeof state.trash !== "object") {
       state.trash = { decks: [], cards: [], materials: [] };
       mutated = true;
@@ -4370,6 +4907,15 @@ ${explainHtml}
     return memoryCache;
   }
   async function saveStateAsync(state, options = {}) {
+    if (!options.skipIntegrityCheck) {
+      const integrityErrors = validateStateIntegrity(state);
+      if (integrityErrors.length > 0) {
+        const err = new Error(`Integridade referencial inválida: ${integrityErrors[0]}`);
+        err.code = "STATE_INTEGRITY_ERROR";
+        err.details = integrityErrors;
+        throw err;
+      }
+    }
     migrateStateSchema(state);
     if (!options.fromRemoteSync) {
       state.lastModifiedMs = Date.now();
@@ -4608,8 +5154,8 @@ ${explainHtml}
       throw abortErr;
     }
     const providedToken = extractHeaderValue(options.headers, "X-Farolingo-Api-Token");
-    if (providedToken && providedToken !== SESSION_API_TOKEN) {
-      return jsonResponse({ error: "Token de sessão inválido." }, 403);
+    if (providedToken !== SESSION_API_TOKEN) {
+      return jsonResponse({ error: "Token de sessão ausente ou inválido." }, 403);
     }
     const method = String(options.method || "GET").toUpperCase();
     const preContext = {
@@ -4643,9 +5189,42 @@ ${explainHtml}
       body: parsedBody && typeof parsedBody === "object" ? parsedBody : {},
       state: await loadStateAsync()
     };
+    const snapshotBeforeRoute = (() => {
+      try {
+        return structuredClone(context.state);
+      } catch {
+        return JSON.parse(JSON.stringify(context.state));
+      }
+    })();
+    const rollbackRoute = async () => {
+      try {
+        await saveStateAsync(snapshotBeforeRoute, {
+          fromRemoteSync: true,
+          skipIntegrityCheck: true
+        });
+      } catch {
+      }
+    };
     try {
-      return await route.handle(context);
+      const response = await route.handle(context);
+      const integrityErrors = validateStateIntegrity(context.state);
+      if (integrityErrors.length > 0) {
+        await rollbackRoute();
+        return jsonResponse(
+          { error: `Integridade referencial inválida: ${integrityErrors[0]}`, details: integrityErrors },
+          400
+        );
+      }
+      if (response?.status >= 400) await rollbackRoute();
+      return response;
     } catch (err) {
+      await rollbackRoute();
+      if (err?.code === "STATE_INTEGRITY_ERROR" || err?.name === "RangeError") {
+        return jsonResponse(
+          { error: err.message, details: err.details || [] },
+          400
+        );
+      }
       return jsonResponse(
         { error: err?.message || "Erro interno ao processar operação local." },
         500
@@ -4668,7 +5247,11 @@ ${explainHtml}
       if (!isSameLocalOrigin) {
         return originalFetch(input, init);
       }
-      return handleApiRequest(parsedUrl, options);
+      const headers = new Headers(options?.headers || {});
+      if (!headers.has("X-Farolingo-Api-Token")) {
+        headers.set("X-Farolingo-Api-Token", SESSION_API_TOKEN);
+      }
+      return handleApiRequest(parsedUrl, { ...options, headers });
     };
   }
   async function apiFetch(path, init = {}) {
@@ -4706,10 +5289,19 @@ ${explainHtml}
   function parseLocalIsoDateMs(isoDate) {
     const m = /^(\d{4})-(\d{2})-(\d{2})$/.exec(String(isoDate || "").trim());
     if (!m) return null;
-    const dt = new Date(Number(m[1]), Number(m[2]) - 1, Number(m[3]), 23, 59, 59, 999);
-    return Number.isNaN(dt.getTime()) ? null : dt.getTime();
+    const year = Number(m[1]);
+    const month = Number(m[2]);
+    const day = Number(m[3]);
+    const dt = new Date(year, month - 1, day, 23, 59, 59, 999);
+    if (Number.isNaN(dt.getTime()) || dt.getFullYear() !== year || dt.getMonth() !== month - 1 || dt.getDate() !== day) {
+      return null;
+    }
+    return dt.getTime();
   }
   function evaluateExamPlan(plan, cards = [], decks = [], nowMs = Date.now()) {
+    if (typeof nowMs !== "number" || !Number.isFinite(nowMs)) {
+      throw new RangeError("Timestamp do plano de prova inválido.");
+    }
     if (!plan?.examDateIso) return null;
     const examEndMs = parseLocalIsoDateMs(plan.examDateIso);
     if (!examEndMs) return null;
@@ -5052,8 +5644,257 @@ ${explainHtml}
     proposeCardSplit
   });
 
+  // js/core/materials-tree.js
+  function normalizeMaterialFolderPath(rawPath = "") {
+    return String(rawPath || "").replace(/[\\/]+/g, "::").split("::").map((part) => part.trim()).filter(Boolean).join("::");
+  }
+  function formatBytesHuman(bytes = 0) {
+    const n = Math.max(0, Number(bytes || 0));
+    if (n < 1024) return `${n} B`;
+    if (n < 1024 * 1024) return `${Math.max(1, Math.round(n / 1024))} KB`;
+    return `${(n / (1024 * 1024)).toFixed(1).replace(".", ",")} MB`;
+  }
+  function detectMaterialKind(fileName = "", mimeType = "") {
+    const lower = String(fileName || "").trim().toLowerCase();
+    const mime = String(mimeType || "").trim().toLowerCase();
+    if (lower.endsWith(".html") || lower.endsWith(".htm") || mime === "text/html") {
+      return "html";
+    }
+    if (lower.endsWith(".pdf") || mime === "application/pdf") {
+      return "pdf";
+    }
+    if (/\.(png|jpe?g|webp|gif|svg|bmp)$/i.test(lower) || mime.startsWith("image/")) {
+      return "image";
+    }
+    if (lower.endsWith(".docx")) return "docx";
+    if (lower.endsWith(".pptx")) return "pptx";
+    return "markdown";
+  }
+  function getMaterialKindMeta(kind = "html") {
+    if (kind === "html") {
+      return { badge: "HTML", label: "Página HTML", tone: "indigo" };
+    }
+    if (kind === "pdf") {
+      return { badge: "PDF", label: "Documento PDF", tone: "rose" };
+    }
+    if (kind === "image") {
+      return { badge: "IMG", label: "Imagem / Esquema", tone: "amber" };
+    }
+    return { badge: "NOTA", label: "Anotação / Texto", tone: "emerald" };
+  }
+  function extractMaterialPreviewSnippet(kind, content = "") {
+    if (kind === "pdf" || kind === "image") return "";
+    const plain = String(content || "").replace(/<style[\s\S]*?<\/style>/gi, " ").replace(/<script[\s\S]*?<\/script>/gi, " ").replace(/<[^>]+>/g, " ").replace(/\s+/g, " ").trim();
+    return plain.slice(0, 180);
+  }
+  function buildResponsiveHtmlDocument(rawHtml = "", { fitMobile = true, zoomPct = 100 } = {}) {
+    const src = String(rawHtml || "");
+    const safeZoom = Math.max(50, Math.min(220, Number(zoomPct || 100)));
+    const zoomStyle = safeZoom !== 100 ? `html { zoom: ${(safeZoom / 100).toFixed(2)}; }` : "";
+    const sandboxStorageShim = `<script id="farolingo-sandbox-storage-shim">
+(function(){
+  function memStore(){
+    var m = Object.create(null);
+    return {
+      getItem: function(k){ return Object.prototype.hasOwnProperty.call(m, k) ? m[k] : null; },
+      setItem: function(k, v){ m[String(k)] = String(v); },
+      removeItem: function(k){ delete m[String(k)]; },
+      clear: function(){ m = Object.create(null); },
+      key: function(i){ return Object.keys(m)[i] || null; },
+      get length(){ return Object.keys(m).length; }
+    };
+  }
+  try { void window.localStorage.length; } catch (_) {
+    try { Object.defineProperty(window, 'localStorage', { value: memStore(), configurable: true }); } catch (_) {}
+  }
+  try { void window.sessionStorage.length; } catch (_) {
+    try { Object.defineProperty(window, 'sessionStorage', { value: memStore(), configurable: true }); } catch (_) {}
+  }
+})();
+<\/script>`;
+    const responsiveHelperCss = `
+${sandboxStorageShim}
+<style id="farolingo-material-helper">
+  *, *::before, *::after { box-sizing: border-box; }
+  html { min-height: 100%; -webkit-text-size-adjust: 100%; ${zoomStyle} }
+  body { min-height: 100vh; margin-bottom: 0; }
+  ${fitMobile ? `
+  body { overflow-wrap: break-word; word-break: normal; max-width: 100%; }
+  img, svg, video, canvas, iframe { max-width: 100% !important; height: auto; }
+  pre, code { max-width: 100%; overflow-x: auto; }
+  table { display: block; max-width: 100%; overflow-x: auto; }
+  ` : ""}
+</style>`.trim();
+    const viewportMeta = '<meta name="viewport" content="width=device-width, initial-scale=1.0, maximum-scale=5.0">';
+    const hasHtmlTag = /<html[\s>]/i.test(src);
+    if (!hasHtmlTag) {
+      return `<!DOCTYPE html>
+<html lang="pt-BR">
+<head>
+  <meta charset="UTF-8">
+  ${SANDBOX_CSP_META}
+  ${viewportMeta}
+  <style>
+    body {
+      margin: 0;
+      padding: 1.25rem clamp(1rem, 3vw, 2.25rem);
+      font-family: 'Plus Jakarta Sans', system-ui, -apple-system, sans-serif;
+      line-height: 1.65;
+      color: #0f172a;
+      background: #ffffff;
+    }
+  </style>
+  ${responsiveHelperCss}
+</head>
+<body>
+${src}
+</body>
+</html>`;
+    }
+    let output = src;
+    if (/<head[\s>]/i.test(output)) {
+      output = output.replace(/<head([^>]*)>/i, `<head$1>
+${SANDBOX_CSP_META}`);
+    } else {
+      output = output.replace(/<html([^>]*)>/i, `<html$1><head>${SANDBOX_CSP_META}</head>`);
+    }
+    if (!/<meta[^>]+name=["']viewport["']/i.test(output)) {
+      if (/<head[\s>]/i.test(output)) {
+        output = output.replace(/<head([^>]*)>/i, `<head$1>
+${viewportMeta}`);
+      } else {
+        output = output.replace(/<html([^>]*)>/i, `<html$1><head>${viewportMeta}</head>`);
+      }
+    }
+    if (!/<meta[^>]+charset=/i.test(output)) {
+      output = output.replace(/<head([^>]*)>/i, '<head$1>\n<meta charset="UTF-8">');
+    }
+    if (/<\/head>/i.test(output)) {
+      output = output.replace(/<\/head>/i, `${responsiveHelperCss}
+</head>`);
+    } else {
+      output = `${responsiveHelperCss}
+${output}`;
+    }
+    return output;
+  }
+  function buildMaterialsFolderTree(materials = [], explicitFolders = []) {
+    const folderMap = /* @__PURE__ */ new Map();
+    function ensureFolderNode(rawFolderPath) {
+      const clean = normalizeMaterialFolderPath(rawFolderPath);
+      if (!clean) return null;
+      const parts = clean.split("::");
+      let parentNode = null;
+      let acc = "";
+      for (let i = 0; i < parts.length; i++) {
+        acc = i === 0 ? parts[0] : `${acc}::${parts[i]}`;
+        let node = folderMap.get(acc);
+        if (!node) {
+          node = {
+            name: parts[i],
+            fullPath: acc,
+            depth: i,
+            childrenMap: /* @__PURE__ */ new Map(),
+            children: [],
+            directItems: [],
+            totalItemsCount: 0
+          };
+          folderMap.set(acc, node);
+          if (parentNode) {
+            parentNode.childrenMap.set(acc, node);
+          }
+        }
+        parentNode = node;
+      }
+      return parentNode;
+    }
+    for (const folderPath of explicitFolders || []) {
+      ensureFolderNode(folderPath);
+    }
+    const rootItems = [];
+    for (const item of materials || []) {
+      const folderPath = normalizeMaterialFolderPath(item.folder || "");
+      if (!folderPath) {
+        rootItems.push(item);
+      } else {
+        const node = ensureFolderNode(folderPath);
+        if (node) node.directItems.push(item);
+      }
+    }
+    function finalizeNode(node) {
+      node.children = Array.from(node.childrenMap.values()).sort((a, b) => a.name.localeCompare(b.name, "pt-BR")).map(finalizeNode);
+      node.directItems.sort((a, b) => {
+        if (Boolean(b.pinned) !== Boolean(a.pinned)) return b.pinned ? 1 : -1;
+        return String(a.title || "").localeCompare(String(b.title || ""), "pt-BR");
+      });
+      const childTotal = node.children.reduce((acc, ch) => acc + ch.totalItemsCount, 0);
+      node.totalItemsCount = node.directItems.length + childTotal;
+      delete node.childrenMap;
+      return node;
+    }
+    const rootFolders = Array.from(folderMap.values()).filter((n) => n.depth === 0).sort((a, b) => a.name.localeCompare(b.name, "pt-BR")).map(finalizeNode);
+    rootItems.sort((a, b) => {
+      if (Boolean(b.pinned) !== Boolean(a.pinned)) return b.pinned ? 1 : -1;
+      return String(a.title || "").localeCompare(String(b.title || ""), "pt-BR");
+    });
+    return {
+      rootFolders,
+      rootItems,
+      allFolderPaths: Array.from(folderMap.keys()).sort((a, b) => a.localeCompare(b, "pt-BR")),
+      findFolder(targetPath) {
+        const clean = normalizeMaterialFolderPath(targetPath);
+        if (!clean) return null;
+        let queue = [...rootFolders];
+        while (queue.length > 0) {
+          const cur = queue.shift();
+          if (cur.fullPath === clean) return cur;
+          if (clean.startsWith(`${cur.fullPath}::`)) {
+            queue = [...cur.children];
+          }
+        }
+        return null;
+      }
+    };
+  }
+  registerOnAG({
+    buildMaterialsFolderTree,
+    buildResponsiveHtmlDocument,
+    detectMaterialKind,
+    extractMaterialPreviewSnippet,
+    formatBytesHuman,
+    getMaterialKindMeta,
+    normalizeMaterialFolderPath
+  });
+
   // js/core/trash-bin.js
   var TRASH_RETENTION_MS = 60 * 864e5;
+  function normalizeNextId(state, key, items) {
+    const current = Number(state[key]);
+    let next = Number.isSafeInteger(current) && current >= 1 ? current : 1;
+    for (const item of Array.isArray(items) ? items : []) {
+      const id = Number(item?.id);
+      if (!Number.isSafeInteger(id) || id < 0 || id >= Number.MAX_SAFE_INTEGER) continue;
+      next = Math.max(next, id + 1);
+    }
+    state[key] = next;
+    return next;
+  }
+  function takeNextId(state, key, items) {
+    const id = normalizeNextId(state, key, items);
+    state[key] = id + 1;
+    return id;
+  }
+  function restoreNumericId(state, key, items, preferredId, collision) {
+    const next = normalizeNextId(state, key, items);
+    const preferred = Number(preferredId);
+    if (!collision && Number.isSafeInteger(preferred) && preferred >= 0 && preferred < Number.MAX_SAFE_INTEGER) {
+      state[key] = Math.max(next, preferred + 1);
+      return preferred;
+    }
+    const id = next;
+    state[key] = id + 1;
+    return id;
+  }
   function ensureTrashState(state, nowMs = Date.now()) {
     if (!state.trash || typeof state.trash !== "object") {
       state.trash = { decks: [], cards: [], materials: [] };
@@ -5082,9 +5923,10 @@ ${explainHtml}
         const originDeck = deckMap[card.deck_id];
         removedCards.push({
           ...card,
-          trash_card_id: `tc-${card.id}-${effectiveNowMs}`,
+          trash_card_id: generateUniqueStableId("trash-card", [...removedCards, ...trash.cards], "trash_card_id"),
           deleted_at_ms: effectiveNowMs,
           original_deck_id: card.deck_id,
+          original_deck_uid: originDeck?.uid || "",
           original_deck_title: originDeck?.title || "Baralho Restaurado",
           original_deck_icon: originDeck?.icon || "📚",
           original_deck_color: originDeck?.color || "#6366f1"
@@ -5106,8 +5948,8 @@ ${explainHtml}
     if (idSet.size === 0) return 0;
     const targetDecks = (state.decks || []).filter((d) => idSet.has(d.id));
     if (targetDecks.length === 0) return 0;
-    const bundles = targetDecks.map((deck, idx) => ({
-      trash_id: `td-${deck.id}-${effectiveNowMs}-${idx}`,
+    const bundles = targetDecks.map((deck) => ({
+      trash_id: generateUniqueStableId("trash-deck", trash.decks, "trash_id"),
       deleted_at_ms: effectiveNowMs,
       deck: { ...deck },
       cards: (state.cards || []).filter((c) => c.deck_id === deck.id).map((c) => ({ ...c }))
@@ -5119,6 +5961,8 @@ ${explainHtml}
   }
   function restoreDeckFromTrash(state, trashId, nowMs = Date.now()) {
     const trash = ensureTrashState(state, nowMs);
+    if (!Array.isArray(state.decks)) state.decks = [];
+    if (!Array.isArray(state.cards)) state.cards = [];
     const idx = trash.decks.findIndex((b) => String(b.trash_id) === String(trashId));
     if (idx === -1) return null;
     const [bundle] = trash.decks.splice(idx, 1);
@@ -5132,16 +5976,25 @@ ${explainHtml}
       if (bundle.deck.slug) delete state.purgedTrashLog[`deck:${bundle.deck.slug}`];
       if (bundle.deck.title) delete state.purgedTrashLog[`deck:${bundle.deck.title}`];
     }
-    const existingDeck = (state.decks || []).find((d) => d.title === bundle.deck.title);
+    const restoredDeckUid = bundle.deck.uid || "";
+    const existingDeck = restoredDeckUid ? state.decks.find((d) => d.uid === restoredDeckUid) : null;
     let restoredDeck = existingDeck;
     if (!restoredDeck) {
-      const idCollision = (state.decks || []).some((d) => d.id === bundle.deck.id);
-      const nextDeckId = idCollision ? state.nextDeckId++ : bundle.deck.id;
-      state.nextDeckId = Math.max(Number(state.nextDeckId || 1), Number(nextDeckId) + 1);
+      const idCollision = state.decks.some((d) => d.id === bundle.deck.id);
+      const nextDeckId = restoreNumericId(
+        state,
+        "nextDeckId",
+        state.decks,
+        bundle.deck.id,
+        idCollision
+      );
+      const nextUid = restoredDeckUid || generateUniqueStableId("deck", state.decks, "uid");
+      const nextSlug = bundle.deck.slug && !state.decks.some((d) => d.slug === bundle.deck.slug) ? bundle.deck.slug : generateUniqueStableId("deck", state.decks, "slug");
       restoredDeck = {
         ...bundle.deck,
         id: nextDeckId,
-        uid: bundle.deck.uid || bundle.deck.slug || `deck-${nowMs}-${nextDeckId}`,
+        uid: nextUid,
+        slug: nextSlug,
         updated_at_ms: nowMs
       };
       state.decks.push(restoredDeck);
@@ -5151,9 +6004,16 @@ ${explainHtml}
     const usedCardIds = new Set((state.cards || []).map((c) => c.id));
     let restoredCardsCount = 0;
     for (const rawCard of bundle.cards || []) {
-      const newId = usedCardIds.has(rawCard.id) ? state.nextCardId++ : rawCard.id;
+      if (rawCard.uid && state.cards.some((card) => card.uid === rawCard.uid)) continue;
+      const restoredUid = rawCard.uid || generateUniqueStableId("card", state.cards, "uid");
+      const newId = restoreNumericId(
+        state,
+        "nextCardId",
+        state.cards,
+        rawCard.id,
+        usedCardIds.has(rawCard.id)
+      );
       usedCardIds.add(newId);
-      state.nextCardId = Math.max(Number(state.nextCardId || 1), Number(newId) + 1);
       const cKey = rawCard.uid || `${restoredDeck.title || ""}::${rawCard.front || ""}`;
       state.restoredTrashLog[`card:${cKey}`] = nowMs;
       if (state.purgedTrashLog && typeof state.purgedTrashLog === "object") {
@@ -5162,7 +6022,7 @@ ${explainHtml}
       state.cards.push({
         ...rawCard,
         id: newId,
-        uid: rawCard.uid || `card-${nowMs}-${newId}`,
+        uid: restoredUid,
         deck_id: restoredDeck.id,
         updated_at_ms: nowMs
       });
@@ -5188,13 +6048,22 @@ ${explainHtml}
     if (state.purgedTrashLog && typeof state.purgedTrashLog === "object") {
       delete state.purgedTrashLog[`card:${cardTrashKey}`];
     }
-    let targetDeck = (state.decks || []).find((d) => d.id === trashed.original_deck_id) || (state.decks || []).find((d) => d.title === trashed.original_deck_title);
+    if (!Array.isArray(state.decks)) state.decks = [];
+    if (!Array.isArray(state.cards)) state.cards = [];
+    const originalDeckUid = trashed.original_deck_uid || "";
+    let targetDeck = originalDeckUid ? state.decks.find((d) => d.uid === originalDeckUid) : null;
+    if (!targetDeck && !originalDeckUid) {
+      const byId = state.decks.find((d) => d.id === trashed.original_deck_id);
+      if (byId && String(byId.title || "") === String(trashed.original_deck_title || "")) {
+        targetDeck = byId;
+      }
+    }
     if (!targetDeck) {
-      const newDeckId = state.nextDeckId++;
+      const newDeckId = takeNextId(state, "nextDeckId", state.decks);
       targetDeck = {
         id: newDeckId,
-        uid: `deck-${nowMs}-${newDeckId}`,
-        slug: `restored-${nowMs}`,
+        uid: generateUniqueStableId("deck", state.decks, "uid"),
+        slug: generateUniqueStableId("deck", state.decks, "slug"),
         title: trashed.original_deck_title || "Baralho Restaurado",
         description: "Restaurado da Lixeira",
         category: (trashed.original_deck_title || "Geral").split("::")[0],
@@ -5208,24 +6077,46 @@ ${explainHtml}
       state.decks.push(targetDeck);
     }
     const idCollision = (state.cards || []).some((c) => c.id === trashed.id);
-    const finalCardId = idCollision ? state.nextCardId++ : trashed.id;
-    state.nextCardId = Math.max(Number(state.nextCardId || 1), Number(finalCardId) + 1);
+    const finalCardId = restoreNumericId(
+      state,
+      "nextCardId",
+      state.cards,
+      trashed.id,
+      idCollision
+    );
     const cleanCard = { ...trashed };
     delete cleanCard.trash_card_id;
     delete cleanCard.deleted_at_ms;
     delete cleanCard.original_deck_id;
+    delete cleanCard.original_deck_uid;
     delete cleanCard.original_deck_title;
     delete cleanCard.original_deck_icon;
     delete cleanCard.original_deck_color;
+    const existingRestoredCard = cleanCard.uid ? state.cards.find((card) => card.uid === cleanCard.uid) : null;
+    if (existingRestoredCard) {
+      return { card: existingRestoredCard, deck: targetDeck, alreadyRestored: true };
+    }
     const restored = {
       ...cleanCard,
       id: finalCardId,
-      uid: cleanCard.uid || `card-${nowMs}-${finalCardId}`,
+      uid: cleanCard.uid || generateUniqueStableId("card", state.cards, "uid"),
       deck_id: targetDeck.id,
       updated_at_ms: nowMs
     };
     state.cards.push(restored);
     return { card: restored, deck: targetDeck };
+  }
+  function getMaterialDeleteAction(confirmation = "", item = {}) {
+    const itemId = String(item?.id ?? "");
+    if (!itemId) return { type: "invalid" };
+    if (String(confirmation ?? "") !== itemId) {
+      return { type: "confirm", itemId };
+    }
+    return {
+      type: "delete",
+      itemId,
+      url: `/api/materials/${encodeURIComponent(itemId)}`
+    };
   }
   function moveMaterialsToTrash(state, materialIdsIterable, nowMs = Date.now()) {
     const effectiveNowMs = Math.max(Number(nowMs), Number(state.trashEmptiedAtMs || 0) + 1);
@@ -5238,7 +6129,11 @@ ${explainHtml}
       if (idSet.has(mat.id)) {
         removed.push({
           ...mat,
-          trash_material_id: `tm-${mat.id}-${effectiveNowMs}`,
+          trash_material_id: generateUniqueStableId(
+            "trash-material",
+            [...removed, ...trash.materials],
+            "trash_material_id"
+          ),
           deleted_at_ms: effectiveNowMs
         });
       } else {
@@ -5250,6 +6145,27 @@ ${explainHtml}
       trash.materials = [...removed, ...trash.materials].slice(0, 150);
     }
     return removed.length;
+  }
+  function restoreMaterialFolderHierarchy(state, rawFolder, nowMs) {
+    const folder = normalizeMaterialFolderPath(rawFolder || "");
+    if (!folder) return;
+    if (!Array.isArray(state.materialFolders)) state.materialFolders = [];
+    if (!state.materialFolderCreatedAt || typeof state.materialFolderCreatedAt !== "object") {
+      state.materialFolderCreatedAt = {};
+    }
+    if (!state.deletedMaterialFolders || typeof state.deletedMaterialFolders !== "object") {
+      state.deletedMaterialFolders = {};
+    }
+    let current = "";
+    for (const part of folder.split("::")) {
+      current = current ? `${current}::${part}` : part;
+      state.materialFolderCreatedAt[current] = Math.max(
+        Number(state.materialFolderCreatedAt[current] || 0),
+        nowMs
+      );
+      delete state.deletedMaterialFolders[current];
+      if (!state.materialFolders.includes(current)) state.materialFolders.push(current);
+    }
   }
   function restoreMaterialFromTrash(state, trashMaterialKey, nowMs = Date.now()) {
     const trash = ensureTrashState(state, nowMs);
@@ -5268,20 +6184,23 @@ ${explainHtml}
     }
     if (!Array.isArray(state.materials)) state.materials = [];
     const idCollision = state.materials.some((m) => m.id === trashed.id);
-    state.nextMaterialId = Math.max(
-      Number(state.nextMaterialId || 1),
-      ...state.materials.map((m) => Number(m.id || 0) + 1),
-      1
+    const finalId = restoreNumericId(
+      state,
+      "nextMaterialId",
+      state.materials,
+      trashed.id,
+      idCollision
     );
-    const finalId = idCollision ? state.nextMaterialId++ : trashed.id;
-    state.nextMaterialId = Math.max(Number(state.nextMaterialId || 1), Number(finalId) + 1);
     const clean = { ...trashed };
     delete clean.trash_material_id;
     delete clean.deleted_at_ms;
+    restoreMaterialFolderHierarchy(state, clean.folder, nowMs);
+    const existingMaterial = clean.uid ? state.materials.find((material) => material.uid === clean.uid) : null;
+    if (existingMaterial) return { material: existingMaterial, alreadyRestored: true };
     const restored = {
       ...clean,
       id: finalId,
-      uid: clean.uid || `mat-${nowMs}-${finalId}`,
+      uid: clean.uid || generateUniqueStableId("mat", state.materials, "uid"),
       updated_at_ms: nowMs
     };
     state.materials.push(restored);
@@ -5302,6 +6221,7 @@ ${explainHtml}
   registerOnAG({
     ensureTrashState,
     getTrashSummary,
+    getMaterialDeleteAction,
     moveCardsToTrash,
     moveDecksToTrash,
     moveMaterialsToTrash,
@@ -5317,9 +6237,17 @@ ${explainHtml}
     return Boolean(vac && vac.active && Number(vac.untilMs || 0) > nowMs);
   }
   function pauseStudyQueue(state, days = 3, nowMs = Date.now()) {
-    const safeDays = Math.min(30, Math.max(1, Math.round(Number(days || 3))));
+    const numericDays = Number(days);
+    if (!Number.isFinite(numericDays) || !Number.isInteger(numericDays) || numericDays < 1 || numericDays > 30) {
+      throw new RangeError("A pausa de férias deve ter uma quantidade inteira de 1 a 30 dias.");
+    }
+    if (typeof nowMs !== "number" || !Number.isFinite(nowMs)) {
+      throw new RangeError("Timestamp de férias inválido.");
+    }
+    const safeDays = numericDays;
     const base = new Date(nowMs);
     const untilDate = new Date(base.getFullYear(), base.getMonth(), base.getDate() + safeDays, 8, 0, 0, 0);
+    if (!Number.isFinite(untilDate.getTime())) throw new RangeError("Prazo de férias fora do intervalo suportado.");
     state.vacation = {
       active: true,
       days: safeDays,
@@ -5332,13 +6260,21 @@ ${explainHtml}
     return state.vacation;
   }
   function resumeStudyQueue(state, nowMs = Date.now()) {
+    if (typeof nowMs !== "number" || !Number.isFinite(nowMs)) {
+      throw new RangeError("Timestamp de retomada inválido.");
+    }
     const vac = state?.vacation;
     if (!vac || !vac.active) {
       return { resumed: false, shiftedCards: 0, shiftedDays: 0 };
     }
-    const effectiveEndMs = Math.min(nowMs, Number(vac.untilMs || nowMs));
-    const rawPausedMs = Math.max(0, effectiveEndMs - Number(vac.startedAtMs || nowMs));
-    const startedDay = getLocalDateKey(Number(vac.startedAtMs || nowMs));
+    const startedAtMs = vac.startedAtMs ? Number(vac.startedAtMs) : nowMs;
+    const untilMs = vac.untilMs ? Number(vac.untilMs) : nowMs;
+    if (!Number.isFinite(startedAtMs) || !Number.isFinite(untilMs)) {
+      throw new RangeError("Datas do modo Férias inválidas.");
+    }
+    const effectiveEndMs = Math.min(nowMs, untilMs);
+    const rawPausedMs = Math.max(0, effectiveEndMs - startedAtMs);
+    const startedDay = getLocalDateKey(startedAtMs);
     const currentDay = getLocalDateKey(nowMs);
     const crossedMidnight = startedDay !== currentDay;
     const shiftMs = crossedMidnight ? Math.max(DAY_MS4, rawPausedMs) : rawPausedMs;
@@ -6878,6 +7814,7 @@ if (window.Farolingo) {
           is_mental_speed: Boolean(
             c.is_mental_speed || c.mental_answer || Array.isArray(c.mental_steps) && c.mental_steps.length > 0
           ),
+          has_mental_content: isMentalSpeedCandidate(c),
           is_weak: Boolean(
             c.lapses >= 1 || c.leeched || Number(c.difficulty || 0) >= 7 || weakSet.has(c.id)
           ),
@@ -6996,19 +7933,28 @@ if (window.Farolingo) {
   addRoute(
     ({ pathname, method }) => pathname === "/api/profile" && method === "POST",
     async ({ body, nowMs, state }) => {
-      const nextDailyMinutes = Math.max(
-        5,
-        Math.min(180, Number(body.daily_minutes || state.profile.daily_minutes || 10))
-      );
-      const nextDailyCardLimit = body.daily_card_limit !== void 0 ? Number(body.daily_card_limit) >= 10 ? Math.min(300, Math.round(Number(body.daily_card_limit))) : 0 : state.profile.daily_card_limit || 0;
+      const requestedMinutes = Number(body.daily_minutes ?? state.profile.daily_minutes ?? 10);
+      const nextDailyMinutes = Number.isFinite(requestedMinutes) ? Math.max(5, Math.min(180, Math.round(requestedMinutes))) : 10;
+      const requestedCardLimit = Number(body.daily_card_limit);
+      const nextDailyCardLimit = body.daily_card_limit !== void 0 ? Number.isFinite(requestedCardLimit) && requestedCardLimit >= 10 ? Math.min(300, Math.round(requestedCardLimit)) : 0 : state.profile.daily_card_limit || 0;
       const incomingName = typeof body.name === "string" ? body.name.trim() : "";
       const existingRealName = state.profile.name && state.profile.name !== "Estudante" ? state.profile.name : "";
       const resolvedName = incomingName && incomingName !== "Estudante" ? incomingName : existingRealName || incomingName || "Estudante";
       const incomingGoal = typeof body.study_goal === "string" ? body.study_goal.trim() : "";
       const resolvedGoal = incomingGoal || state.profile.study_goal || "Aprender com clareza e constância";
+      const profilePatch = {};
+      for (const key of [
+        "auto_grade_enabled",
+        "auto_pace_workload",
+        "cognitive_progression",
+        "bury_siblings",
+        "relaxed_mode"
+      ]) {
+        if (body[key] !== void 0) profilePatch[key] = Boolean(body[key]);
+      }
       state.profile = {
         ...state.profile,
-        ...body,
+        ...profilePatch,
         name: resolvedName,
         study_goal: resolvedGoal,
         daily_minutes: nextDailyMinutes,
@@ -8173,7 +9119,10 @@ if (window.Farolingo) {
       const orderMode = url.searchParams.get("order") || (blindExam ? "random" : "fsrs");
       const mode = url.searchParams.get("mode") || (quickMinutes || freeReview ? "flashcard" : "guided");
       const isInfinite = url.searchParams.get("infinite") === "1";
-      const explicitLimit = url.searchParams.get("limit") ? Math.min(5e3, Math.max(1, Number(url.searchParams.get("limit")))) : quickMinutes ? Math.max(5, Math.round(quickMinutes * 2.4)) : null;
+      const rawLimit = url.searchParams.get("limit");
+      const parsedLimit = rawLimit === null ? null : Number(rawLimit);
+      const normalizedLimit = parsedLimit !== null && Number.isFinite(parsedLimit) ? Math.max(1, Math.floor(parsedLimit)) : null;
+      const explicitLimit = normalizedLimit !== null ? mode === "mental_speed" && Number.isSafeInteger(normalizedLimit) ? normalizedLimit : Math.min(5e3, normalizedLimit) : quickMinutes ? Math.max(5, Math.round(quickMinutes * 2.4)) : null;
       const isDeckScoped = Boolean(deckId || deckIdsParam.length > 0 || folderPrefix);
       const autoPaceEnabled = state.profile?.auto_pace_workload === void 0 ? true : Boolean(state.profile.auto_pace_workload);
       const dailyBudget = getDailyCardBudget(state.profile);
@@ -8361,7 +9310,7 @@ if (window.Farolingo) {
         };
       });
       if (mode === "mental_speed") {
-        const allMentalCandidates = hydrated.filter((c) => c.card_type !== "html_interactive" && (c.front || c.title)).map((c) => {
+        const allMentalCandidates = hydrated.filter(isMentalSpeedCandidate).map((c) => {
           const sameDeck = (thesesByDeckId.get(c.deck_id) || []).filter((item) => item.id !== c.id && (!c.note_id || item.noteId !== c.note_id)).map((item) => item.text);
           return {
             ...c,
@@ -8376,6 +9325,7 @@ if (window.Farolingo) {
           infinite: isInfinite,
           targetCount: isInfinite ? null : explicitLimit || 25,
           order: orderMode,
+          conceptCount: allMentalCandidates.length,
           mentalCards: allMentalCandidates,
           steps: allMentalCandidates.length > 0 ? [{ stepId: `mental-speed-${nowMs}`, stepType: "mental_speed" }] : []
         });
@@ -8615,6 +9565,7 @@ if (window.Farolingo) {
       const singleDeckTitle = deckId && deckTitleMap[deckId] ? String(deckTitleMap[deckId]).split("::").pop().trim() : "";
       const sessionTitle = freeReview ? `Revisão livre${singleDeckTitle ? ` · ${singleDeckTitle}` : folderPrefix ? ` · ${folderPrefix.split("::").join(" › ")}` : ""}` : quickMinutes ? `Sessão rápida (${quickMinutes} min)` : weakOnly ? "Caderno de pontos fracos" : blindExam && folderPrefix ? `Simulado misturado · ${folderPrefix.split("::").join(" › ")}` : folderPrefix ? folderPrefix.split("::").join(" › ") : singleDeckTitle || "Sessão de estudo";
       return jsonResponse({
+        sessionId: generateStableId("session"),
         deckTitle: sessionTitle,
         blindExam,
         weakOnly,
@@ -8626,6 +9577,31 @@ if (window.Farolingo) {
   );
 
   // js/api/routes/03-review.js
+  function rememberReviewSnapshot(state, key, cardId, snapshot) {
+    if (!key) return;
+    if (!state.reviewSnapshots || typeof state.reviewSnapshots !== "object") {
+      state.reviewSnapshots = {};
+    }
+    state.reviewSnapshots[String(key)] = { cardId: Number(cardId), snapshot };
+    const keys = Object.keys(state.reviewSnapshots);
+    if (keys.length > 200) delete state.reviewSnapshots[keys[0]];
+  }
+  function validManualRating(value) {
+    if (value === null || value === void 0 || value === "") return true;
+    const rating = Number(value);
+    return Number.isInteger(rating) && rating >= 1 && rating <= 4;
+  }
+  function nextRevlogEntryId(state) {
+    const used = new Set(
+      (state.revlog || []).map((entry) => Number(entry?.id)).filter((id) => Number.isSafeInteger(id) && id >= 0)
+    );
+    const persistedNext = Number(state.nextRevlogId || 0);
+    let candidate = Math.max(Number.isSafeInteger(persistedNext) ? persistedNext : 0, 1);
+    for (const id of used) candidate = Math.max(candidate, id + 1);
+    while (used.has(candidate)) candidate += 1;
+    state.nextRevlogId = candidate + 1;
+    return candidate;
+  }
   addRoute(
     ({ pathname, method }) => pathname.startsWith("/api/cards/") && pathname.endsWith("/taught") && method === "POST",
     async ({ pathname, body, nowMs, state }) => {
@@ -8634,10 +9610,20 @@ if (window.Farolingo) {
       }
       const id = Number(pathname.split("/")[3]);
       const target = state.cards.find((c) => c.id === id);
-      if (target) {
-        target.taught = true;
-        target.fsrs_updated_at_ms = nowMs;
+      if (!target) return jsonResponse({ error: "Cartão não encontrado." }, 404);
+      if (state.profile?.auto_grade_enabled === false) {
+        return jsonResponse({ error: "Avaliação automática desativada; rating manual é obrigatório." }, 400);
       }
+      if (!state.taughtReceipts || typeof state.taughtReceipts !== "object") {
+        state.taughtReceipts = {};
+      }
+      const receiptKey = String(target.uid || target.id);
+      if (target.taught || state.taughtReceipts[receiptKey]) {
+        return jsonResponse({ ok: true, xpEarned: 0, alreadyTaught: true });
+      }
+      target.taught = true;
+      target.fsrs_updated_at_ms = nowMs;
+      state.taughtReceipts[receiptKey] = nowMs;
       const nextProf = recordStudyOnProfile(state.profile, 4, nowMs);
       Object.assign(state.profile, nextProf, { updated_at_ms: nowMs });
       await saveStateAsync(state);
@@ -8649,6 +9635,15 @@ if (window.Farolingo) {
     async ({ body, nowMs, state }) => {
       const card = state.cards.find((c) => c.id === Number(body.cardId));
       if (!card) return jsonResponse({ error: "Não encontrado" }, 404);
+      if (!validManualRating(body.manualRating)) {
+        return jsonResponse({ error: "Rating deve ser um número inteiro entre 1 e 4." }, 400);
+      }
+      if (!state.reviewReceipts || typeof state.reviewReceipts !== "object") {
+        state.reviewReceipts = {};
+      }
+      if (!body.freeReview && state.profile?.auto_grade_enabled === false && !body.manualRating) {
+        return jsonResponse({ error: "Avaliação automática desativada; rating manual é obrigatório." }, 400);
+      }
       const isMathOrCalc = /[$\\^_=]|<br\s*\/?>\s*1\)/i.test(
         `${card.front || ""} ${card.back || ""}`
       );
@@ -8662,6 +9657,14 @@ if (window.Farolingo) {
       });
       if (body.manualRating && Number(autoEval.rating) !== Number(body.manualRating)) {
         autoEval.autoCalibratedFrom = Number(body.manualRating);
+      }
+      const requestKey = typeof body.reviewId === "string" ? body.reviewId.slice(0, 180) : "";
+      if (requestKey && state.reviewReceipts?.[requestKey]?.response) {
+        const receipt = state.reviewReceipts[requestKey];
+        if (Number(receipt.cardId) !== card.id) {
+          return jsonResponse({ error: "reviewId já foi usado para outro cartão." }, 409);
+        }
+        return jsonResponse(receipt.response);
       }
       const deckObjForRetention = state.decks.find((x) => x.id === card.deck_id);
       const desiredRetention = deckObjForRetention?.exam_mode ? 0.95 : 0.9;
@@ -8682,12 +9685,7 @@ if (window.Farolingo) {
         });
       }
       const deckObj = state.decks.find((x) => x.id === card.deck_id);
-      const prevProfileState = {
-        xp_total: state.profile.xp_total,
-        xp_today: state.profile.xp_today,
-        streak_days: state.profile.streak_days,
-        last_study_date: state.profile.last_study_date
-      };
+      const previousProfile = { ...state.profile };
       const prevDeckCrowns = deckObj ? Number(deckObj.crowns || 0) : 0;
       const prevCardState = {
         taught: card.taught,
@@ -8717,7 +9715,27 @@ if (window.Farolingo) {
           }
           return -1;
         })();
+        const consolidationKey = String(
+          body.visitId || (recentRevIdx >= 0 ? `card:${card.id}:rev:${state.revlog[recentRevIdx].rev_uid || state.revlog[recentRevIdx].id}` : `card:${card.id}:visit:${body.visitId || "unknown"}`)
+        );
+        if (!state.consolidationReceipts || typeof state.consolidationReceipts !== "object") {
+          state.consolidationReceipts = {};
+        }
+        if (state.consolidationReceipts[consolidationKey]?.response) {
+          const receipt = state.consolidationReceipts[consolidationKey];
+          if (Number(receipt.cardId) !== card.id) {
+            return jsonResponse({ error: "visitId já foi usado para outro cartão." }, 409);
+          }
+          return jsonResponse(receipt.response);
+        }
         const prevRevlogSnapshot = recentRevIdx >= 0 ? { ...state.revlog[recentRevIdx], index: recentRevIdx } : null;
+        const previousRevlog = recentRevIdx >= 0 ? {
+          id: state.revlog[recentRevIdx].id,
+          rating: state.revlog[recentRevIdx].rating,
+          correct: state.revlog[recentRevIdx].correct,
+          xp_earned: state.revlog[recentRevIdx].xp_earned,
+          response_time_ms: state.revlog[recentRevIdx].response_time_ms
+        } : null;
         let sched2;
         let xpDelta = 0;
         if (body.correct !== false) {
@@ -8774,24 +9792,42 @@ if (window.Farolingo) {
         }
         const nextProf2 = recordStudyOnProfile(state.profile, xpDelta, nowMs);
         Object.assign(state.profile, nextProf2, { updated_at_ms: nowMs });
-        await saveStateAsync(state);
-        return jsonResponse({
+        const consolidationSnapshot = {
+          ...prevCardState,
+          cardId: card.id,
+          consolidationOnly: true,
+          consolidationKey,
+          xpAwarded: xpDelta,
+          revlogId: null,
+          revUid: void 0,
+          prevRevlogSnapshot,
+          previousRevlog,
+          previousProfile,
+          previousDeckCrowns: prevDeckCrowns,
+          autoBuriedSiblingIds: []
+        };
+        rememberReviewSnapshot(state, consolidationKey, card.id, consolidationSnapshot);
+        const responseBody2 = {
           ok: true,
           evaluation: { ...autoEval, xpAwarded: xpDelta },
           scheduled: sched2,
           card: hydrateLocalCard(card, nowMs, desiredRetention),
           buriedSiblingsCount: 0,
-          prevSnapshot: {
-            ...prevCardState,
-            consolidationOnly: true,
-            xpAwarded: xpDelta,
-            revlogId: null,
-            prevRevlogSnapshot,
-            prevProfileState,
-            prevDeckCrowns,
-            autoBuriedSiblingIds: []
-          }
-        });
+          prevSnapshot: consolidationSnapshot
+        };
+        state.consolidationReceipts[consolidationKey] = {
+          response: responseBody2,
+          cardId: card.id
+        };
+        if (requestKey) {
+          state.reviewReceipts[requestKey] = {
+            response: responseBody2,
+            snapshotKey: consolidationKey,
+            cardId: card.id
+          };
+        }
+        await saveStateAsync(state);
+        return jsonResponse(responseBody2);
       }
       const sched = scheduleCard(
         card,
@@ -8818,8 +9854,8 @@ if (window.Farolingo) {
       });
       const nextProf = recordStudyOnProfile(state.profile, autoEval.xpAwarded, nowMs);
       Object.assign(state.profile, nextProf, { updated_at_ms: nowMs });
-      const revEntryId = nowMs + Math.floor(Math.random() * 1e3);
-      const revUid = `rev-${card.uid || card.id}-${nowMs}-${Math.random().toString(36).slice(2, 8)}`;
+      const revEntryId = nextRevlogEntryId(state);
+      const revUid = generateUniqueStableId("rev", state.revlog, "rev_uid");
       state.revlog.push({
         id: revEntryId,
         rev_uid: revUid,
@@ -8844,47 +9880,90 @@ if (window.Farolingo) {
         ).map((c) => c.id);
         buryNoteSiblingsToday(state.cards, card, nowMs);
       }
-      await saveStateAsync(state);
-      return jsonResponse({
+      const reviewSnapshot = {
+        ...prevCardState,
+        cardId: card.id,
+        xpAwarded: autoEval.xpAwarded,
+        revlogId: revEntryId,
+        revUid,
+        reviewedAtMs: nowMs,
+        previousProfile,
+        previousDeckCrowns: prevDeckCrowns,
+        autoBuriedSiblingIds
+      };
+      rememberReviewSnapshot(state, revUid, card.id, reviewSnapshot);
+      const responseBody = {
         ok: true,
         evaluation: autoEval,
         scheduled: sched,
         card: hydrateLocalCard(card, nowMs, desiredRetention),
         buriedSiblingsCount: autoBuriedSiblingIds.length,
-        prevSnapshot: {
-          ...prevCardState,
-          cardId: card.id,
-          xpAwarded: autoEval.xpAwarded,
-          revlogId: revEntryId,
-          revUid,
-          reviewedAtMs: nowMs,
-          prevProfileState,
-          prevDeckCrowns,
-          autoBuriedSiblingIds
-        }
-      });
+        prevSnapshot: reviewSnapshot
+      };
+      if (requestKey) {
+        state.reviewReceipts[requestKey] = {
+          response: responseBody,
+          snapshotKey: revUid,
+          cardId: card.id
+        };
+      }
+      await saveStateAsync(state);
+      return jsonResponse(responseBody);
     }
   );
   addRoute(
     ({ pathname, method }) => pathname === "/api/review/undo" && method === "POST",
     async ({ body, nowMs, state }) => {
       const card = state.cards.find((c) => c.id === Number(body.cardId));
-      const snap = body.prevSnapshot;
-      if (!card || !snap || typeof snap !== "object") {
-        return jsonResponse({ error: "Dados insuficientes para desfazer." }, 400);
+      const clientSnapshot = body.prevSnapshot;
+      const requestedKey = String(
+        body.reviewUid || clientSnapshot?.revUid || clientSnapshot?.consolidationKey || ""
+      );
+      const requestedUndoGuardKey = requestedKey || (clientSnapshot?.revlogId ? `revid:${clientSnapshot.revlogId}` : "");
+      if (requestedUndoGuardKey && state.deletedRevlogSigs?.[`undo_done:${requestedUndoGuardKey}`]) {
+        return jsonResponse({ error: "Esta resposta já foi desfeita." }, 409);
       }
-      if (snap.cardId !== void 0 && Number(snap.cardId) !== card.id) {
+      const serverReceipt = requestedKey ? state.reviewSnapshots?.[requestedKey] : null;
+      if (!card || !clientSnapshot || !serverReceipt?.snapshot) {
+        return jsonResponse({ error: "Snapshot de desfazer não encontrado ou inválido." }, 400);
+      }
+      if (Number(serverReceipt.cardId) !== card.id) {
         return jsonResponse({ error: "Snapshot não corresponde ao cartão informado." }, 400);
+      }
+      const snap = serverReceipt.snapshot;
+      const previousProfile = snap.previousProfile;
+      if (!previousProfile || typeof previousProfile !== "object" || Array.isArray(previousProfile)) {
+        return jsonResponse({ error: "Snapshot não contém o perfil anterior válido." }, 400);
+      }
+      const allowedProfileFields = [
+        "xp_total",
+        "xp_today",
+        "xp_week",
+        "xp_month",
+        "streak_days",
+        "study_minutes_today",
+        "cards_reviewed_today",
+        "consecutive_days",
+        "best_streak"
+      ];
+      const restoredProfile = {};
+      for (const key of allowedProfileFields) {
+        if (previousProfile[key] === void 0) continue;
+        const value = Number(previousProfile[key]);
+        if (Number.isFinite(value)) restoredProfile[key] = Math.max(0, value);
+      }
+      if (previousProfile.last_study_date !== void 0) {
+        const date = previousProfile.last_study_date;
+        if (date === "" || typeof date === "string" && /^\d{4}-\d{2}-\d{2}$/.test(date)) {
+          restoredProfile.last_study_date = date;
+        }
       }
       if (!state.deletedRevlogSigs || typeof state.deletedRevlogSigs !== "object") {
         state.deletedRevlogSigs = {};
       }
-      const undoGuardKey = snap.revUid || (snap.revlogId ? `revid:${snap.revlogId}` : `consol:${card.id}:${snap.prevRevlogSnapshot?.id || ""}`);
+      const undoGuardKey = requestedKey || snap.revUid || (snap.revlogId ? `revid:${snap.revlogId}` : "");
       if (undoGuardKey && state.deletedRevlogSigs[`undo_done:${undoGuardKey}`]) {
         return jsonResponse({ error: "Esta resposta já foi desfeita." }, 409);
-      }
-      if (undoGuardKey) {
-        state.deletedRevlogSigs[`undo_done:${undoGuardKey}`] = nowMs;
       }
       const deckObj = state.decks.find((x) => x.id === card.deck_id);
       const desiredRetention = deckObj?.exam_mode ? 0.95 : 0.9;
@@ -8903,13 +9982,12 @@ if (window.Farolingo) {
         lapses: snap.lapses ?? 0,
         leeched: snap.leeched ?? 0
       });
-      if (snap.prevRevlogSnapshot && typeof snap.prevRevlogSnapshot === "object") {
-        const targetRev = state.revlog.find((r) => r.id === snap.prevRevlogSnapshot.id);
+      if (snap.previousRevlog && typeof snap.previousRevlog === "object") {
+        const targetRev = state.revlog.find((r) => r.id === snap.previousRevlog.id);
         if (targetRev) {
-          targetRev.rating = snap.prevRevlogSnapshot.rating;
-          targetRev.correct = snap.prevRevlogSnapshot.correct;
-          targetRev.xp_earned = snap.prevRevlogSnapshot.xp_earned;
-          targetRev.response_time_ms = snap.prevRevlogSnapshot.response_time_ms;
+          for (const key of ["rating", "correct", "xp_earned", "response_time_ms"]) {
+            if (snap.previousRevlog[key] !== void 0) targetRev[key] = snap.previousRevlog[key];
+          }
         }
       }
       if (snap.revlogId) {
@@ -8921,7 +9999,9 @@ if (window.Farolingo) {
         if (snap.revUid) {
           state.deletedRevlogSigs[snap.revUid] = nowMs;
         }
-        state.revlog = state.revlog.filter((r) => r.id !== snap.revlogId && (!snap.revUid || r.rev_uid !== snap.revUid));
+        state.revlog = state.revlog.filter(
+          (r) => r.id !== snap.revlogId && (!snap.revUid || r.rev_uid !== snap.revUid)
+        );
       }
       if (Array.isArray(snap.autoBuriedSiblingIds) && snap.autoBuriedSiblingIds.length > 0) {
         const siblingSet = new Set(snap.autoBuriedSiblingIds.map(Number));
@@ -8932,64 +10012,26 @@ if (window.Farolingo) {
           }
         }
       }
-      if (snap.prevProfileState && typeof snap.prevProfileState === "object") {
-        state.profile.xp_total = Math.max(0, Number(snap.prevProfileState.xp_total ?? state.profile.xp_total ?? 0));
-        state.profile.xp_today = Math.max(0, Number(snap.prevProfileState.xp_today ?? state.profile.xp_today ?? 0));
-        state.profile.streak_days = Math.max(
-          0,
-          Number(snap.prevProfileState.streak_days ?? state.profile.streak_days ?? 0)
-        );
-        if (snap.prevProfileState.last_study_date !== void 0) {
-          state.profile.last_study_date = snap.prevProfileState.last_study_date;
-        }
-        state.profile.updated_at_ms = nowMs;
-        state.profile.xp_undo_at_ms = nowMs;
-      } else {
-        const xpDelta = Math.max(0, Number(snap.xpAwarded || 0));
-        if (xpDelta > 0) {
-          state.profile.xp_total = Math.max(0, (state.profile.xp_total || 0) - xpDelta);
-          state.profile.xp_today = Math.max(0, (state.profile.xp_today || 0) - xpDelta);
-          state.profile.updated_at_ms = nowMs;
-          state.profile.xp_undo_at_ms = nowMs;
+      Object.assign(state.profile, restoredProfile, {
+        updated_at_ms: nowMs,
+        xp_undo_at_ms: nowMs
+      });
+      if (deckObj) {
+        const previousCrowns = Number(snap.previousDeckCrowns);
+        if (Number.isFinite(previousCrowns)) deckObj.crowns = Math.max(0, previousCrowns);
+      }
+      if (undoGuardKey) {
+        state.deletedRevlogSigs[`undo_done:${undoGuardKey}`] = nowMs;
+      }
+      delete state.reviewSnapshots[requestedKey];
+      if (state.reviewReceipts) {
+        for (const [key, receipt] of Object.entries(state.reviewReceipts)) {
+          if (receipt?.snapshotKey === requestedKey) delete state.reviewReceipts[key];
         }
       }
-      if (deckObj && snap.prevDeckCrowns !== void 0) {
-        deckObj.crowns = Math.max(0, Number(snap.prevDeckCrowns || 0));
-      }
+      if (state.consolidationReceipts) delete state.consolidationReceipts[requestedKey];
       await saveStateAsync(state);
       return jsonResponse({ ok: true, card: hydrateLocalCard(card, nowMs, desiredRetention) });
-    }
-  );
-  addRoute(
-    ({ pathname, method }) => pathname === "/api/bonus-xp" && method === "POST",
-    async ({ body, nowMs, state }) => {
-      const rawXp = Number(body?.xp ?? 20);
-      if (!Number.isFinite(rawXp) || rawXp <= 0) {
-        return jsonResponse({ error: "Valor de bônus XP inválido." }, 400);
-      }
-      const xp = Math.max(1, Math.min(50, Math.round(rawXp)));
-      const sessionKey = String(body?.sessionKey || "").trim();
-      if (sessionKey) {
-        if (!Array.isArray(state.profile.claimedBonusSessions)) {
-          state.profile.claimedBonusSessions = [];
-        }
-        if (state.profile.claimedBonusSessions.includes(sessionKey)) {
-          return jsonResponse({
-            ok: true,
-            alreadyClaimed: true,
-            xpAdded: 0,
-            streakDays: state.profile.streak_days || 0
-          });
-        }
-        state.profile.claimedBonusSessions = [
-          ...state.profile.claimedBonusSessions.slice(-39),
-          sessionKey
-        ];
-      }
-      const nextProf = recordStudyOnProfile(state.profile, xp, nowMs);
-      Object.assign(state.profile, nextProf, { hearts: 5, updated_at_ms: nowMs });
-      await saveStateAsync(state);
-      return jsonResponse({ ok: true, xpAdded: xp, streakDays: nextProf.streak_days });
     }
   );
 
@@ -9649,10 +10691,8 @@ if (window.Farolingo) {
     const cleanChild = normalizeHierarchyPath(childPath);
     if (!cleanParent) return cleanChild;
     if (!cleanChild) return cleanParent;
-    const lowerParent = cleanParent.toLowerCase();
-    const lowerChild = cleanChild.toLowerCase();
-    if (lowerChild === lowerParent) return cleanChild;
-    if (lowerChild.startsWith(`${lowerParent}::`)) return cleanChild;
+    if (cleanChild === cleanParent) return cleanChild;
+    if (cleanChild.startsWith(`${cleanParent}::`)) return cleanChild;
     return `${cleanParent}::${cleanChild}`;
   }
   function looksLikeCardItem(item) {
@@ -9721,15 +10761,49 @@ if (window.Farolingo) {
       })
     );
     if (!pack || !Array.isArray(pack.cards)) return [];
+    const preservedFields = [
+      "uid",
+      "cardUid",
+      "card_uid",
+      "note_id",
+      "deck_id",
+      "deckUid",
+      "deck_uid",
+      "legacyDeckId",
+      "sourceDeckId",
+      "state",
+      "stability",
+      "difficulty",
+      "ease_factor",
+      "interval_days",
+      "due_ms",
+      "scheduled_new_ms",
+      "last_review_ms",
+      "fsrs_updated_at_ms",
+      "reps",
+      "lapses",
+      "leeched",
+      "taught",
+      "suspended",
+      "buried_until_day",
+      "flag",
+      "card_ord",
+      "cloze_ord",
+      "is_reversed_sibling",
+      "created_at_ms",
+      "updated_at_ms"
+    ];
     return pack.cards.map((normCard, idx) => {
-      const src = coerced[idx];
-      if (src && !src._hadExplicitExplanation) {
-        return {
-          ...normCard,
-          explanation: ""
-        };
+      const src = pack.cards.length === coerced.length ? coerced[idx] : null;
+      const preserved = {};
+      if (src) {
+        for (const key of preservedFields) {
+          if (src[key] !== void 0) preserved[key] = src[key];
+        }
       }
-      return normCard;
+      const normalized = { ...normCard, ...preserved };
+      if (src && !src._hadExplicitExplanation) normalized.explanation = "";
+      return normalized;
     });
   }
   function resolveNodeOwnPath(node = {}) {
@@ -9758,7 +10832,7 @@ if (window.Farolingo) {
     const fallbackPath = !rawName && typeof node.path === "string" ? normalizeHierarchyPath(node.path, { allowSlashSplit: true }) : "";
     return joinDeckHierarchyPaths(folderPart, rawName || fallbackPath);
   }
-  function parseHierarchicalDecksJson(rawInput, { rootPrefix = "", fallbackDeckTitle = "Baralho Importado" } = {}) {
+  function parseHierarchicalDecksJson(rawInput, { rootPrefix = "", fallbackDeckTitle = "Baralho Importado", validateReferences = false } = {}) {
     let parsed = rawInput;
     if (typeof rawInput === "string") {
       const trimmed = rawInput.trim();
@@ -9794,13 +10868,41 @@ if (window.Farolingo) {
     }
     const cleanRootPrefix = normalizeHierarchyPath(rootPrefix, { allowSlashSplit: true });
     const deckBucketByPath = /* @__PURE__ */ new Map();
+    const caseInsensitivePaths = /* @__PURE__ */ new Map();
+    const deckIdentityPaths = /* @__PURE__ */ new Map();
+    const warnings = [];
+    const referenceErrors = [];
+    const addReferenceError = (message) => {
+      if (!referenceErrors.includes(message)) referenceErrors.push(message);
+    };
     function ensureDeckBucket(rawFullPath, meta = {}) {
       const finalPath = joinDeckHierarchyPaths(cleanRootPrefix, rawFullPath) || joinDeckHierarchyPaths(cleanRootPrefix, fallbackDeckTitle) || "Baralho Importado";
-      const key = finalPath.toLowerCase();
+      const importedUid = String(meta.uid || meta.deckUid || meta.deck_uid || "").trim();
+      const legacyDeckId = String(meta.legacyDeckId || meta.sourceDeckId || "").trim();
+      const identity = importedUid ? `uid:${importedUid}` : legacyDeckId ? `legacy:${legacyDeckId}` : "";
+      const key = identity ? `${identity}::path:${finalPath}` : `path:${finalPath}`;
+      if (identity) {
+        const paths = deckIdentityPaths.get(identity) || /* @__PURE__ */ new Set();
+        paths.add(finalPath);
+        deckIdentityPaths.set(identity, paths);
+        if (paths.size > 1) {
+          addReferenceError(`Identidade ${identity} aparece em caminhos conflitantes.`);
+        }
+      }
+      const foldedKey = finalPath.toLocaleLowerCase("pt-BR");
+      const previousPath = caseInsensitivePaths.get(foldedKey);
+      if (previousPath && previousPath !== finalPath) {
+        const warning = `Caminhos ${previousPath} e ${finalPath} diferem apenas por capitalização; ambos foram preservados.`;
+        if (!warnings.includes(warning)) warnings.push(warning);
+      } else {
+        caseInsensitivePaths.set(foldedKey, finalPath);
+      }
       if (!deckBucketByPath.has(key)) {
         const segments = finalPath.split("::");
         deckBucketByPath.set(key, {
           path: finalPath,
+          ...importedUid ? { uid: importedUid } : {},
+          ...legacyDeckId ? { legacyDeckId } : {},
           leafName: segments[segments.length - 1] || finalPath,
           folderSegments: segments.slice(0, -1),
           description: String(meta.description || meta.desc || "").trim(),
@@ -9862,8 +10964,12 @@ if (window.Farolingo) {
       ].filter(Array.isArray);
       const hasChildNodes = childCollections.some((arr) => arr.length > 0);
       const nestedMeta = node.deck && typeof node.deck === "object" && !Array.isArray(node.deck) ? node.deck : {};
+      const nodeUid = node.uid || node.deckUid || node.deck_uid || nestedMeta.uid || nestedMeta.deckUid || "";
+      const nodeLegacyDeckId = node.legacyDeckId || node.sourceDeckId || nestedMeta.legacyDeckId || "";
       if (directCards.length > 0) {
         const bucket = ensureDeckBucket(currentPath || fallbackDeckTitle, {
+          uid: nodeUid,
+          legacyDeckId: nodeLegacyDeckId,
           description: node.description || node.desc || nestedMeta.description,
           icon: node.icon || nestedMeta.icon,
           color: node.color || nestedMeta.color
@@ -9885,6 +10991,8 @@ if (window.Farolingo) {
         }
       } else if (!hasChildNodes && currentPath) {
         ensureDeckBucket(currentPath, {
+          uid: nodeUid,
+          legacyDeckId: nodeLegacyDeckId,
           description: node.description || node.desc,
           icon: node.icon,
           color: node.color,
@@ -9903,26 +11011,57 @@ if (window.Farolingo) {
         }
       }
     }
-    if (!Array.isArray(parsed) && Array.isArray(parsed.decks) && Array.isArray(parsed.cards) && parsed.cards.some((c) => c && (c.deck_id !== void 0 || c.deckId !== void 0))) {
-      const pathByDeckId = /* @__PURE__ */ new Map();
+    const hasDeckIdRef = (card) => card && (card.deck_id !== void 0 && card.deck_id !== null || card.deckId !== void 0 && card.deckId !== null);
+    const hasDeckUidRef = (card) => card && (card.deck_uid !== void 0 && card.deck_uid !== null || card.deckUid !== void 0 && card.deckUid !== null);
+    if (!Array.isArray(parsed) && Array.isArray(parsed.decks) && Array.isArray(parsed.cards) && parsed.cards.some((c) => hasDeckIdRef(c) || hasDeckUidRef(c))) {
+      const bucketByDeckId = /* @__PURE__ */ new Map();
+      const bucketByDeckUid = /* @__PURE__ */ new Map();
+      const registerReference = (map, ref, bucket, label) => {
+        if (ref === void 0 || ref === null || String(ref).trim() === "") return;
+        const key = String(ref);
+        const previous = map.get(key);
+        if (previous && previous !== bucket) {
+          addReferenceError(`Referência ${label} ambígua: ${key}.`);
+        } else {
+          map.set(key, bucket);
+        }
+      };
       for (const d of parsed.decks) {
         if (!d || typeof d !== "object") continue;
         const dPath = resolveNodeOwnPath(d) || `Baralho ${d.id || ""}`.trim();
-        if (d.id !== void 0) pathByDeckId.set(String(d.id), dPath);
+        const deckUid = d.uid || d.deckUid || d.deck_uid || "";
         const bucket = ensureDeckBucket(dPath, {
+          uid: deckUid,
           description: d.description,
           icon: d.icon,
           color: d.color,
           explicitEmptyAllowed: true
         });
+        if (d.id !== void 0 && d.id !== null) registerReference(bucketByDeckId, d.id, bucket, "deck_id");
+        if (deckUid) registerReference(bucketByDeckUid, deckUid, bucket, "deck_uid");
         if (Array.isArray(d.cards) && d.cards.length > 0) {
           bucket.rawCards.push(...d.cards);
         }
       }
       for (const c of parsed.cards) {
         if (!c || typeof c !== "object") continue;
-        const refId = c.deck_id ?? c.deckId;
-        const mappedPath = refId !== void 0 && pathByDeckId.get(String(refId)) || resolveNodeOwnPath(c) || fallbackDeckTitle;
+        const hasId = hasDeckIdRef(c);
+        const hasUid = hasDeckUidRef(c);
+        const idRef = c.deck_id ?? c.deckId;
+        const uidRef = c.deck_uid ?? c.deckUid;
+        const byId = hasId ? bucketByDeckId.get(String(idRef)) : null;
+        const byUid = hasUid ? bucketByDeckUid.get(String(uidRef)) : null;
+        if (hasId && !byId) addReferenceError(`Cartão referencia deck_id inexistente: ${idRef}.`);
+        if (hasUid && !byUid) addReferenceError(`Cartão referencia deck_uid inexistente: ${uidRef}.`);
+        if (byId && byUid && byId !== byUid) {
+          addReferenceError(`Cartão tem deck_id e deck_uid apontando para baralhos diferentes.`);
+        }
+        const targetBucket = byId || byUid;
+        if (targetBucket) {
+          targetBucket.rawCards.push(c);
+          continue;
+        }
+        const mappedPath = resolveNodeOwnPath(c) || fallbackDeckTitle;
         ensureDeckBucket(mappedPath).rawCards.push(c);
       }
     } else if (
@@ -9931,11 +11070,13 @@ if (window.Farolingo) {
     ) {
       const baseDeckPath = resolveNodeOwnPath(parsed.deck) || fallbackDeckTitle;
       ensureDeckBucket(baseDeckPath, {
+        uid: parsed.deck.uid || parsed.deck.deckUid || parsed.deck.deck_uid,
         description: parsed.deck.description,
         icon: parsed.deck.icon,
         color: parsed.deck.color
       });
       appendCardsWithOptionalSubpath(parsed.cards, baseDeckPath, {
+        uid: parsed.deck.uid || parsed.deck.deckUid || parsed.deck.deck_uid,
         description: parsed.deck.description,
         icon: parsed.deck.icon,
         color: parsed.deck.color
@@ -9956,6 +11097,8 @@ if (window.Farolingo) {
       if (firstSeg) topFoldersSet.add(firstSeg);
       finalizedDecks.push({
         path: bucket.path,
+        ...bucket.uid ? { uid: bucket.uid } : {},
+        ...bucket.legacyDeckId ? { legacyDeckId: bucket.legacyDeckId } : {},
         leafName: bucket.leafName,
         folderSegments: bucket.folderSegments,
         description: bucket.description || (bucket.folderSegments.length > 0 ? `Organizado em ${bucket.folderSegments.join(" › ")}` : "Baralho importado via JSON"),
@@ -9967,6 +11110,9 @@ if (window.Farolingo) {
     finalizedDecks.sort(
       (a, b) => a.path.localeCompare(b.path, "pt-BR", { numeric: true, sensitivity: "base" })
     );
+    if (validateReferences && referenceErrors.length > 0) {
+      return { ok: false, error: referenceErrors[0], details: referenceErrors };
+    }
     if (finalizedDecks.length === 0) {
       return {
         ok: false,
@@ -9978,7 +11124,9 @@ if (window.Farolingo) {
       decks: finalizedDecks,
       totalDecks: finalizedDecks.length,
       totalCards,
-      topFolders: Array.from(topFoldersSet)
+      topFolders: Array.from(topFoldersSet),
+      warnings,
+      ...referenceErrors.length ? { referenceErrors } : {}
     };
   }
   function exportHierarchicalDecksJson(decks = [], cards = [], { folderPrefix = "" } = {}) {
@@ -9991,39 +11139,31 @@ if (window.Farolingo) {
     });
     const cardsByDeckId = /* @__PURE__ */ new Map();
     for (const c of cards || []) {
-      const list = cardsByDeckId.get(c.deck_id) || [];
-      list.push({
-        front: c.front,
-        back: c.back,
-        ...c.is_mental_speed ? { is_mental_speed: true } : {},
-        ...c.mental_answer ? { mental_answer: c.mental_answer } : {},
-        ...Array.isArray(c.mental_steps) && c.mental_steps.length > 0 ? { mental_steps: c.mental_steps } : {},
-        ...c.quiz_answer ? { quiz_answer: c.quiz_answer } : {},
-        ...c.explanation ? { explanation: c.explanation } : {},
-        ...c.mnemonic ? { mnemonic: c.mnemonic } : {},
-        ...c.hint ? { hint: c.hint } : {},
-        ...c.card_type && c.card_type !== "guided_concept" ? { card_type: c.card_type } : {},
-        ...c.cloze_sentence ? { cloze_sentence: c.cloze_sentence } : {},
-        ...c.cloze_target ? { cloze_target: c.cloze_target } : {},
-        ...Array.isArray(c.distractors) && c.distractors.length > 0 ? { distractors: c.distractors } : {},
-        ...c.word_bank ? { word_bank: c.word_bank } : {},
-        ...Array.isArray(c.variants) && c.variants.length > 0 ? { variants: c.variants } : {},
-        ...c.mindmap ? { mindmap: c.mindmap } : {},
-        ...c.molecule_3d ? { molecule_3d: c.molecule_3d } : {},
-        ...c.image_url ? { image_url: c.image_url } : {},
-        ...c.image_caption ? { image_caption: c.image_caption } : {},
-        ...c.html_content ? { html_content: c.html_content } : {},
-        ...Array.isArray(c.tags) && c.tags.length > 0 ? { tags: c.tags } : {}
-      });
-      cardsByDeckId.set(c.deck_id, list);
+      if (!c || typeof c !== "object" || c.deck_id === void 0 || c.deck_id === null) continue;
+      const deckKey = String(c.deck_id);
+      const list = cardsByDeckId.get(deckKey) || [];
+      list.push({ ...c, front: c.front, back: c.back });
+      cardsByDeckId.set(deckKey, list);
     }
     const rootMap = /* @__PURE__ */ new Map();
-    for (const d of selectedDecks) {
+    const exportWarnings = [];
+    for (const [deckIndex, d] of selectedDecks.entries()) {
       const segments = normalizeHierarchyPath(d.title).split("::").filter(Boolean);
       let currentMap = rootMap;
       let currentNode = null;
-      for (const seg of segments) {
-        const key = seg.toLowerCase();
+      for (let segmentIndex = 0; segmentIndex < segments.length; segmentIndex += 1) {
+        const seg = segments[segmentIndex];
+        const isLeaf = segmentIndex === segments.length - 1;
+        const deckIdentity = d.uid ? `uid:${d.uid}` : `item:${deckIndex}`;
+        const key = isLeaf ? `${seg}\0${deckIdentity}` : seg;
+        const foldedKey = seg.toLocaleLowerCase("pt-BR");
+        const sibling = Array.from(currentMap.values()).find(
+          (node) => node.name.toLocaleLowerCase("pt-BR") === foldedKey
+        );
+        if (sibling && sibling.name !== seg) {
+          const warning = `Nomes ${sibling.name} e ${seg} diferem apenas por capitalização; ambos foram preservados.`;
+          if (!exportWarnings.includes(warning)) exportWarnings.push(warning);
+        }
         if (!currentMap.has(key)) {
           currentMap.set(key, {
             name: seg,
@@ -10031,17 +11171,31 @@ if (window.Farolingo) {
             color: "#6366f1",
             description: "",
             cards: [],
-            childrenMap: /* @__PURE__ */ new Map()
+            deckIds: [],
+            childrenMap: /* @__PURE__ */ new Map(),
+            ...isLeaf ? {
+              isDeck: true,
+              deckUid: String(d.uid || ""),
+              // Sem UID canônico, mantemos uma identidade apenas dentro deste
+              // documento para não concatenar dois itens legados.
+              legacyDeckId: `export-${deckIndex}`
+            } : {}
           });
         }
         currentNode = currentMap.get(key);
+        if (isLeaf) {
+          currentNode.isDeck = true;
+          currentNode.deckUid = String(d.uid || "");
+          currentNode.legacyDeckId = `export-${deckIndex}`;
+        }
         currentMap = currentNode.childrenMap;
       }
-      if (currentNode) {
+      if (currentNode?.isDeck) {
         currentNode.icon = d.icon || currentNode.icon;
         currentNode.color = d.color || currentNode.color;
         currentNode.description = d.description || currentNode.description;
-        currentNode.cards = cardsByDeckId.get(d.id) || [];
+        currentNode.deckIds = Array.from(/* @__PURE__ */ new Set([...currentNode.deckIds || [], String(d.id)]));
+        currentNode.cards.push(...cardsByDeckId.get(String(d.id)) || []);
       }
     }
     function serializeNode(node) {
@@ -10049,7 +11203,10 @@ if (window.Farolingo) {
       const out = {
         name: node.name
       };
+      if (node.deckUid) out.uid = node.deckUid;
+      if (node.legacyDeckId) out.legacyDeckId = node.legacyDeckId;
       if (node.description) out.description = node.description;
+      if (node.deckIds?.length) out.deckIds = node.deckIds;
       if (node.icon) out.icon = node.icon;
       if (node.color) out.color = node.color;
       if (node.cards.length > 0 || subfolders.length === 0) {
@@ -10065,7 +11222,8 @@ if (window.Farolingo) {
       format: "farolingo-hierarchy-v1",
       exported_at: (/* @__PURE__ */ new Date()).toISOString(),
       root_folder: cleanPrefix || null,
-      tree
+      tree,
+      warnings: exportWarnings
     };
   }
   registerOnAG({
@@ -10075,14 +11233,102 @@ if (window.Farolingo) {
     parseHierarchicalDecksJson
   });
 
+  // js/api/helpers.js
+  function normDeckPath(raw = "") {
+    return String(raw || "").split("::").map((s) => s.trim()).filter(Boolean).join("::");
+  }
+  function findDecksByExactPath(decks, rawPath) {
+    const clean = normDeckPath(rawPath);
+    if (!clean) return [];
+    return (Array.isArray(decks) ? decks : []).filter(
+      (deck) => normDeckPath(deck?.title) === clean
+    );
+  }
+  registerOnAG({ normDeckPath, findDecksByExactPath });
+
+  // js/core/backup.js
+  var FULL_BACKUP_FORMAT = "farolingo-backup-v1";
+  function cloneJson(value) {
+    return JSON.parse(JSON.stringify(value));
+  }
+  function createFullStateBackup(state, exportedAtMs = Date.now()) {
+    if (!state || typeof state !== "object") throw new TypeError("Estado inválido para backup.");
+    const errors = validateStateIntegrity(state);
+    if (errors.length) throw new Error(`Não foi possível exportar estado inválido: ${errors[0]}`);
+    if (!Number.isFinite(Number(exportedAtMs))) throw new RangeError("Timestamp de backup inválido.");
+    return {
+      format: FULL_BACKUP_FORMAT,
+      version: 1,
+      exportedAt: new Date(Number(exportedAtMs)).toISOString(),
+      state: cloneJson(state)
+    };
+  }
+  function parseFullStateBackup(input) {
+    let payload = input;
+    if (typeof input === "string") {
+      try {
+        payload = JSON.parse(input);
+      } catch {
+        throw new TypeError("Backup JSON inválido.");
+      }
+    }
+    if (!payload || typeof payload !== "object" || payload.format !== FULL_BACKUP_FORMAT) {
+      throw new TypeError("Formato de backup completo não reconhecido.");
+    }
+    if (!payload.state || typeof payload.state !== "object" || Array.isArray(payload.state)) {
+      throw new TypeError("Backup completo não contém um estado válido.");
+    }
+    const state = cloneJson(payload.state);
+    const errors = validateStateIntegrity(state);
+    if (errors.length) {
+      throw new TypeError(`Backup completo contém referências inválidas: ${errors[0]}`);
+    }
+    return state;
+  }
+
   // js/api/routes/17-json-decks.js
+  function cardDataWithoutImportReferences(card) {
+    const data = { ...card };
+    for (const key of ["deck_id", "deckId", "deck_uid", "deckUid", "cardUid", "card_uid"]) {
+      delete data[key];
+    }
+    return data;
+  }
+  function assertUniqueImportedCardUids(parsed, nowMs) {
+    const seen = /* @__PURE__ */ new Set();
+    for (const deck of parsed.decks || []) {
+      for (const card of deck.cards || []) {
+        const expanded = expandMultiClozeSiblings(card, nowMs, []);
+        for (const sibling of expanded) {
+          const uid = String(sibling?.uid || sibling?.cardUid || sibling?.card_uid || "").trim();
+          if (!uid) continue;
+          if (seen.has(uid)) {
+            const error = new Error(`UID de cartão duplicado no documento de importação: ${uid}.`);
+            error.code = "STATE_INTEGRITY_ERROR";
+            throw error;
+          }
+          seen.add(uid);
+        }
+      }
+    }
+  }
   function commitParsedHierarchicalDecks(state, parsed, { nowMs = Date.now(), mergeExisting = true } = {}) {
-    const existingDeckByLowerPath = /* @__PURE__ */ new Map();
+    assertUniqueImportedCardUids(parsed, nowMs);
+    const existingDeckByPath = /* @__PURE__ */ new Map();
+    const existingDeckByUid = /* @__PURE__ */ new Map();
+    const parsedPathCounts = /* @__PURE__ */ new Map();
+    for (const entry of parsed.decks || []) {
+      const clean = normalizeHierarchyPath(entry.path);
+      if (clean) parsedPathCounts.set(clean, (parsedPathCounts.get(clean) || 0) + 1);
+    }
     if (mergeExisting) {
       for (const d of state.decks || []) {
         const clean = normalizeHierarchyPath(d.title);
-        if (clean) {
-          existingDeckByLowerPath.set(clean.toLowerCase(), d);
+        if (!clean) continue;
+        existingDeckByPath.set(clean, existingDeckByPath.has(clean) ? null : d);
+        if (d.uid) {
+          const uid = String(d.uid);
+          existingDeckByUid.set(uid, existingDeckByUid.has(uid) ? null : d);
         }
       }
     }
@@ -10092,17 +11338,52 @@ if (window.Farolingo) {
     let updatedCardsCount = 0;
     let skippedDuplicatesCount = 0;
     const touchedDeckIds = [];
+    const existingCardByUid = /* @__PURE__ */ new Map();
+    for (const card of state.cards || []) {
+      if (!card?.uid) continue;
+      const uid = String(card.uid);
+      existingCardByUid.set(uid, existingCardByUid.has(uid) ? null : card);
+    }
+    const rejectAmbiguousImport = (message) => {
+      const error = new Error(message);
+      error.code = "STATE_INTEGRITY_ERROR";
+      throw error;
+    };
+    for (const entry of parsed.decks || []) {
+      const importedUid = String(entry.uid || entry.deckUid || entry.deck_uid || "").trim();
+      const cleanPath = normalizeHierarchyPath(entry.path);
+      if (mergeExisting && importedUid && existingDeckByUid.get(importedUid) === null) {
+        rejectAmbiguousImport(`UID de baralho ambíguo no estado: ${importedUid}.`);
+      }
+      if (mergeExisting && !importedUid && (parsedPathCounts.get(cleanPath) || 0) === 1 && existingDeckByPath.has(cleanPath) && !existingDeckByPath.get(cleanPath)) {
+        rejectAmbiguousImport(`Caminho de baralho ambíguo no estado: ${cleanPath}.`);
+      }
+      for (const card of entry.cards || []) {
+        const expanded = expandMultiClozeSiblings(card, nowMs, []);
+        for (const sibling of expanded) {
+          const uid = String(sibling.uid || sibling.cardUid || sibling.card_uid || "").trim();
+          if (mergeExisting && uid && existingCardByUid.get(uid) === null) {
+            rejectAmbiguousImport(`UID de cartão ambíguo no estado: ${uid}.`);
+          }
+        }
+      }
+    }
     for (let dIdx = 0; dIdx < parsed.decks.length; dIdx++) {
       const entry = parsed.decks[dIdx];
       const cleanPath = normalizeHierarchyPath(entry.path);
-      const lowerKey = cleanPath.toLowerCase();
-      let targetDeck = mergeExisting ? existingDeckByLowerPath.get(lowerKey) : null;
+      const importedUid = entry.uid || entry.deckUid || entry.deck_uid || "";
+      let targetDeck = null;
+      if (mergeExisting && importedUid) {
+        targetDeck = existingDeckByUid.get(String(importedUid)) || null;
+      } else if (mergeExisting && existingDeckByPath.has(cleanPath) && (parsedPathCounts.get(cleanPath) || 0) === 1) {
+        targetDeck = existingDeckByPath.get(cleanPath) || null;
+      }
       if (!targetDeck) {
         const newDeckId = state.nextDeckId++;
         targetDeck = {
           id: newDeckId,
-          uid: `deck-${nowMs}-${newDeckId}-${dIdx}`,
-          slug: `json-deck-${nowMs}-${dIdx}`,
+          uid: importedUid && !existingDeckByUid.has(String(importedUid)) ? String(importedUid) : generateUniqueStableId("deck", state.decks, "uid"),
+          slug: generateUniqueStableId("deck", state.decks, "slug"),
           title: cleanPath,
           description: entry.description || "Baralho organizado em pastas estilo Anki.",
           category: cleanPath.includes("::") ? cleanPath.split("::")[0] : "Personalizado",
@@ -10114,7 +11395,10 @@ if (window.Farolingo) {
           updated_at_ms: nowMs
         };
         state.decks.push(targetDeck);
-        existingDeckByLowerPath.set(lowerKey, targetDeck);
+        if (mergeExisting) {
+          existingDeckByPath.set(cleanPath, targetDeck);
+          if (targetDeck.uid) existingDeckByUid.set(String(targetDeck.uid), targetDeck);
+        }
         createdDecksCount++;
       } else {
         reusedDecksCount++;
@@ -10137,17 +11421,19 @@ if (window.Farolingo) {
         }
       }
       const expandedEntryCards = entry.cards.flatMap(
-        (rawC) => expandMultiClozeSiblings(rawC, nowMs)
+        (rawC) => expandMultiClozeSiblings(rawC, nowMs, state.cards)
       );
       for (let cIdx = 0; cIdx < expandedEntryCards.length; cIdx++) {
         const c = expandedEntryCards[cIdx];
         const sig = `${String(c.front || "").trim()}|||${String(c.back || "").trim()}|||${String(c.quiz_answer || "").trim()}|||${JSON.stringify(c.distractors || [])}|||${String(c.image_url || "").slice(0, 120)}`;
-        if (mergeExisting && existingSignatures.has(sig)) {
+        const importedCardUid = String(c.uid || c.cardUid || c.card_uid || "").trim();
+        const existingUidCard = importedCardUid ? existingCardByUid.get(importedCardUid) || null : null;
+        if (!importedCardUid && mergeExisting && existingSignatures.has(sig)) {
           skippedDuplicatesCount++;
           continue;
         }
         const fk = normalizeFrontKey(c);
-        const existingSameFront = mergeExisting ? existingByFrontKey.get(fk) : null;
+        const existingSameFront = importedCardUid ? existingUidCard : mergeExisting ? existingByFrontKey.get(fk) : null;
         if (existingSameFront) {
           existingSameFront.title = c.title || existingSameFront.title;
           existingSameFront.front = c.front || existingSameFront.front;
@@ -10186,6 +11472,12 @@ if (window.Farolingo) {
               /* @__PURE__ */ new Set([...existingSameFront.tags || [], ...c.tags])
             );
           }
+          if (importedCardUid) {
+            existingSameFront.deck_id = targetDeck.id;
+            for (const key of ["deckId", "deck_uid", "deckUid", "cardUid", "card_uid"]) {
+              delete existingSameFront[key];
+            }
+          }
           existingSameFront.updated_at_ms = nowMs;
           existingSignatures.add(sig);
           updatedCardsCount++;
@@ -10194,9 +11486,9 @@ if (window.Farolingo) {
         existingSignatures.add(sig);
         const cardId = state.nextCardId++;
         const inserted = {
-          ...c,
+          ...cardDataWithoutImportReferences(c),
           id: cardId,
-          uid: `card-${nowMs}-${cardId}`,
+          uid: importedCardUid && !existingCardByUid.has(importedCardUid) ? importedCardUid : generateUniqueStableId("card", state.cards, "uid"),
           deck_id: targetDeck.id,
           position: cIdx,
           state: "new",
@@ -10214,6 +11506,9 @@ if (window.Farolingo) {
           leeched: false
         };
         state.cards.push(inserted);
+        if (importedCardUid && !existingCardByUid.has(importedCardUid)) {
+          existingCardByUid.set(importedCardUid, inserted);
+        }
         importedCardsCount++;
         if (c.reverse === true || c.note_type === "basic_reversed") {
           const rev = buildReverseSiblingCard(
@@ -10223,7 +11518,7 @@ if (window.Farolingo) {
           );
           if (rev) {
             const revId = state.nextCardId++;
-            state.cards.push({ ...rev, id: revId, uid: `card-${nowMs}-${revId}` });
+            state.cards.push({ ...rev, id: revId, uid: generateUniqueStableId("card", state.cards, "uid") });
             importedCardsCount++;
           }
         }
@@ -10245,7 +11540,8 @@ if (window.Farolingo) {
       const rawSource = body?.rawJson !== void 0 ? body.rawJson : body?.data;
       const parsed = parseHierarchicalDecksJson(rawSource, {
         rootPrefix: body?.rootPrefix || "",
-        fallbackDeckTitle: body?.fallbackDeckTitle || "Baralho Importado"
+        fallbackDeckTitle: body?.fallbackDeckTitle || "Baralho Importado",
+        validateReferences: true
       });
       if (!parsed.ok) {
         return jsonResponse({ error: parsed.error }, 400);
@@ -10276,6 +11572,7 @@ if (window.Farolingo) {
         totalDecks: parsed.totalDecks,
         totalCards: parsed.totalCards,
         topFolders: parsed.topFolders,
+        warnings: parsed.warnings || [],
         createdDecksCount: diff.createdDecksCount,
         mergedDecksCount: diff.reusedDecksCount,
         importedCardsCount: diff.importedCardsCount,
@@ -10306,7 +11603,8 @@ if (window.Farolingo) {
       const rawSource = body?.rawJson !== void 0 ? body.rawJson : body?.data;
       const parsed = parseHierarchicalDecksJson(rawSource, {
         rootPrefix: body?.rootPrefix || "",
-        fallbackDeckTitle: body?.fallbackDeckTitle || "Baralho Importado"
+        fallbackDeckTitle: body?.fallbackDeckTitle || "Baralho Importado",
+        validateReferences: true
       });
       if (!parsed.ok) {
         return jsonResponse({ error: parsed.error }, 400);
@@ -10325,6 +11623,7 @@ if (window.Farolingo) {
         totalDecksInJson: parsed.totalDecks,
         totalCardsInJson: parsed.totalCards,
         topFolders: parsed.topFolders,
+        warnings: parsed.warnings || [],
         safetySnapshotId: safetySnapshot?.id || null
       });
     }
@@ -10360,6 +11659,46 @@ if (window.Farolingo) {
     }
   );
   addRoute(
+    ({ pathname, method }) => pathname === "/api/backup/export" && method === "GET",
+    async ({ state, nowMs }) => jsonResponse(createFullStateBackup(state, nowMs))
+  );
+  addRoute(
+    ({ pathname, method }) => pathname === "/api/backup/import" && method === "POST",
+    async ({ body, nowMs, state }) => {
+      let imported;
+      try {
+        imported = parseFullStateBackup(body.snapshot || body);
+      } catch (err) {
+        return jsonResponse({ error: err.message || "Backup completo inválido." }, 400);
+      }
+      const mode = body.mode === "merge" ? "merge" : "replace";
+      const initialErrors = validateStateIntegrity(imported);
+      if (initialErrors.length) {
+        return jsonResponse({ error: `Backup contém referências inválidas: ${initialErrors[0]}`, details: initialErrors }, 400);
+      }
+      ensureStableSyncIds(imported, nowMs);
+      const errors = validateStateIntegrity(imported);
+      if (errors.length) {
+        return jsonResponse({ error: `Backup contém referências inválidas: ${errors[0]}`, details: errors }, 400);
+      }
+      if (mode === "replace") {
+        for (const key of Object.keys(state)) delete state[key];
+        Object.assign(state, imported);
+      } else {
+        mergeAccountStatesBidirectional(state, imported);
+      }
+      await saveStateAsync(state);
+      return jsonResponse({
+        ok: true,
+        mode,
+        syncedDecks: imported.decks?.length || 0,
+        syncedCards: imported.cards?.length || 0,
+        syncedMaterials: imported.materials?.length || 0,
+        syncedRevlog: imported.revlog?.length || 0
+      });
+    }
+  );
+  addRoute(
     ({ pathname, method }) => pathname === "/api/export/json-decks" && method === "GET",
     async ({ url, state }) => {
       const prefix = url.searchParams.get("prefix") || "";
@@ -10375,12 +11714,21 @@ if (window.Farolingo) {
     ({ pathname, method }) => pathname === "/api/autogenerate" && method === "POST",
     async ({ body, nowMs, state }) => {
       const rawTrimmed = String(body.rawText || "").trim();
+      const requestedDeckRef = body.deckId;
+      const hasRequestedDeckRef = requestedDeckRef !== void 0 && requestedDeckRef !== null && requestedDeckRef !== "" && requestedDeckRef !== "__new__";
+      if (hasRequestedDeckRef && (!Number.isSafeInteger(Number(requestedDeckRef)) || Number(requestedDeckRef) <= 0)) {
+        return jsonResponse({ error: "Baralho de destino inválido." }, 400);
+      }
       const looksLikeJsonInput = rawTrimmed.startsWith("{") || rawTrimmed.startsWith("[") || /```(?:json)?/i.test(rawTrimmed);
       const hierarchyPack = looksLikeJsonInput ? parseHierarchicalDecksJson(rawTrimmed, {
         rootPrefix: body.rootPrefix || "",
-        fallbackDeckTitle: (body.title || "").trim() || "Novo Estudo Automático"
+        fallbackDeckTitle: (body.title || "").trim() || "Novo Estudo Automático",
+        validateReferences: true
       }) : { ok: false };
       const aiPack = tryParseAiGeneratedPack(body.rawText);
+      if (looksLikeJsonInput && !hierarchyPack.ok) {
+        return jsonResponse({ error: hierarchyPack.error || "JSON de baralhos inválido." }, 400);
+      }
       if (hierarchyPack.ok && (hierarchyPack.totalDecks > 1 || !aiPack && hierarchyPack.totalDecks >= 1 || hierarchyPack.decks[0]?.path?.includes("::") && !(body.title || "").trim())) {
         const allHierarchyCards = hierarchyPack.decks.flatMap(
           (d) => d.cards.map((c) => ({ ...c, _targetDeckPath: d.path }))
@@ -10433,6 +11781,7 @@ if (window.Farolingo) {
       if (generated.length === 0) {
         return jsonResponse({ error: "Cole o JSON da IA ou pelo menos 2 frases/definições." }, 400);
       }
+      assertUniqueImportedCardUids({ decks: [{ cards: generated }] }, nowMs);
       if (body.previewOnly) {
         return jsonResponse({
           ok: true,
@@ -10442,11 +11791,34 @@ if (window.Farolingo) {
           cards: generated
         });
       }
-      let deckId = body.deckId ? Number(body.deckId) : null;
+      const expandedGenerated = generated.flatMap(
+        (c) => expandMultiClozeSiblings(c, nowMs, state.cards)
+      );
+      const existingCardByUid = /* @__PURE__ */ new Map();
+      for (const card of state.cards || []) {
+        if (!card?.uid) continue;
+        const uid = String(card.uid);
+        existingCardByUid.set(uid, existingCardByUid.has(uid) ? null : card);
+      }
+      for (const card of expandedGenerated) {
+        const uid = String(card.uid || card.cardUid || card.card_uid || "").trim();
+        if (uid && existingCardByUid.get(uid) === null) {
+          const error = new Error(`UID de cartão ambíguo no estado: ${uid}.`);
+          error.code = "STATE_INTEGRITY_ERROR";
+          throw error;
+        }
+      }
+      const hasDeckRef = body.deckId !== void 0 && body.deckId !== null && body.deckId !== "" && body.deckId !== "__new__";
+      let deckId = hasDeckRef ? Number(body.deckId) : null;
+      if (hasDeckRef && (!Number.isSafeInteger(deckId) || deckId <= 0)) {
+        return jsonResponse({ error: "Baralho de destino inválido." }, 400);
+      }
       if (!deckId) {
-        const existingSameTitle = (state.decks || []).find(
-          (d) => String(d.title || "").trim().toLowerCase() === finalTitle.trim().toLowerCase()
-        );
+        const exactMatches = findDecksByExactPath(state.decks, finalTitle);
+        if (exactMatches.length > 1) {
+          return jsonResponse({ error: "Caminho de baralho ambíguo; informe deckId." }, 409);
+        }
+        const existingSameTitle = exactMatches[0] || null;
         if (existingSameTitle) {
           deckId = existingSameTitle.id;
           existingSameTitle.updated_at_ms = nowMs;
@@ -10454,8 +11826,8 @@ if (window.Farolingo) {
           deckId = state.nextDeckId++;
           state.decks.push({
             id: deckId,
-            uid: `deck-${nowMs}-${deckId}`,
-            slug: `auto-${nowMs}`,
+            uid: generateUniqueStableId("deck", state.decks, "uid"),
+            slug: generateUniqueStableId("deck", state.decks, "slug"),
             title: finalTitle,
             description: aiPack?.deckMeta?.description || "Gerado automaticamente no Farolingo",
             category: aiPack?.deckMeta?.category || "Personalizado",
@@ -10468,6 +11840,9 @@ if (window.Farolingo) {
           });
         }
       }
+      if (!state.decks.some((d) => d.id === deckId)) {
+        return jsonResponse({ error: "Baralho de destino não encontrado." }, 404);
+      }
       const existingDeckCardsByFront = /* @__PURE__ */ new Map();
       for (const ec of state.cards || []) {
         if (ec.deck_id === deckId && !ec.is_reversed_sibling) {
@@ -10477,12 +11852,12 @@ if (window.Farolingo) {
           }
         }
       }
-      const expandedGenerated = generated.flatMap((c) => expandMultiClozeSiblings(c, nowMs));
       let updatedExistingCount = 0;
       let newlyInsertedCount = 0;
       for (const c of expandedGenerated) {
         const fk = `${String(c.front || "").trim().replace(/\s+/g, " ").toLowerCase()}|||${Number(c.card_ord || 0)}`;
-        const existingSameFront = existingDeckCardsByFront.get(fk);
+        const importedCardUid = String(c.uid || c.cardUid || c.card_uid || "").trim();
+        const existingSameFront = importedCardUid ? existingCardByUid.get(importedCardUid) || null : existingDeckCardsByFront.get(fk);
         if (existingSameFront) {
           existingSameFront.title = c.title || existingSameFront.title;
           existingSameFront.front = c.front || existingSameFront.front;
@@ -10512,15 +11887,21 @@ if (window.Farolingo) {
               /* @__PURE__ */ new Set([...existingSameFront.tags || [], ...c.tags])
             );
           }
+          if (importedCardUid) {
+            existingSameFront.deck_id = deckId;
+            for (const key of ["deckId", "deck_uid", "deckUid", "cardUid", "card_uid"]) {
+              delete existingSameFront[key];
+            }
+          }
           existingSameFront.updated_at_ms = nowMs;
           updatedExistingCount++;
           continue;
         }
         const cardId = state.nextCardId++;
         const inserted = {
-          ...c,
+          ...cardDataWithoutImportReferences(c),
           id: cardId,
-          uid: `card-${nowMs}-${cardId}`,
+          uid: importedCardUid && !existingCardByUid.has(importedCardUid) ? importedCardUid : generateUniqueStableId("card", state.cards, "uid"),
           deck_id: deckId,
           suspended: false,
           taught: c.card_type === "html_interactive",
@@ -10538,6 +11919,9 @@ if (window.Farolingo) {
           fsrs_updated_at_ms: nowMs
         };
         state.cards.push(inserted);
+        if (importedCardUid && !existingCardByUid.has(importedCardUid)) {
+          existingCardByUid.set(importedCardUid, inserted);
+        }
         newlyInsertedCount++;
         if (body.includeReverse || c.reverse === true || c.note_type === "basic_reversed") {
           const rev = buildReverseSiblingCard(
@@ -10550,7 +11934,7 @@ if (window.Farolingo) {
             state.cards.push({
               ...rev,
               id: revId,
-              uid: `card-${nowMs}-${revId}`,
+              uid: generateUniqueStableId("card", state.cards, "uid"),
               created_at_ms: nowMs,
               updated_at_ms: nowMs,
               fsrs_updated_at_ms: nowMs
@@ -10573,13 +11957,19 @@ if (window.Farolingo) {
   addRoute(
     ({ pathname, method }) => pathname === "/api/html-cards" && method === "POST",
     async ({ body, nowMs, state }) => {
-      const rawDeckId = body.deckId && body.deckId !== "__new__" ? Number(body.deckId) : null;
-      let deckId = Number.isFinite(rawDeckId) && rawDeckId > 0 ? rawDeckId : null;
-      const requestedNewTitle = String(body.newDeckTitle || "").trim();
+      const hasDeckRef = body.deckId !== void 0 && body.deckId !== null && body.deckId !== "" && body.deckId !== "__new__";
+      const rawDeckId = hasDeckRef ? Number(body.deckId) : null;
+      let deckId = Number.isSafeInteger(rawDeckId) && rawDeckId > 0 ? rawDeckId : null;
+      if (hasDeckRef && !deckId) {
+        return jsonResponse({ error: "Baralho de destino inválido." }, 400);
+      }
+      const requestedNewTitle = normDeckPath(body.newDeckTitle || "");
       if (!deckId && requestedNewTitle) {
-        const existingSameTitle = (state.decks || []).find(
-          (d) => String(d.title || "").trim().toLowerCase() === requestedNewTitle.toLowerCase()
-        );
+        const exactMatches = findDecksByExactPath(state.decks, requestedNewTitle);
+        if (exactMatches.length > 1) {
+          return jsonResponse({ error: "Caminho de baralho ambíguo; informe deckId." }, 409);
+        }
+        const existingSameTitle = exactMatches[0] || null;
         if (existingSameTitle) {
           deckId = existingSameTitle.id;
           existingSameTitle.updated_at_ms = nowMs;
@@ -10587,8 +11977,8 @@ if (window.Farolingo) {
           deckId = state.nextDeckId++;
           state.decks.push({
             id: deckId,
-            uid: `deck-${nowMs}-${deckId}`,
-            slug: `html-${nowMs}`,
+            uid: generateUniqueStableId("deck", state.decks, "uid"),
+            slug: generateUniqueStableId("deck", state.decks, "slug"),
             title: requestedNewTitle,
             description: "Arquivos HTML/CSS interativos personalizados",
             category: requestedNewTitle.includes("::") ? requestedNewTitle.split("::")[0].trim() : "HTML Interativo",
@@ -10606,8 +11996,8 @@ if (window.Farolingo) {
           deckId = state.nextDeckId++;
           state.decks.push({
             id: deckId,
-            uid: `deck-${nowMs}-${deckId}`,
-            slug: `html-${nowMs}`,
+            uid: generateUniqueStableId("deck", state.decks, "uid"),
+            slug: generateUniqueStableId("deck", state.decks, "slug"),
             title: "Módulos HTML/CSS",
             description: "Arquivos interativos",
             category: "HTML Interativo",
@@ -10620,10 +12010,13 @@ if (window.Farolingo) {
           });
         }
       }
+      if (!state.decks.some((d) => d.id === deckId)) {
+        return jsonResponse({ error: "Baralho de destino não encontrado." }, 404);
+      }
       const cardId = state.nextCardId++;
       const insertedCard = {
         id: cardId,
-        uid: `card-${nowMs}-${cardId}`,
+        uid: generateUniqueStableId("card", state.cards, "uid"),
         deck_id: deckId,
         card_type: "html_interactive",
         title: body.title || "Módulo HTML/CSS",
@@ -11087,8 +12480,9 @@ if (window.Farolingo) {
       let noteIdx = 0;
       let cardSeqIdx = 0;
       for (const grp of noteGroups) {
-        const nid = nowMs + 1e3 + noteIdx++;
-        const guid = `ag${nid.toString(36)}`;
+        const nid = noteIdx + 1;
+        noteIdx += 1;
+        const guid = generateStableId("anki");
         const groupCards = grp.cards;
         const isClozeGroup = groupCards.some(
           (c) => Boolean(
@@ -11165,7 +12559,8 @@ if (window.Farolingo) {
         ]);
         const usedOrds = /* @__PURE__ */ new Set();
         groupCards.forEach((c, localIdx) => {
-          const cid = nowMs + 5e4 + cardSeqIdx++;
+          const cid = cardSeqIdx + 1;
+          cardSeqIdx += 1;
           const cardDid = c._deckTitle ? ensureAnkiDeckPath(c._deckTitle) : rootDeckId;
           let cardOrd = 0;
           if (isClozeGroup) {
@@ -11223,12 +12618,6 @@ if (window.Farolingo) {
     }
   }
   registerOnAG({ exportDeckToApkgInBrowser });
-
-  // js/api/helpers.js
-  function normDeckPath(raw = "") {
-    return String(raw || "").split("::").map((s) => s.trim()).filter(Boolean).join("::");
-  }
-  registerOnAG({ normDeckPath });
 
   // js/api/routes/05-apkg-export.js
   addRoute(
@@ -11291,15 +12680,19 @@ if (window.Farolingo) {
       if (incoming.length === 0) {
         return jsonResponse({ error: "Desenhe pelo menos 1 caixa de oclusão." }, 400);
       }
-      const rawDeckId = body.deckId && body.deckId !== "__new__" ? Number(body.deckId) : null;
-      let deckId = Number.isFinite(rawDeckId) && rawDeckId > 0 ? rawDeckId : null;
-      if (!deckId) {
+      const wantsNewDeck = body.deckId === void 0 || body.deckId === null || body.deckId === "" || body.deckId === "__new__";
+      const rawDeckId = wantsNewDeck ? null : Number(body.deckId);
+      if (!wantsNewDeck && (!Number.isSafeInteger(rawDeckId) || rawDeckId <= 0)) {
+        return jsonResponse({ error: "Identificador de baralho inválido." }, 400);
+      }
+      let deckId = wantsNewDeck ? null : rawDeckId;
+      if (deckId === null) {
         deckId = state.nextDeckId++;
         const cleanDeckTitle = String(body.newDeckTitle || "").trim() || "Oclusão de Imagem Interativa";
         state.decks.push({
           id: deckId,
-          uid: `deck-${nowMs}-${deckId}`,
-          slug: `occlusion-${nowMs}`,
+          uid: generateUniqueStableId("deck", state.decks, "uid"),
+          slug: generateUniqueStableId("deck", state.decks, "slug"),
           title: cleanDeckTitle,
           description: "Cartões visuais gerados com Oclusão de Imagem",
           category: cleanDeckTitle.includes("::") ? cleanDeckTitle.split("::")[0].trim() : "Oclusão de Imagem",
@@ -11311,12 +12704,15 @@ if (window.Farolingo) {
           updated_at_ms: nowMs
         });
       }
+      if (!state.decks.some((d) => d.id === deckId)) {
+        return jsonResponse({ error: "Baralho de destino não encontrado." }, 404);
+      }
       const createdCards = [];
       for (const c of incoming) {
         const cardId = state.nextCardId++;
         const inserted = {
           id: cardId,
-          uid: `card-${nowMs}-${cardId}`,
+          uid: generateUniqueStableId("card", state.cards, "uid"),
           deck_id: deckId,
           card_type: "html_interactive",
           title: c.title || "Oclusão de Imagem",
@@ -11465,6 +12861,16 @@ if (window.Farolingo) {
   var MAX_SQLITE_BYTES = 128 * 1024 * 1024;
   var MAX_SINGLE_MEDIA_BYTES = 15 * 1024 * 1024;
   var MAX_TOTAL_MEDIA_BYTES = 160 * 1024 * 1024;
+  var MAX_MEDIA_MANIFEST_BYTES = 16 * 1024 * 1024;
+  var MAX_APKG_CARD_ROWS = 15e3;
+  function getDeclaredZipEntrySize(entry) {
+    const size = Number(entry?._data?.uncompressedSize);
+    return Number.isSafeInteger(size) && size >= 0 ? size : null;
+  }
+  function getDeclaredZipEntryCompressedSize(entry) {
+    const size = Number(entry?._data?.compressedSize);
+    return Number.isSafeInteger(size) && size >= 0 ? size : null;
+  }
   async function importApkgInBrowser(arrayBuffer, fallbackTitle = "Baralho Importado (.apkg)") {
     if (!arrayBuffer || arrayBuffer.byteLength > MAX_APKG_FILE_BYTES) {
       throw new Error("Arquivo .apkg excede o limite de segurança de 180 MB.");
@@ -11481,6 +12887,11 @@ if (window.Farolingo) {
     if (!chosen) {
       throw new Error("Arquivo .apkg inválido: banco interno não encontrado.");
     }
+    const declaredChosenSize = getDeclaredZipEntrySize(chosen);
+    const declaredChosenCompressedSize = getDeclaredZipEntryCompressedSize(chosen);
+    if (declaredChosenSize === null || declaredChosenSize > MAX_SQLITE_BYTES || declaredChosenCompressedSize !== null && declaredChosenCompressedSize > MAX_SQLITE_BYTES) {
+      throw new Error("Banco interno do .apkg excede o limite de segurança ou não tem tamanho declarado.");
+    }
     const rawChosenBytes = await chosen.async("uint8array");
     if (rawChosenBytes.byteLength > MAX_SQLITE_BYTES) {
       throw new Error("Banco interno do .apkg excede o limite de segurança de 128 MB.");
@@ -11496,52 +12907,68 @@ if (window.Farolingo) {
     const mediaEntry = zip.file("media");
     if (mediaEntry) {
       try {
-        const rawManifest = maybeDecompress(await mediaEntry.async("uint8array"));
-        if (rawManifest.byteLength <= 16 * 1024 * 1024) {
-          const text = new TextDecoder().decode(rawManifest).trim();
-          let manifest = {};
-          if (text.startsWith("{")) {
-            manifest = JSON.parse(text);
-          } else {
-            const top = parseProtobufFields(rawManifest);
-            (top[1] || []).forEach((entryBuf, idx) => {
-              const sub = parseProtobufFields(entryBuf);
-              if (sub[1]?.[0]) {
-                manifest[String(idx)] = new TextDecoder().decode(sub[1][0]);
-              }
-            });
-          }
-          for (const [k, filename] of Object.entries(manifest)) {
-            const mf = zip.file(String(k));
-            if (!mf || !filename) continue;
-            const compressedChunk = await mf.async("uint8array");
-            if (compressedChunk.byteLength > MAX_SINGLE_MEDIA_BYTES) {
-              skippedLargeMediaCount++;
-              continue;
-            }
-            const bytes = maybeDecompress(compressedChunk);
-            if (bytes.byteLength > MAX_SINGLE_MEDIA_BYTES || totalUnpackedMediaBytes + bytes.byteLength > MAX_TOTAL_MEDIA_BYTES) {
-              skippedLargeMediaCount++;
-              continue;
-            }
-            totalUnpackedMediaBytes += bytes.byteLength;
-            const mime = guessAudioOrImageMime(filename);
-            if (mime === "image/svg+xml") {
-              const rawSvg = new TextDecoder("utf-8", { fatal: false }).decode(bytes);
-              const cleanSvg = sanitizeSvgMarkup(rawSvg);
-              const cleanBytes = new TextEncoder().encode(cleanSvg);
-              mediaUrlMap[filename] = `data:image/svg+xml;base64,${uint8ToBase642(cleanBytes)}`;
+        const declaredManifestSize = getDeclaredZipEntrySize(mediaEntry);
+        const declaredManifestCompressedSize = getDeclaredZipEntryCompressedSize(mediaEntry);
+        if (declaredManifestSize === null || declaredManifestSize > MAX_MEDIA_MANIFEST_BYTES || declaredManifestCompressedSize !== null && declaredManifestCompressedSize > MAX_MEDIA_MANIFEST_BYTES) {
+          skippedLargeMediaCount += 1;
+        } else {
+          const rawManifest = maybeDecompress(await mediaEntry.async("uint8array"));
+          if (rawManifest.byteLength <= MAX_MEDIA_MANIFEST_BYTES) {
+            const text = new TextDecoder().decode(rawManifest).trim();
+            let manifest = {};
+            if (text.startsWith("{")) {
+              manifest = JSON.parse(text);
             } else {
-              const rawDataUri = `data:${mime};base64,${uint8ToBase642(bytes)}`;
-              if (mime.startsWith("image/")) {
-                mediaUrlMap[filename] = await compressDataUriToWebp(rawDataUri, 1100, 0.82);
-              } else if (mime.startsWith("audio/")) {
-                mediaUrlMap[filename] = rawDataUri;
+              const top = parseProtobufFields(rawManifest);
+              (top[1] || []).forEach((entryBuf, idx) => {
+                const sub = parseProtobufFields(entryBuf);
+                if (sub[1]?.[0]) {
+                  manifest[String(idx)] = new TextDecoder().decode(sub[1][0]);
+                }
+              });
+            }
+            for (const [k, filename] of Object.entries(manifest)) {
+              const mf = zip.file(String(k));
+              if (!mf || !filename) continue;
+              const declaredMediaSize = getDeclaredZipEntrySize(mf);
+              const declaredMediaCompressedSize = getDeclaredZipEntryCompressedSize(mf);
+              if (declaredMediaSize === null || declaredMediaSize > MAX_SINGLE_MEDIA_BYTES || totalUnpackedMediaBytes + declaredMediaSize > MAX_TOTAL_MEDIA_BYTES || declaredMediaCompressedSize !== null && declaredMediaCompressedSize > MAX_SINGLE_MEDIA_BYTES) {
+                skippedLargeMediaCount++;
+                continue;
+              }
+              const compressedChunk = await mf.async("uint8array");
+              if (compressedChunk.byteLength > MAX_SINGLE_MEDIA_BYTES) {
+                skippedLargeMediaCount++;
+                continue;
+              }
+              const bytes = maybeDecompress(compressedChunk);
+              if (bytes.byteLength > MAX_SINGLE_MEDIA_BYTES || totalUnpackedMediaBytes + bytes.byteLength > MAX_TOTAL_MEDIA_BYTES) {
+                skippedLargeMediaCount++;
+                continue;
+              }
+              totalUnpackedMediaBytes += bytes.byteLength;
+              const mime = guessAudioOrImageMime(filename);
+              if (mime === "image/svg+xml") {
+                const rawSvg = new TextDecoder("utf-8", { fatal: false }).decode(bytes);
+                const cleanSvg = sanitizeSvgMarkup(rawSvg);
+                const cleanBytes = new TextEncoder().encode(cleanSvg);
+                mediaUrlMap[filename] = `data:image/svg+xml;base64,${uint8ToBase642(cleanBytes)}`;
+              } else {
+                const rawDataUri = `data:${mime};base64,${uint8ToBase642(bytes)}`;
+                if (mime.startsWith("image/")) {
+                  mediaUrlMap[filename] = await compressDataUriToWebp(rawDataUri, 1100, 0.82);
+                } else if (mime.startsWith("audio/")) {
+                  mediaUrlMap[filename] = rawDataUri;
+                }
               }
             }
+          } else {
+            skippedLargeMediaCount += 1;
           }
         }
-      } catch {
+      } catch (err) {
+        skippedLargeMediaCount += 1;
+        console.warn("Farolingo: mídia APKG ignorada após falha de leitura/validação.", err);
       }
     }
     try {
@@ -11577,11 +13004,25 @@ if (window.Farolingo) {
         (d) => d.name && !["default", "padrão"].includes(String(d.name).toLowerCase())
       );
       const deckTitle = String(deckNames[0]?.name || fallbackTitle).replace(/\s*::\s*/g, "::");
+      const rowCount = Number(
+        queryObjects(
+          db,
+          "SELECT COUNT(*) AS total FROM cards c JOIN notes n ON c.nid = n.id"
+        )[0]?.total || 0
+      );
+      if (!Number.isSafeInteger(rowCount) || rowCount < 0) {
+        throw new Error("Não foi possível validar a quantidade de cartões do .apkg.");
+      }
+      if (rowCount > MAX_APKG_CARD_ROWS) {
+        throw new Error(
+          `Pacote .apkg contém ${rowCount} cartões; o limite seguro é ${MAX_APKG_CARD_ROWS}. Nenhuma importação parcial foi aplicada.`
+        );
+      }
       const rows = queryObjects(
         db,
         `SELECT c.id as cid, c.nid, c.did, c.ord, c.type, c.queue, c.due, c.flags, c.ivl, c.factor, c.reps, c.lapses, c.data as cdata,
             n.mid, n.flds, n.tags
-     FROM cards c JOIN notes n ON c.nid = n.id LIMIT 15000`
+     FROM cards c JOIN notes n ON c.nid = n.id`
       );
       const parsed = rows.map((r) => {
         let primaryImageUrl = "";
@@ -11823,12 +13264,12 @@ if (window.Farolingo) {
         description: `Importado do Anki com ${cards.length} cartões.`,
         cards,
         stats: {
-          totalRowsInDb: rows.length,
+          totalRowsInDb: rowCount,
           importedCardsCount: cards.length,
-          skippedEmptyRows: Math.max(0, rows.length - cards.length),
+          skippedEmptyRows: Math.max(0, rowCount - cards.length),
           mediaImportedCount: Object.keys(mediaUrlMap).length,
           skippedLargeMediaCount,
-          hitRowCap: rows.length >= 15e3
+          hitRowCap: false
         }
       };
     } finally {
@@ -11843,22 +13284,27 @@ if (window.Farolingo) {
     async ({ options, nowMs, state }) => {
       try {
         let getOrMakeSubdeck = function(rawPath) {
-          const cleanPath = String(rawPath || parsed.title || "Importado Anki").split("::").map((s) => s.trim()).filter(Boolean).join("::");
-          if (deckIdByPath[cleanPath]) return deckIdByPath[cleanPath];
-          const existing = (state.decks || []).find(
-            (d) => String(d.title || "").split("::").map((s) => s.trim()).filter(Boolean).join("::").toLowerCase() === cleanPath.toLowerCase()
-          );
+          const cleanPath = normDeckPath(rawPath || parsed.title || "Importado Anki");
+          if (deckIdByPath.has(cleanPath)) return deckIdByPath.get(cleanPath);
+          const exactMatches = findDecksByExactPath(state.decks, cleanPath);
+          if (exactMatches.length > 1) {
+            const error = new Error(`Caminho de baralho ambíguo no APKG: ${cleanPath}.`);
+            error.code = "STATE_INTEGRITY_ERROR";
+            throw error;
+          }
+          const existing = exactMatches[0] || null;
           if (existing) {
             existing.updated_at_ms = nowMs;
-            deckIdByPath[cleanPath] = existing.id;
+            deckIdByPath.set(cleanPath, existing.id);
             reusedDecksCount++;
             return existing.id;
           }
           const id = state.nextDeckId++;
-          const slug = `apkg-${nowMs}-${Object.keys(deckIdByPath).length}`;
+          const uid = generateUniqueStableId("deck", state.decks, "uid");
+          const slug = generateUniqueStableId("deck", state.decks, "slug");
           state.decks.push({
             id,
-            uid: slug,
+            uid,
             slug,
             title: cleanPath,
             description: parsed.description,
@@ -11870,7 +13316,7 @@ if (window.Farolingo) {
             created_at: nowMs,
             updated_at_ms: nowMs
           });
-          deckIdByPath[cleanPath] = id;
+          deckIdByPath.set(cleanPath, id);
           createdDecksCount++;
           return id;
         };
@@ -11879,33 +13325,73 @@ if (window.Farolingo) {
         if (!file) return jsonResponse({ error: "Arquivo .apkg não encontrado." }, 400);
         const buf = await file.arrayBuffer();
         const parsed = await importApkgInBrowser(buf, file.name.replace(/\.apkg$/i, ""));
+        const deckIdByPath = /* @__PURE__ */ new Map();
+        let createdDecksCount = 0;
+        let reusedDecksCount = 0;
+        const seenApkgCardUids = /* @__PURE__ */ new Set();
+        for (const card of parsed.cards || []) {
+          const cleanPath = normDeckPath(card?.deck_path || parsed.title || "Importado Anki");
+          if (findDecksByExactPath(state.decks, cleanPath).length > 1) {
+            const error = new Error(`Caminho de baralho ambíguo no APKG: ${cleanPath}.`);
+            error.code = "STATE_INTEGRITY_ERROR";
+            throw error;
+          }
+          const uid = String(card?.uid || "").trim();
+          if (uid) {
+            if (seenApkgCardUids.has(uid)) {
+              const error = new Error(`UID de cartão duplicado no APKG: ${uid}.`);
+              error.code = "STATE_INTEGRITY_ERROR";
+              throw error;
+            }
+            seenApkgCardUids.add(uid);
+          }
+        }
         const safetySnapshot = await createSafetySnapshot(`Antes de importar ${file.name || ".apkg"}`).catch(
           () => null
         );
-        const deckIdByPath = {};
-        let createdDecksCount = 0;
-        let reusedDecksCount = 0;
+        const existingCardByUid = /* @__PURE__ */ new Map();
+        for (const card of state.cards || []) {
+          if (!card?.uid) continue;
+          const uid = String(card.uid);
+          existingCardByUid.set(uid, existingCardByUid.has(uid) ? null : card);
+        }
+        for (const card of parsed.cards || []) {
+          const uid = String(card?.uid || "").trim();
+          if (uid && existingCardByUid.get(uid) === null) {
+            const error = new Error(`UID de cartão ambíguo no estado: ${uid}.`);
+            error.code = "STATE_INTEGRITY_ERROR";
+            throw error;
+          }
+        }
         const existingCardSigs = new Set(
-          (state.cards || []).map(
+          (state.cards || []).filter((c) => !c.uid).map(
             (c) => `${c.deck_id}:::${String(c.front || "").trim()}:::${String(c.back || "").trim()}`
           )
         );
         let addedCount = 0;
         let skippedDuplicatesCount = 0;
         for (const c of parsed.cards) {
+          const importedUid = String(c.uid || "").trim();
+          const existingUidCard = importedUid ? existingCardByUid.get(importedUid) || null : null;
           const targetId = getOrMakeSubdeck(c.deck_path || parsed.title);
+          if (existingUidCard) {
+            existingUidCard.deck_id = targetId;
+            existingUidCard.updated_at_ms = nowMs;
+            continue;
+          }
           const sig = `${targetId}:::${String(c.front || "").trim()}:::${String(c.back || "").trim()}`;
-          if (existingCardSigs.has(sig)) {
+          if (!importedUid && existingCardSigs.has(sig)) {
             skippedDuplicatesCount++;
             continue;
           }
-          existingCardSigs.add(sig);
+          if (!importedUid) existingCardSigs.add(sig);
           const hasReviewHistory = Number(c.reps || 0) > 0 || c.state && c.state !== "new";
           const newCardId = state.nextCardId++;
-          state.cards.push({
+          const uid = importedUid || generateUniqueStableId("card", state.cards, "uid");
+          const inserted = {
             ...c,
             id: newCardId,
-            uid: c.uid || `card-${nowMs}-${newCardId}`,
+            uid,
             deck_id: targetId,
             suspended: Boolean(c.suspended),
             taught: c.taught !== void 0 ? Boolean(c.taught) : hasReviewHistory,
@@ -11915,13 +13401,15 @@ if (window.Farolingo) {
             created_at_ms: nowMs,
             updated_at_ms: nowMs,
             fsrs_updated_at_ms: nowMs
-          });
+          };
+          state.cards.push(inserted);
+          if (importedUid) existingCardByUid.set(importedUid, inserted);
           addedCount++;
         }
         await saveStateAsync(state);
         return jsonResponse({
           ok: true,
-          deckId: Object.values(deckIdByPath)[0] || null,
+          deckId: deckIdByPath.values().next().value || null,
           title: parsed.title,
           importedCount: addedCount,
           skippedDuplicatesCount,
@@ -11959,13 +13447,29 @@ if (window.Farolingo) {
     ({ pathname, method }) => pathname === "/api/cards" && method === "POST",
     async ({ body, nowMs, state }) => {
       const incomingDeckRef = body.deck_id ?? body.deckId;
-      const rawDeckId = incomingDeckRef && incomingDeckRef !== "__new__" ? Number(incomingDeckRef) : null;
-      let deckId = Number.isFinite(rawDeckId) && rawDeckId > 0 ? rawDeckId : null;
+      const hasDeckRef = incomingDeckRef !== void 0 && incomingDeckRef !== null && incomingDeckRef !== "" && incomingDeckRef !== "__new__";
+      const rawDeckId = hasDeckRef ? Number(incomingDeckRef) : null;
+      let deckId = Number.isSafeInteger(rawDeckId) && rawDeckId > 0 ? rawDeckId : null;
+      if (hasDeckRef && !deckId) {
+        return jsonResponse({ error: "Baralho de destino inválido." }, 400);
+      }
       const requestedNewDeckTitle = normDeckPath(body.new_deck_title || body.newDeckTitle || "");
+      const rawFront = String(body.front || "").trim();
+      const rawBack = String(body.back || "").trim();
+      const wantReverse = Boolean(body.createReverse || body.mode === "reverse");
+      const isCloze = body.mode === "cloze" || body.note_type === "cloze" || body.card_type === "cloze" || /\{\{c\d+::/i.test(rawFront) || /\{\{c\d+::/i.test(String(body.cloze_sentence || ""));
+      if (!rawFront) {
+        return jsonResponse({ error: "Preencha a frente (ou frase Cloze) do cartão." }, 400);
+      }
+      if (!isCloze && !rawBack) {
+        return jsonResponse({ error: "Preencha o verso (resposta) do cartão." }, 400);
+      }
       if (!deckId && requestedNewDeckTitle) {
-        const existingDeck = (state.decks || []).find(
-          (d) => normDeckPath(d.title).toLowerCase() === requestedNewDeckTitle.toLowerCase()
-        );
+        const exactMatches = findDecksByExactPath(state.decks, requestedNewDeckTitle);
+        if (exactMatches.length > 1) {
+          return jsonResponse({ error: "Caminho de baralho ambíguo; informe deckId." }, 409);
+        }
+        const existingDeck = exactMatches[0] || null;
         if (existingDeck) {
           deckId = existingDeck.id;
           existingDeck.updated_at_ms = nowMs;
@@ -11973,8 +13477,8 @@ if (window.Farolingo) {
           deckId = state.nextDeckId++;
           state.decks.push({
             id: deckId,
-            uid: `deck-${nowMs}-${deckId}`,
-            slug: `deck-${nowMs}`,
+            uid: generateUniqueStableId("deck", state.decks, "uid"),
+            slug: generateUniqueStableId("deck", state.decks, "slug"),
             title: requestedNewDeckTitle,
             description: "Baralho personalizado criado manualmente.",
             category: requestedNewDeckTitle.includes("::") ? requestedNewDeckTitle.split("::")[0] : "Personalizado",
@@ -11993,16 +13497,6 @@ if (window.Farolingo) {
       const targetDeck = (state.decks || []).find((d) => d.id === deckId);
       if (!targetDeck) {
         return jsonResponse({ error: "Baralho de destino não encontrado." }, 404);
-      }
-      const rawFront = String(body.front || "").trim();
-      const rawBack = String(body.back || "").trim();
-      const wantReverse = Boolean(body.createReverse || body.mode === "reverse");
-      const isCloze = body.mode === "cloze" || body.note_type === "cloze" || body.card_type === "cloze" || /\{\{c\d+::/i.test(rawFront) || /\{\{c\d+::/i.test(String(body.cloze_sentence || ""));
-      if (!rawFront) {
-        return jsonResponse({ error: "Preencha a frente (ou frase Cloze) do cartão." }, 400);
-      }
-      if (!isCloze && !rawBack) {
-        return jsonResponse({ error: "Preencha o verso (resposta) do cartão." }, 400);
       }
       const cleanTags = (Array.isArray(body.tags) ? body.tags : []).map((t) => String(t).toLowerCase().trim().replace(/^#+/, "").replace(/\s+/g, "-")).filter(Boolean);
       let baseTemplate;
@@ -12057,7 +13551,7 @@ if (window.Farolingo) {
           tags: cleanTags
         };
       }
-      const expanded = isCloze ? expandMultiClozeSiblings(baseTemplate, nowMs) : [baseTemplate];
+      const expanded = isCloze ? expandMultiClozeSiblings(baseTemplate, nowMs, state.cards) : [baseTemplate];
       const desiredRetention = targetDeck.exam_mode ? 0.95 : 0.9;
       const createdHydrated = [];
       for (const item of expanded) {
@@ -12067,7 +13561,7 @@ if (window.Farolingo) {
         const inserted = {
           ...item,
           id: cardId,
-          uid: `card-${nowMs}-${cardId}`,
+          uid: generateUniqueStableId("card", state.cards, "uid"),
           deck_id: deckId,
           word_bank: {
             correctBlocks: correctWbBlocks,
@@ -12107,7 +13601,7 @@ if (window.Farolingo) {
             revInserted = {
               ...rev,
               id: revId,
-              uid: `card-${nowMs}-${revId}`,
+              uid: generateUniqueStableId("card", state.cards, "uid"),
               created_at_ms: nowMs,
               updated_at_ms: nowMs,
               fsrs_updated_at_ms: nowMs
@@ -12232,7 +13726,14 @@ if (window.Farolingo) {
       const cardId = Number(pathname.split("/")[3]);
       const target = state.cards.find((c) => c.id === cardId);
       if (!target) return jsonResponse({ error: "Não encontrado" }, 404);
-      if (body.deck_id) target.deck_id = Number(body.deck_id);
+      const requestedDeckId = body.deck_id ?? body.deckId;
+      if (requestedDeckId !== void 0) {
+        const nextDeckId = Number(requestedDeckId);
+        if (!Number.isSafeInteger(nextDeckId) || !state.decks.some((d) => d.id === nextDeckId)) {
+          return jsonResponse({ error: "Baralho de destino não encontrado." }, 404);
+        }
+        target.deck_id = nextDeckId;
+      }
       if (body.card_type !== void 0) target.card_type = String(body.card_type);
       if (body.note_type !== void 0) target.note_type = String(body.note_type);
       if (body.title !== void 0) target.title = String(body.title).trim();
@@ -12290,7 +13791,7 @@ if (window.Farolingo) {
         const revTemplate = buildReverseSiblingCard(target, deckCards, nowMs);
         if (revTemplate) {
           const revId = state.nextCardId++;
-          createdReverse = { ...revTemplate, id: revId, uid: `card-${nowMs}-${revId}` };
+          createdReverse = { ...revTemplate, id: revId, uid: generateUniqueStableId("card", state.cards, "uid") };
           state.cards.push(createdReverse);
         }
       }
@@ -12317,6 +13818,9 @@ if (window.Farolingo) {
     }
   }
   function normalizeImportedSnapshot(payload = {}) {
+    if (payload?.format === "farolingo-backup-v1" && payload.state) {
+      payload = payload.state;
+    }
     const incDecks = Array.isArray(payload.decks) ? payload.decks : [];
     const incCards = (Array.isArray(payload.cards) ? payload.cards : []).map((c) => ({
       ...c,
@@ -12493,9 +13997,11 @@ if (window.Farolingo) {
     async ({ body, nowMs, state }) => {
       const cleanTitle = normDeckPath(body.title || "");
       if (!cleanTitle) return jsonResponse({ error: "Informe o nome da pasta ou baralho." }, 400);
+      const deckUid = generateUniqueStableId("deck", state.decks, "uid");
+      const deckSlug = generateUniqueStableId("deck", state.decks, "slug");
       const newDeck = {
         id: state.nextDeckId++,
-        slug: `deck-${nowMs}`,
+        slug: deckSlug,
         title: cleanTitle,
         description: body.description || "Baralho organizado em pastas estilo Anki.",
         category: cleanTitle.includes("::") ? cleanTitle.split("::")[0] : body.category || "Personalizado",
@@ -12506,7 +14012,7 @@ if (window.Farolingo) {
         crowns: 0,
         created_at: nowMs,
         updated_at_ms: nowMs,
-        uid: `deck-${nowMs}-${state.decks.length + 1}`
+        uid: deckUid
       };
       state.decks.push(newDeck);
       await saveStateAsync(state);
@@ -12557,8 +14063,8 @@ if (window.Farolingo) {
             updated_at_ms: nowMs
           };
         }
-        const directDeck = state.decks.find((d) => normDeckPath(d.title) === prefix);
-        if (directDeck) {
+        for (const directDeck of state.decks) {
+          if (normDeckPath(directDeck.title) !== prefix) continue;
           if (body?.reset) {
             directDeck.icon = "📁";
             directDeck.color = "#4f46e5";
@@ -12826,6 +14332,12 @@ if (window.Farolingo) {
         await saveStateAsync(state);
         return jsonResponse({ ok: true, removed: true, examPlans: evaluateAllExamPlans(state, nowMs) });
       }
+      if (parseLocalIsoDateMs(body.examDateIso) === null) {
+        return jsonResponse({ error: "Data de prova inválida; use YYYY-MM-DD com uma data civil real." }, 400);
+      }
+      if (scopeType === "deck" && !state.decks.some((d) => d.id === targetRef)) {
+        return jsonResponse({ error: "Baralho do plano não encontrado." }, 404);
+      }
       delete state.deletedExamPlans[key];
       state.examPlans[key] = {
         key,
@@ -12865,7 +14377,7 @@ if (window.Farolingo) {
   addRoute(
     ({ pathname, method }) => pathname === "/api/vacation/pause" && method === "POST",
     async ({ body, nowMs, state }) => {
-      const days = Number(body.days || 3);
+      const days = body.days === void 0 || body.days === null || body.days === "" ? 3 : Number(body.days);
       const vacation = pauseStudyQueue(state, days, nowMs);
       await saveStateAsync(state);
       return jsonResponse({ ok: true, vacation });
@@ -12911,8 +14423,8 @@ if (window.Farolingo) {
       const newCard = {
         ...original,
         id: secondId,
-        uid: `card-${nowMs}-${secondId}`,
-        note_id: `note-split-${nowMs}-${secondId}`,
+        uid: generateUniqueStableId("card", state.cards, "uid"),
+        note_id: generateUniqueStableId("note", state.cards, "note_id"),
         card_ord: 0,
         is_reversed_sibling: false,
         title: String(second.title || original.title).trim(),
@@ -12974,6 +14486,12 @@ if (window.Farolingo) {
       if (ids.size === 0) return jsonResponse({ ok: true, affected: 0 });
       const action = String(body.action || "");
       let affected = 0;
+      if (action === "move") {
+        const targetDeckId = Number(body.targetDeckId);
+        if (!Number.isSafeInteger(targetDeckId) || !state.decks.some((d) => d.id === targetDeckId)) {
+          return jsonResponse({ error: "Baralho de destino não encontrado." }, 404);
+        }
+      }
       if (action === "delete") {
         affected = moveCardsToTrash(state, ids, nowMs);
         await saveStateAsync(state);
@@ -13026,7 +14544,7 @@ if (window.Farolingo) {
           const rev = buildReverseSiblingCard(card, deckCards, nowMs);
           if (rev) {
             const revId = state.nextCardId++;
-            state.cards.push({ ...rev, id: revId, uid: `card-${nowMs}-${revId}` });
+            state.cards.push({ ...rev, id: revId, uid: generateUniqueStableId("card", state.cards, "uid") });
             affected += 1;
           }
         }
@@ -13190,221 +14708,6 @@ if (window.Farolingo) {
     }
   );
 
-  // js/core/materials-tree.js
-  function normalizeMaterialFolderPath(rawPath = "") {
-    return String(rawPath || "").replace(/[\\/]+/g, "::").split("::").map((part) => part.trim()).filter(Boolean).join("::");
-  }
-  function formatBytesHuman(bytes = 0) {
-    const n = Math.max(0, Number(bytes || 0));
-    if (n < 1024) return `${n} B`;
-    if (n < 1024 * 1024) return `${Math.max(1, Math.round(n / 1024))} KB`;
-    return `${(n / (1024 * 1024)).toFixed(1).replace(".", ",")} MB`;
-  }
-  function detectMaterialKind(fileName = "", mimeType = "") {
-    const lower = String(fileName || "").trim().toLowerCase();
-    const mime = String(mimeType || "").trim().toLowerCase();
-    if (lower.endsWith(".html") || lower.endsWith(".htm") || mime === "text/html") {
-      return "html";
-    }
-    if (lower.endsWith(".pdf") || mime === "application/pdf") {
-      return "pdf";
-    }
-    if (/\.(png|jpe?g|webp|gif|svg|bmp)$/i.test(lower) || mime.startsWith("image/")) {
-      return "image";
-    }
-    if (lower.endsWith(".docx")) return "docx";
-    if (lower.endsWith(".pptx")) return "pptx";
-    return "markdown";
-  }
-  function getMaterialKindMeta(kind = "html") {
-    if (kind === "html") {
-      return { badge: "HTML", label: "Página HTML", tone: "indigo" };
-    }
-    if (kind === "pdf") {
-      return { badge: "PDF", label: "Documento PDF", tone: "rose" };
-    }
-    if (kind === "image") {
-      return { badge: "IMG", label: "Imagem / Esquema", tone: "amber" };
-    }
-    return { badge: "NOTA", label: "Anotação / Texto", tone: "emerald" };
-  }
-  function extractMaterialPreviewSnippet(kind, content = "") {
-    if (kind === "pdf" || kind === "image") return "";
-    const plain = String(content || "").replace(/<style[\s\S]*?<\/style>/gi, " ").replace(/<script[\s\S]*?<\/script>/gi, " ").replace(/<[^>]+>/g, " ").replace(/\s+/g, " ").trim();
-    return plain.slice(0, 180);
-  }
-  function buildResponsiveHtmlDocument(rawHtml = "", { fitMobile = true, zoomPct = 100 } = {}) {
-    const src = String(rawHtml || "");
-    const safeZoom = Math.max(50, Math.min(220, Number(zoomPct || 100)));
-    const zoomStyle = safeZoom !== 100 ? `html { zoom: ${(safeZoom / 100).toFixed(2)}; }` : "";
-    const sandboxStorageShim = `<script id="farolingo-sandbox-storage-shim">
-(function(){
-  function memStore(){
-    var m = Object.create(null);
-    return {
-      getItem: function(k){ return Object.prototype.hasOwnProperty.call(m, k) ? m[k] : null; },
-      setItem: function(k, v){ m[String(k)] = String(v); },
-      removeItem: function(k){ delete m[String(k)]; },
-      clear: function(){ m = Object.create(null); },
-      key: function(i){ return Object.keys(m)[i] || null; },
-      get length(){ return Object.keys(m).length; }
-    };
-  }
-  try { void window.localStorage.length; } catch (_) {
-    try { Object.defineProperty(window, 'localStorage', { value: memStore(), configurable: true }); } catch (_) {}
-  }
-  try { void window.sessionStorage.length; } catch (_) {
-    try { Object.defineProperty(window, 'sessionStorage', { value: memStore(), configurable: true }); } catch (_) {}
-  }
-})();
-<\/script>`;
-    const responsiveHelperCss = `
-${sandboxStorageShim}
-<style id="farolingo-material-helper">
-  *, *::before, *::after { box-sizing: border-box; }
-  html { min-height: 100%; -webkit-text-size-adjust: 100%; ${zoomStyle} }
-  body { min-height: 100vh; margin-bottom: 0; }
-  ${fitMobile ? `
-  body { overflow-wrap: break-word; word-break: normal; max-width: 100%; }
-  img, svg, video, canvas, iframe { max-width: 100% !important; height: auto; }
-  pre, code { max-width: 100%; overflow-x: auto; }
-  table { display: block; max-width: 100%; overflow-x: auto; }
-  ` : ""}
-</style>`.trim();
-    const viewportMeta = '<meta name="viewport" content="width=device-width, initial-scale=1.0, maximum-scale=5.0">';
-    const hasHtmlTag = /<html[\s>]/i.test(src);
-    if (!hasHtmlTag) {
-      return `<!DOCTYPE html>
-<html lang="pt-BR">
-<head>
-  <meta charset="UTF-8">
-  ${viewportMeta}
-  <style>
-    body {
-      margin: 0;
-      padding: 1.25rem clamp(1rem, 3vw, 2.25rem);
-      font-family: 'Plus Jakarta Sans', system-ui, -apple-system, sans-serif;
-      line-height: 1.65;
-      color: #0f172a;
-      background: #ffffff;
-    }
-  </style>
-  ${responsiveHelperCss}
-</head>
-<body>
-${src}
-</body>
-</html>`;
-    }
-    let output = src;
-    if (!/<meta[^>]+name=["']viewport["']/i.test(output)) {
-      if (/<head[\s>]/i.test(output)) {
-        output = output.replace(/<head([^>]*)>/i, `<head$1>
-${viewportMeta}`);
-      } else {
-        output = output.replace(/<html([^>]*)>/i, `<html$1><head>${viewportMeta}</head>`);
-      }
-    }
-    if (!/<meta[^>]+charset=/i.test(output)) {
-      output = output.replace(/<head([^>]*)>/i, '<head$1>\n<meta charset="UTF-8">');
-    }
-    if (/<\/head>/i.test(output)) {
-      output = output.replace(/<\/head>/i, `${responsiveHelperCss}
-</head>`);
-    } else {
-      output = `${responsiveHelperCss}
-${output}`;
-    }
-    return output;
-  }
-  function buildMaterialsFolderTree(materials = [], explicitFolders = []) {
-    const folderMap = /* @__PURE__ */ new Map();
-    function ensureFolderNode(rawFolderPath) {
-      const clean = normalizeMaterialFolderPath(rawFolderPath);
-      if (!clean) return null;
-      const parts = clean.split("::");
-      let parentNode = null;
-      let acc = "";
-      for (let i = 0; i < parts.length; i++) {
-        acc = i === 0 ? parts[0] : `${acc}::${parts[i]}`;
-        let node = folderMap.get(acc);
-        if (!node) {
-          node = {
-            name: parts[i],
-            fullPath: acc,
-            depth: i,
-            childrenMap: /* @__PURE__ */ new Map(),
-            children: [],
-            directItems: [],
-            totalItemsCount: 0
-          };
-          folderMap.set(acc, node);
-          if (parentNode) {
-            parentNode.childrenMap.set(acc, node);
-          }
-        }
-        parentNode = node;
-      }
-      return parentNode;
-    }
-    for (const folderPath of explicitFolders || []) {
-      ensureFolderNode(folderPath);
-    }
-    const rootItems = [];
-    for (const item of materials || []) {
-      const folderPath = normalizeMaterialFolderPath(item.folder || "");
-      if (!folderPath) {
-        rootItems.push(item);
-      } else {
-        const node = ensureFolderNode(folderPath);
-        if (node) node.directItems.push(item);
-      }
-    }
-    function finalizeNode(node) {
-      node.children = Array.from(node.childrenMap.values()).sort((a, b) => a.name.localeCompare(b.name, "pt-BR")).map(finalizeNode);
-      node.directItems.sort((a, b) => {
-        if (Boolean(b.pinned) !== Boolean(a.pinned)) return b.pinned ? 1 : -1;
-        return String(a.title || "").localeCompare(String(b.title || ""), "pt-BR");
-      });
-      const childTotal = node.children.reduce((acc, ch) => acc + ch.totalItemsCount, 0);
-      node.totalItemsCount = node.directItems.length + childTotal;
-      delete node.childrenMap;
-      return node;
-    }
-    const rootFolders = Array.from(folderMap.values()).filter((n) => n.depth === 0).sort((a, b) => a.name.localeCompare(b.name, "pt-BR")).map(finalizeNode);
-    rootItems.sort((a, b) => {
-      if (Boolean(b.pinned) !== Boolean(a.pinned)) return b.pinned ? 1 : -1;
-      return String(a.title || "").localeCompare(String(b.title || ""), "pt-BR");
-    });
-    return {
-      rootFolders,
-      rootItems,
-      allFolderPaths: Array.from(folderMap.keys()).sort((a, b) => a.localeCompare(b, "pt-BR")),
-      findFolder(targetPath) {
-        const clean = normalizeMaterialFolderPath(targetPath);
-        if (!clean) return null;
-        let queue = [...rootFolders];
-        while (queue.length > 0) {
-          const cur = queue.shift();
-          if (cur.fullPath === clean) return cur;
-          if (clean.startsWith(`${cur.fullPath}::`)) {
-            queue = [...cur.children];
-          }
-        }
-        return null;
-      }
-    };
-  }
-  registerOnAG({
-    buildMaterialsFolderTree,
-    buildResponsiveHtmlDocument,
-    detectMaterialKind,
-    extractMaterialPreviewSnippet,
-    formatBytesHuman,
-    getMaterialKindMeta,
-    normalizeMaterialFolderPath
-  });
-
   // js/api/routes/16-materials.js
   function ensureMaterialsState(state) {
     if (!Array.isArray(state.materials)) state.materials = [];
@@ -13469,7 +14772,7 @@ ${output}`;
         const id = state.nextMaterialId++;
         const record = {
           id,
-          uid: `mat-${nowMs}-${id}-${idx}`,
+          uid: generateUniqueStableId("mat", state.materials, "uid"),
           title,
           folder,
           kind,
@@ -13633,6 +14936,17 @@ ${output}`;
         const cur = normalizeMaterialFolderPath(m.folder || "");
         return cur === prefix || cur.startsWith(`${prefix}::`);
       }).map((m) => m.id);
+      const knownFolders = [
+        ...state.materialFolders,
+        ...Object.keys(state.materialFolderCreatedAt || {}),
+        ...state.materials.map((m) => m.folder || "")
+      ].map(normalizeMaterialFolderPath).filter(Boolean);
+      const folderExists = knownFolders.some(
+        (folder) => folder === prefix || folder.startsWith(`${prefix}::`)
+      );
+      if (!folderExists && idsToTrash.length === 0) {
+        return jsonResponse({ error: "Pasta não encontrada." }, 404);
+      }
       moveMaterialsToTrash(state, idsToTrash, nowMs);
       if (!state.deletedMaterialFolders || typeof state.deletedMaterialFolders !== "object") {
         state.deletedMaterialFolders = {};
@@ -13732,7 +15046,7 @@ ${output}`;
       const newCard = {
         ...revTemplate,
         id: newId,
-        uid: `card-${nowMs}-${newId}`
+        uid: generateUniqueStableId("card", state.cards, "uid")
       };
       state.cards.push(newCard);
       await saveStateAsync(state);
@@ -13761,7 +15075,7 @@ ${output}`;
           state.cards.push({
             ...rev,
             id: newId,
-            uid: `card-${nowMs}-${newId}`
+            uid: generateUniqueStableId("card", state.cards, "uid")
           });
           createdCount++;
         }
@@ -13791,15 +15105,16 @@ ${output}`;
           case "createDeck": {
             const clean = normDeckPath(params.deck || "");
             if (!clean) return reply(null, "Deck name is required");
-            const existing = state.decks.find(
-              (d) => normDeckPath(d.title).toLowerCase() === clean.toLowerCase()
-            );
-            if (existing) return reply(existing.id);
+            const exactMatches = findDecksByExactPath(state.decks, clean);
+            if (exactMatches.length > 1) {
+              return reply(null, "Deck name is ambiguous; use a numeric deck id.");
+            }
+            if (exactMatches[0]) return reply(exactMatches[0].id);
             const newId = state.nextDeckId++;
             state.decks.push({
               id: newId,
-              uid: `deck-${nowMs}-${newId}`,
-              slug: `ac-deck-${nowMs}-${newId}`,
+              uid: generateUniqueStableId("deck", state.decks, "uid"),
+              slug: generateUniqueStableId("deck", state.decks, "slug"),
               title: clean,
               description: "Criado via AnkiConnect",
               category: clean.split("::")[0] || "Geral",
@@ -13871,17 +15186,15 @@ ${output}`;
                 continue;
               }
               const expandedCards = [];
-              const noteId = nowMs * 100 + Math.floor(Math.random() * 99) + createdNoteIds.length;
+              const noteId = generateUniqueStableId("note", state.cards, "note_id");
               for (const c of parsed.decks[0].cards) {
                 const multi = expandMultiClozeSiblings({ ...c, note_id: String(noteId) }, nowMs);
                 expandedCards.push(...multi);
               }
               parsed.decks[0].cards = expandedCards;
-              commitParsedHierarchicalDecks(state, parsed, { nowMs, mergeExisting: true });
+              const committed = commitParsedHierarchicalDecks(state, parsed, { nowMs, mergeExisting: true });
               if (/reversed/i.test(modelName)) {
-                const targetDeck = state.decks.find(
-                  (d) => normDeckPath(d.title).toLowerCase() === deckName.toLowerCase()
-                );
+                const targetDeck = state.decks.find((d) => d.id === committed.firstDeckId);
                 if (targetDeck) {
                   const deckCards = state.cards.filter((c) => c.deck_id === targetDeck.id);
                   const lastAdded = deckCards[deckCards.length - 1];
@@ -13890,7 +15203,11 @@ ${output}`;
                     const rev = buildReverseSiblingCard(lastAdded, deckCards, nowMs);
                     if (rev) {
                       const revId = state.nextCardId++;
-                      state.cards.push({ ...rev, id: revId, uid: `card-${nowMs}-${revId}` });
+                      state.cards.push({
+                        ...rev,
+                        id: revId,
+                        uid: generateUniqueStableId("card", state.cards, "uid")
+                      });
                     }
                   }
                 }
@@ -13983,15 +15300,7 @@ ${output}`;
     isLocalOnly: true
   };
   function generateCryptographicOAuthSid() {
-    try {
-      if (typeof crypto !== "undefined" && crypto.getRandomValues) {
-        const b = new Uint8Array(24);
-        crypto.getRandomValues(b);
-        return "sid-" + Array.from(b).map((x) => x.toString(16).padStart(2, "0")).join("");
-      }
-    } catch {
-    }
-    return `sid-${Date.now().toString(36)}-${Math.random().toString(36).slice(2)}${Math.random().toString(36).slice(2)}`;
+    return generateStableId("sid");
   }
   function isDesktopLocalhost() {
     if (typeof window !== "undefined" && window.FarolingoAndroidBridge) return true;
@@ -14583,6 +15892,12 @@ ${output}`;
     "wss://broker.hivemq.com:8884/mqtt"
   ];
   var CHUNK_RAW_BYTES = 18e3;
+  var MAX_RELAY_CHUNKS = 1024;
+  var RELAY_PROTOCOL_VERSION = 2;
+  var RELAY_DEVICE_HEADER_FLAG = 128;
+  var RELAY_PACKET_HEADER_FLAG = 64;
+  var RELAY_PACKET_ID_BYTES = 16;
+  var RELAY_MAX_DEVICE_BYTES = 1024;
   var MAX_INLINE_MATERIAL_BASE64_CHARS = 36e4;
   var P2P_SLICE_CHARS = 48e3;
   var PING_INTERVAL_MS = 25e3;
@@ -14614,6 +15929,24 @@ ${output}`;
       offset += a.length;
     }
     return out;
+  }
+  function encodeRelayDeviceTopic(deviceId2) {
+    const bytes = new TextEncoder().encode(String(deviceId2 || ""));
+    return Array.from(bytes, (byte) => byte.toString(16).padStart(2, "0")).join("");
+  }
+  function getRelayPacketTopics(baseTopic, deviceId2) {
+    const deviceSegment = encodeRelayDeviceTopic(deviceId2);
+    return {
+      meta: `${baseTopic}/v2/meta/${deviceSegment}`,
+      chunkPrefix: `${baseTopic}/v2/c/${deviceSegment}`,
+      chunk: (idx) => `${baseTopic}/v2/c/${deviceSegment}/${idx}`
+    };
+  }
+  function relayPacketKey(deviceId2, rev, packetId = "") {
+    return JSON.stringify([String(deviceId2 || "legacy"), Number(rev), String(packetId || "")]);
+  }
+  function revisionDeviceKey(deviceId2) {
+    return deviceId2 ? `device:${deviceId2}` : "legacy:unknown";
   }
   function buildMqttConnectPacket(clientId, keepAliveSec = 45) {
     const proto = encodeMqttString("MQTT");
@@ -14712,6 +16045,19 @@ ${output}`;
   }
   var RELAY_SECRET_PREFIX = "farolingo_relay_secret_v1:";
   var memoryRelaySecrets = /* @__PURE__ */ new Map();
+  function purgeLegacyRelayPairingSecrets() {
+    try {
+      if (typeof localStorage === "undefined") return;
+      const legacyKeys = [];
+      for (let index = 0; index < localStorage.length; index += 1) {
+        const key = localStorage.key(index);
+        if (key?.startsWith(RELAY_SECRET_PREFIX)) legacyKeys.push(key);
+      }
+      for (const key of legacyKeys) localStorage.removeItem(key);
+    } catch {
+    }
+  }
+  purgeLegacyRelayPairingSecrets();
   function generateRandomRelaySecret() {
     const bytes = new Uint8Array(32);
     crypto.getRandomValues(bytes);
@@ -14720,39 +16066,17 @@ ${output}`;
   function getOrCreateRelayPairingSecret(uid) {
     const cleanUid = String(uid || "").trim();
     if (!cleanUid) return "";
-    if (memoryRelaySecrets.has(cleanUid)) return memoryRelaySecrets.get(cleanUid);
-    const storageKey = `${RELAY_SECRET_PREFIX}${cleanUid}`;
-    try {
-      if (typeof localStorage !== "undefined") {
-        const existing = String(localStorage.getItem(storageKey) || "").trim();
-        if (existing.length >= 32) {
-          memoryRelaySecrets.set(cleanUid, existing);
-          return existing;
-        }
-      }
-    } catch {
+    if (!memoryRelaySecrets.has(cleanUid)) {
+      memoryRelaySecrets.set(cleanUid, generateRandomRelaySecret());
     }
-    const fresh = generateRandomRelaySecret();
-    memoryRelaySecrets.set(cleanUid, fresh);
-    try {
-      if (typeof localStorage !== "undefined") {
-        localStorage.setItem(storageKey, fresh);
-      }
-    } catch {
-    }
-    return fresh;
+    return memoryRelaySecrets.get(cleanUid);
   }
   function setRelayPairingSecret(uid, secret) {
     const cleanUid = String(uid || "").trim();
     const cleanSecret = String(secret || "").trim();
-    if (!cleanUid || cleanSecret.length < 32) return false;
-    memoryRelaySecrets.set(cleanUid, cleanSecret);
-    try {
-      if (typeof localStorage !== "undefined") {
-        localStorage.setItem(`${RELAY_SECRET_PREFIX}${cleanUid}`, cleanSecret);
-      }
-    } catch {
-    }
+    if (!cleanUid || !/^[0-9a-f]{64}$/i.test(cleanSecret)) return false;
+    memoryRelaySecrets.set(cleanUid, cleanSecret.toLowerCase());
+    purgeLegacyRelayPairingSecrets();
     return true;
   }
   function rotateRelayPairingSecret(uid) {
@@ -14764,7 +16088,11 @@ ${output}`;
     const cleanUid = String(uid || "").trim();
     const cleanEmail = normalizeAccountEmail(email);
     if (!cleanUid) return null;
-    const pairingSecret = String(explicitSecret || "").trim() || getOrCreateRelayPairingSecret(cleanUid);
+    const requestedSecret = String(explicitSecret || "").trim();
+    const pairingSecret = requestedSecret ? requestedSecret.toLowerCase() : getOrCreateRelayPairingSecret(cleanUid);
+    if (!/^[0-9a-f]{64}$/.test(pairingSecret)) {
+      throw new Error("A chave de pareamento relay deve conter 256 bits (64 caracteres hexadecimais).");
+    }
     const baseSecret = `farolingo-e2ee-v4::${cleanUid}::${cleanEmail}::${pairingSecret}`;
     const enc = new TextEncoder();
     const keyMaterial = await crypto.subtle.importKey(
@@ -14846,6 +16174,19 @@ ${output}`;
     return new TextDecoder().decode(rawBuf);
   }
   async function packStateIntoEncryptedChunks(aesKey, state, revNumber, deviceId2) {
+    if (!state || typeof state !== "object") throw new Error("Estado inválido para o relay.");
+    const cleanDeviceId = String(deviceId2 ?? "").trim();
+    const deviceBytes = new TextEncoder().encode(cleanDeviceId);
+    if (deviceBytes.length === 0 || deviceBytes.length > RELAY_MAX_DEVICE_BYTES) {
+      throw new Error("deviceId inválido para o relay.");
+    }
+    const revision = Number(revNumber);
+    if (!Number.isInteger(revision) || revision < 0 || revision > 4294967295) {
+      throw new Error("Revisão inválida para o relay.");
+    }
+    if (typeof crypto === "undefined" || typeof crypto.getRandomValues !== "function") {
+      throw new Error("Criptografia segura indisponível para o relay.");
+    }
     const snapshotClone = {
       ...state,
       materials: (state.materials || []).map((m) => {
@@ -14858,46 +16199,117 @@ ${output}`;
     const jsonStr = JSON.stringify(snapshotClone);
     const { bytes: compressedBytes, gzipped } = await compressTextGzip(jsonStr);
     const totalChunks = Math.max(1, Math.ceil(compressedBytes.length / CHUNK_RAW_BYTES));
+    if (totalChunks > MAX_RELAY_CHUNKS) {
+      const err = new Error("Estado grande demais para o relay; use backup/P2P.");
+      err.code = "RELAY_STATE_TOO_LARGE";
+      throw err;
+    }
+    const packetIdBytes = crypto.getRandomValues(new Uint8Array(RELAY_PACKET_ID_BYTES));
+    const packetId = toHex(packetIdBytes);
     const encryptedChunks = [];
     for (let idx = 0; idx < totalChunks; idx++) {
       const slice = compressedBytes.subarray(idx * CHUNK_RAW_BYTES, (idx + 1) * CHUNK_RAW_BYTES);
-      const hdr = new Uint8Array(9);
+      const headerLength = 11 + deviceBytes.length + RELAY_PACKET_ID_BYTES;
+      const hdr = new Uint8Array(headerLength);
       const dv = new DataView(hdr.buffer);
-      dv.setUint32(0, revNumber >>> 0, false);
+      dv.setUint32(0, revision, false);
       dv.setUint16(4, idx, false);
       dv.setUint16(6, totalChunks, false);
-      hdr[8] = gzipped ? 1 : 0;
+      hdr[8] = (gzipped ? 1 : 0) | RELAY_DEVICE_HEADER_FLAG | RELAY_PACKET_HEADER_FLAG;
+      dv.setUint16(9, deviceBytes.length, false);
+      hdr.set(deviceBytes, 11);
+      hdr.set(packetIdBytes, 11 + deviceBytes.length);
       const encChunk = await encryptRelayBytes(aesKey, concatBytes(hdr, slice));
       encryptedChunks.push(encChunk);
     }
     const metaJson = new TextEncoder().encode(
       JSON.stringify({
-        rev: revNumber >>> 0,
+        protocol: RELAY_PROTOCOL_VERSION,
+        rev: revision,
         updatedAt: Date.now(),
-        deviceId: deviceId2,
+        deviceId: cleanDeviceId,
         totalChunks,
-        gzipped
+        gzipped,
+        packetId
       })
     );
     const encryptedMeta = await encryptRelayBytes(aesKey, metaJson);
-    return { encryptedChunks, encryptedMeta, totalChunks };
+    return {
+      encryptedChunks,
+      encryptedMeta,
+      totalChunks,
+      packetId,
+      deviceId: cleanDeviceId,
+      rev: revision
+    };
   }
   async function unpackEncryptedChunk(aesKey, encryptedBytes) {
     const plain = await decryptRelayBytes(aesKey, encryptedBytes);
     if (!plain || plain.length < 9) return null;
     const dv = new DataView(plain.buffer, plain.byteOffset, plain.byteLength);
+    const flags = plain[8];
+    if ((flags & ~193) !== 0) return null;
+    if (flags & RELAY_PACKET_HEADER_FLAG && !(flags & RELAY_DEVICE_HEADER_FLAG)) return null;
+    let dataOffset = 9;
+    let deviceId2 = "";
+    let packetId = "";
+    if (flags & RELAY_DEVICE_HEADER_FLAG) {
+      if (plain.length < 11) return null;
+      const deviceLen = dv.getUint16(9, false);
+      dataOffset = 11 + deviceLen;
+      if (deviceLen === 0 || deviceLen > RELAY_MAX_DEVICE_BYTES || dataOffset > plain.length) {
+        return null;
+      }
+      try {
+        deviceId2 = new TextDecoder("utf-8", { fatal: true }).decode(
+          plain.subarray(11, dataOffset)
+        ).trim();
+      } catch {
+        return null;
+      }
+      if (!deviceId2) return null;
+    }
+    if (flags & RELAY_PACKET_HEADER_FLAG) {
+      if (dataOffset + RELAY_PACKET_ID_BYTES > plain.length) return null;
+      packetId = toHex(plain.subarray(dataOffset, dataOffset + RELAY_PACKET_ID_BYTES));
+      dataOffset += RELAY_PACKET_ID_BYTES;
+    }
     return {
       rev: dv.getUint32(0, false),
       idx: dv.getUint16(4, false),
       total: dv.getUint16(6, false),
-      gzipped: plain[8] === 1,
-      data: plain.subarray(9)
+      gzipped: Boolean(flags & 1),
+      deviceId: deviceId2,
+      packetId,
+      data: plain.subarray(dataOffset)
     };
   }
   async function reassembleUnpackedChunks(chunkEntries) {
-    const sorted = [...chunkEntries].sort((a, b) => a.idx - b.idx);
+    if (!Array.isArray(chunkEntries) || chunkEntries.length === 0) {
+      throw new Error("Pacote relay vazio.");
+    }
+    const first = chunkEntries[0];
+    const total = Number(first?.total);
+    const rev = Number(first?.rev);
+    if (!Number.isInteger(total) || total < 1 || total > MAX_RELAY_CHUNKS || !Number.isInteger(rev) || rev < 0 || rev > 4294967295) {
+      throw new Error("Metadados de fragmentos relay inválidos.");
+    }
+    if (chunkEntries.length !== total) throw new Error("Pacote relay incompleto.");
+    const deviceId2 = String(first?.deviceId || "");
+    const packetId = String(first?.packetId || "");
+    const gzipped = Boolean(first?.gzipped);
+    const seen = /* @__PURE__ */ new Set();
+    for (const part of chunkEntries) {
+      const idx = Number(part?.idx);
+      if (!part || Number(part.rev) !== rev || Number(part.total) !== total || Boolean(part.gzipped) !== gzipped || String(part.deviceId || "") !== deviceId2 || String(part.packetId || "") !== packetId || !Number.isInteger(idx) || idx < 0 || idx >= total || seen.has(idx) || !part.data || typeof part.data.length !== "number" || part.data.length === 0) {
+        throw new Error("Fragmentos relay inconsistentes.");
+      }
+      seen.add(idx);
+    }
+    if (seen.size !== total) throw new Error("Pacote relay com índices ausentes.");
+    const sorted = [...chunkEntries].sort((a, b) => Number(a.idx) - Number(b.idx));
     const combined = concatBytes(...sorted.map((c) => c.data));
-    const jsonStr = await decompressTextGzip(combined, sorted[0]?.gzipped);
+    const jsonStr = await decompressTextGzip(combined, gzipped);
     return JSON.parse(jsonStr);
   }
   function createRealtimeSyncSession({
@@ -14909,6 +16321,9 @@ ${output}`;
     onRemoteMaterialBinary,
     onConnectionChange
   }) {
+    deviceId2 = String(deviceId2 ?? "").trim();
+    if (!deviceId2) throw new Error("deviceId é obrigatório para a sessão do relay.");
+    const sessionDeviceId = deviceId2;
     let destroyed = false;
     let ws = null;
     let brokerIdx = 0;
@@ -14920,9 +16335,17 @@ ${output}`;
     let lastOwnRevCounter = 0;
     let consecutiveFailures = 0;
     let previousPublishedChunkCount = 0;
-    const ownPublishedRevs = /* @__PURE__ */ new Set();
-    const appliedRevs = /* @__PURE__ */ new Set();
+    const ownPublishedPackets = /* @__PURE__ */ new Set();
+    const appliedPackets = /* @__PURE__ */ new Set();
+    const invalidPackets = /* @__PURE__ */ new Set();
+    const processingPackets = /* @__PURE__ */ new Set();
+    const lastAppliedRevByDevice = /* @__PURE__ */ new Map();
     const revBuckets = /* @__PURE__ */ new Map();
+    const metadataByDevice = /* @__PURE__ */ new Map();
+    const metadataByPacket = /* @__PURE__ */ new Map();
+    const legacyMetadataByRev = /* @__PURE__ */ new Map();
+    let mqttChain = Promise.resolve();
+    let publishChain = Promise.resolve();
     const peerConnections = /* @__PURE__ */ new Map();
     const incomingBinaryTransfers = /* @__PURE__ */ new Map();
     function setConnectedState(val) {
@@ -14963,9 +16386,17 @@ ${output}`;
         return String(Number(st.lastModifiedMs || 0));
       }
     }
+    async function readLocalState() {
+      if (typeof getLocalState !== "function") return null;
+      try {
+        return await getLocalState();
+      } catch {
+        return null;
+      }
+    }
     async function announcePresenceAndMaterialNeeds() {
       if (typeof getLocalState !== "function") return;
-      const st = await getLocalState().catch(() => null);
+      const st = await readLocalState();
       if (!st) return;
       const haveLarge = (st.materials || []).filter((m) => m.uid && m.dataBase64 && m.dataBase64.length > 0).map((m) => m.uid).slice(0, 50);
       const needLarge = (st.materials || []).filter((m) => m.uid && !m.dataBase64 && (m.kind === "pdf" || m.kind === "image")).map((m) => m.uid).slice(0, 50);
@@ -14981,7 +16412,7 @@ ${output}`;
         try {
           const msg = JSON.parse(typeof ev.data === "string" ? ev.data : new TextDecoder().decode(ev.data));
           if (msg.type === "mat_req" && typeof getLocalState === "function") {
-            const st = await getLocalState();
+            const st = await readLocalState();
             const mat = (st?.materials || []).find((m) => m.uid === msg.uid && m.dataBase64);
             if (!mat || dc.readyState !== "open") return;
             const total = Math.ceil(mat.dataBase64.length / P2P_SLICE_CHARS);
@@ -15015,7 +16446,7 @@ ${output}`;
       };
       dc.onopen = async () => {
         if (typeof getLocalState !== "function") return;
-        const st = await getLocalState().catch(() => null);
+        const st = await readLocalState();
         for (const m of st?.materials || []) {
           if (m.uid && !m.dataBase64 && (m.kind === "pdf" || m.kind === "image")) {
             dc.send(JSON.stringify({ type: "mat_req", uid: m.uid }));
@@ -15066,7 +16497,7 @@ ${output}`;
       if (!msg || !msg.from || msg.from === deviceId2) return;
       if (msg.to && msg.to !== deviceId2) return;
       if (msg.type === "hello") {
-        const st = typeof getLocalState === "function" ? await getLocalState().catch(() => null) : null;
+        const st = await readLocalState();
         const localDigest = await computeQuickStateDigest(st);
         const localHasAnyData = (st?.decks?.length || 0) > 0 || (st?.cards?.length || 0) > 0 || (st?.materials?.length || 0) > 0 || (st?.revlog?.length || 0) > 0;
         if (localHasAnyData && msg.stateDigest && msg.stateDigest !== localDigest && Date.now() - lastAutoReplyPushAt > 1500) {
@@ -15107,79 +16538,288 @@ ${output}`;
         }
       }
     }
-    async function handleChunkPacket(ctx, payloadBytes) {
+    function boundedAdd(set, value, max = 256) {
+      set.add(value);
+      if (set.size > max) set.delete(set.values().next().value);
+    }
+    function trimMap(map, max = 64) {
+      while (map.size > max) map.delete(map.keys().next().value);
+    }
+    function invalidatePacket(key, reason = "") {
+      revBuckets.delete(key);
+      processingPackets.delete(key);
+      boundedAdd(invalidPackets, key);
+      if (reason) console.warn("[Farolingo Relay] Pacote descartado:", reason);
+    }
+    function bytesEqual(a, b) {
+      return a.length === b.length && a.every((value, index) => value === b[index]);
+    }
+    function metadataMatchesBucket(meta, bucket) {
+      return Boolean(
+        meta && Number(meta.rev) === bucket.rev && Number(meta.totalChunks) === bucket.total && Boolean(meta.gzipped) === bucket.gzipped && (bucket.isLegacy || String(meta.deviceId || "") === bucket.deviceId && String(meta.packetId || "") === bucket.packetId)
+      );
+    }
+    async function applyBucketIfReady(ctx, key) {
+      if (destroyed || processingPackets.has(key) || appliedPackets.has(key) || invalidPackets.has(key)) {
+        return;
+      }
+      const bucket = revBuckets.get(key);
+      if (!bucket || bucket.map.size !== bucket.total) return;
+      let meta;
+      if (bucket.isLegacy) {
+        const legacyEntry = legacyMetadataByRev.get(bucket.rev);
+        if (!legacyEntry) return;
+        if (legacyEntry.ambiguous) {
+          invalidatePacket(key, "metadados legados ambíguos");
+          return;
+        }
+        meta = legacyEntry.meta;
+        if (!metadataMatchesBucket(meta, bucket) || bucket.deviceId && meta.deviceId && bucket.deviceId !== meta.deviceId) {
+          invalidatePacket(key, "metadados legados não correspondem aos fragmentos");
+          return;
+        }
+        bucket.deviceId = meta.deviceId || bucket.deviceId || "legacy";
+      } else {
+        meta = metadataByPacket.get(key);
+        const currentMeta = metadataByDevice.get(bucket.deviceId);
+        if (!meta && currentMeta && relayPacketKey(currentMeta.deviceId, currentMeta.rev, currentMeta.packetId) === key) {
+          meta = currentMeta;
+        }
+        if (!meta) return;
+        if (!metadataMatchesBucket(meta, bucket)) {
+          invalidatePacket(key, "metadados v2 não correspondem aos fragmentos");
+          return;
+        }
+      }
+      const deviceKey = revisionDeviceKey(bucket.deviceId);
+      const previousRev = Number(lastAppliedRevByDevice.get(deviceKey) ?? -1);
+      if (bucket.rev < previousRev) {
+        boundedAdd(appliedPackets, key);
+        revBuckets.delete(key);
+        return;
+      }
+      processingPackets.add(key);
+      let remoteState;
+      try {
+        remoteState = await reassembleUnpackedChunks(Array.from(bucket.map.values()));
+      } catch (err) {
+        invalidatePacket(key, err?.message || "fragmentos inválidos");
+        return;
+      }
+      let applied = false;
+      try {
+        if (destroyed) return;
+        if (typeof onRemoteState === "function") {
+          await onRemoteState(remoteState, {
+            rev: bucket.rev,
+            deviceId: bucket.deviceId,
+            packetId: bucket.packetId || void 0
+          });
+        }
+        if (destroyed) return;
+        boundedAdd(appliedPackets, key);
+        lastAppliedRevByDevice.set(deviceKey, Math.max(previousRev, bucket.rev));
+        revBuckets.delete(key);
+        applied = true;
+      } catch (err) {
+        revBuckets.delete(key);
+        console.warn("[Farolingo Relay] Falha ao aplicar estado remoto:", err?.message || err);
+      } finally {
+        processingPackets.delete(key);
+      }
+      if (applied && !destroyed) {
+        try {
+          await announcePresenceAndMaterialNeeds();
+        } catch {
+        }
+      }
+    }
+    async function handleChunkPacket(ctx, payloadBytes, options = {}) {
       if (!payloadBytes || payloadBytes.length === 0) return;
       const part = await unpackEncryptedChunk(ctx.aesKey, payloadBytes);
-      if (!part || ownPublishedRevs.has(part.rev) || appliedRevs.has(part.rev)) return;
-      let bucket = revBuckets.get(part.rev);
+      if (!part) return;
+      const expectedIdx = options.expectedIdx;
+      if (expectedIdx !== void 0 && Number(part.idx) !== Number(expectedIdx)) return;
+      const isV2 = options.protocol === 2;
+      if (isV2) {
+        if (!part.deviceId || !part.packetId || part.deviceId === sessionDeviceId) return;
+        if (options.deviceSegment !== encodeRelayDeviceTopic(part.deviceId)) return;
+      } else if (part.deviceId || part.packetId) {
+        return;
+      }
+      const rev = Number(part.rev);
+      const total = Number(part.total);
+      const idx = Number(part.idx);
+      if (!Number.isInteger(rev) || rev < 0 || rev > 4294967295 || !Number.isInteger(total) || total < 1 || total > MAX_RELAY_CHUNKS || !Number.isInteger(idx) || idx < 0 || idx >= total) {
+        return;
+      }
+      const key = relayPacketKey(part.deviceId || "legacy", rev, part.packetId || "");
+      if (ownPublishedPackets.has(key) || appliedPackets.has(key) || invalidPackets.has(key) || processingPackets.has(key)) {
+        return;
+      }
+      const deviceKey = revisionDeviceKey(part.deviceId);
+      const previousRev = Number(lastAppliedRevByDevice.get(deviceKey) ?? -1);
+      if (rev < previousRev) {
+        boundedAdd(appliedPackets, key);
+        return;
+      }
+      let bucket = revBuckets.get(key);
+      if (bucket && (bucket.total !== total || bucket.gzipped !== Boolean(part.gzipped) || bucket.deviceId !== (part.deviceId || "") || bucket.packetId !== (part.packetId || ""))) {
+        invalidatePacket(key, "fragmentos conflitantes");
+        return;
+      }
       if (!bucket) {
-        bucket = { total: part.total, map: /* @__PURE__ */ new Map() };
-        revBuckets.set(part.rev, bucket);
-        if (revBuckets.size > 3) {
-          const oldestKey = revBuckets.keys().next().value;
-          revBuckets.delete(oldestKey);
+        bucket = {
+          key,
+          rev,
+          total,
+          gzipped: Boolean(part.gzipped),
+          deviceId: part.deviceId || "",
+          packetId: part.packetId || "",
+          isLegacy: !isV2,
+          map: /* @__PURE__ */ new Map()
+        };
+        revBuckets.set(key, bucket);
+        if (revBuckets.size > 32) {
+          const oldestKey = Array.from(revBuckets.keys()).find((candidate) => !processingPackets.has(candidate));
+          if (oldestKey) revBuckets.delete(oldestKey);
         }
       }
-      bucket.map.set(part.idx, part);
-      if (bucket.map.size === bucket.total) {
-        revBuckets.delete(part.rev);
-        appliedRevs.add(part.rev);
-        if (appliedRevs.size > 64) {
-          appliedRevs.delete(appliedRevs.values().next().value);
+      const previousPart = bucket.map.get(idx);
+      if (previousPart) {
+        if (!bytesEqual(previousPart.data, part.data)) {
+          invalidatePacket(key, "fragmentos duplicados com conteúdo diferente");
         }
-        try {
-          const remoteState = await reassembleUnpackedChunks(Array.from(bucket.map.values()));
-          if (typeof onRemoteState === "function") {
-            await onRemoteState(remoteState, { rev: part.rev });
-          }
-          await announcePresenceAndMaterialNeeds();
-        } catch (err) {
-          console.warn("[Farolingo Relay] Falha ao remontar pacote remoto:", err);
-        }
+        return;
       }
+      bucket.map.set(idx, part);
+      if (bucket.map.size === bucket.total) await applyBucketIfReady(ctx, key);
     }
-    let subscribedChunkCap = 0;
-    function subscribeUpToChunk(ctx, count) {
-      for (let i = subscribedChunkCap; i < count; i++) {
-        sendRawMqtt(buildMqttSubscribePacket(10 + i, `${ctx.baseTopic}/c/${i}`));
-      }
-      if (count > subscribedChunkCap) subscribedChunkCap = count;
-    }
-    async function handleMetaPacket(ctx, payloadBytes) {
+    async function handleMetaPacket(ctx, payloadBytes, kind, topic = "") {
       if (!payloadBytes || payloadBytes.length === 0) return;
       const plain = await decryptRelayBytes(ctx.aesKey, payloadBytes);
       if (!plain) return;
+      let meta;
       try {
-        const meta = JSON.parse(new TextDecoder().decode(plain));
-        const needed = Number(meta?.totalChunks || 1);
-        if (needed > subscribedChunkCap) {
-          subscribeUpToChunk(ctx, needed);
-        }
+        meta = JSON.parse(new TextDecoder().decode(plain));
       } catch {
+        return;
+      }
+      if (!meta || typeof meta !== "object") return;
+      const protocol = Number(meta.protocol || 1);
+      const rev = Number(meta.rev);
+      const total = Number(meta.totalChunks);
+      const deviceId3 = String(meta.deviceId ?? "").trim();
+      if (!Number.isInteger(rev) || rev < 0 || rev > 4294967295 || !Number.isInteger(total) || total < 1 || total > MAX_RELAY_CHUNKS || typeof meta.gzipped !== "boolean" || protocol !== 1 && protocol !== RELAY_PROTOCOL_VERSION) {
+        return;
+      }
+      const updatedAt = Number(meta.updatedAt || 0);
+      if (protocol === RELAY_PROTOCOL_VERSION) {
+        if (deviceId3 === sessionDeviceId) return;
+        if (kind !== "v2-meta" || !deviceId3 || !/^[0-9a-f]{32}$/i.test(String(meta.packetId || ""))) {
+          return;
+        }
+        if (topic !== getRelayPacketTopics(ctx.baseTopic, deviceId3).meta) return;
+        const packetId = String(meta.packetId).toLowerCase();
+        const normalized2 = {
+          ...meta,
+          protocol: RELAY_PROTOCOL_VERSION,
+          rev,
+          totalChunks: total,
+          deviceId: deviceId3,
+          packetId,
+          updatedAt: Number.isFinite(updatedAt) ? updatedAt : 0
+        };
+        const key = relayPacketKey(deviceId3, rev, packetId);
+        const current = metadataByDevice.get(deviceId3);
+        if (current?.protocol === RELAY_PROTOCOL_VERSION && current.rev === rev && current.packetId !== packetId) {
+          return;
+        }
+        if (current && (current.rev > rev || current.rev === rev && Number(current.updatedAt || 0) > normalized2.updatedAt)) {
+          return;
+        }
+        const previous2 = metadataByPacket.get(key);
+        if (previous2 && (previous2.totalChunks !== total || previous2.gzipped !== meta.gzipped || previous2.updatedAt !== normalized2.updatedAt)) {
+          invalidatePacket(key, "metadados conflitantes");
+          return;
+        }
+        metadataByPacket.set(key, normalized2);
+        metadataByDevice.set(deviceId3, normalized2);
+        trimMap(metadataByPacket);
+        await applyBucketIfReady(ctx, key);
+        return;
+      }
+      if (kind !== "legacy-meta" || protocol !== 1) return;
+      const legacyDevice = deviceId3 || "legacy";
+      const normalized = {
+        ...meta,
+        protocol: 1,
+        rev,
+        totalChunks: total,
+        deviceId: legacyDevice,
+        packetId: "",
+        updatedAt: Number.isFinite(updatedAt) ? updatedAt : 0
+      };
+      const previous = legacyMetadataByRev.get(rev);
+      if (previous?.ambiguous) return;
+      if (previous && (previous.meta.deviceId !== legacyDevice || previous.meta.totalChunks !== total || previous.meta.gzipped !== meta.gzipped)) {
+        legacyMetadataByRev.set(rev, { ambiguous: true });
+        for (const [key, bucket] of revBuckets) {
+          if (bucket.isLegacy && bucket.rev === rev) invalidatePacket(key, "revisão legada ambígua");
+        }
+        return;
+      }
+      if (previous && Number(previous.meta.updatedAt || 0) > normalized.updatedAt) return;
+      legacyMetadataByRev.set(rev, { meta: normalized });
+      for (const [key, bucket] of revBuckets) {
+        if (bucket.isLegacy && bucket.rev === rev) await applyBucketIfReady(ctx, key);
       }
     }
     async function handleMqttPacket(pkt) {
       const ctx = await ctxPromise;
       if (!ctx || destroyed) return;
       if (pkt.type === "connack" && pkt.returnCode === 0) {
-        subscribedChunkCap = 0;
         consecutiveFailures = 0;
         setConnectedState(true);
-        sendRawMqtt(buildMqttSubscribePacket(1, `${ctx.baseTopic}/meta`));
-        sendRawMqtt(buildMqttSubscribePacket(2, `${ctx.baseTopic}/sig`));
-        subscribeUpToChunk(ctx, 4);
+        const subscriptions = [
+          [1, `${ctx.baseTopic}/meta`],
+          [2, `${ctx.baseTopic}/c/#`],
+          [3, `${ctx.baseTopic}/v2/meta/#`],
+          [4, `${ctx.baseTopic}/v2/c/#`],
+          [5, `${ctx.baseTopic}/sig`]
+        ];
+        for (const [packetId, topic] of subscriptions) {
+          sendRawMqtt(buildMqttSubscribePacket(packetId, topic));
+        }
         announcePresenceAndMaterialNeeds();
       } else if (pkt.type === "publish") {
-        if (pkt.qos === 1 && pkt.packetId) {
-          sendRawMqtt(buildMqttPubackPacket(pkt.packetId));
-        }
+        if (pkt.qos === 1 && pkt.packetId) sendRawMqtt(buildMqttPubackPacket(pkt.packetId));
+        if (!pkt.topic.startsWith(`${ctx.baseTopic}/`)) return;
         const suffix = pkt.topic.slice(ctx.baseTopic.length + 1);
-        if (suffix === "meta") {
-          await handleMetaPacket(ctx, pkt.payload);
-        } else if (suffix.startsWith("c/")) {
-          await handleChunkPacket(ctx, pkt.payload);
-        } else if (suffix === "sig") {
+        if (suffix === "sig") {
           await handleSignalPacket(ctx, pkt.payload);
+        } else if (suffix === "meta") {
+          await handleMetaPacket(ctx, pkt.payload, "legacy-meta", pkt.topic);
+        } else if (suffix.startsWith("v2/meta/")) {
+          await handleMetaPacket(ctx, pkt.payload, "v2-meta", pkt.topic);
+        } else {
+          const legacyMatch = suffix.match(/^c\/(0|[1-9]\d*)$/);
+          const v2Match = suffix.match(/^v2\/c\/([0-9a-f]+)\/(0|[1-9]\d*)$/);
+          if (legacyMatch) {
+            const idx = Number(legacyMatch[1]);
+            if (idx < MAX_RELAY_CHUNKS) {
+              await handleChunkPacket(ctx, pkt.payload, { protocol: 1, expectedIdx: idx });
+            }
+          } else if (v2Match) {
+            const idx = Number(v2Match[2]);
+            if (idx < MAX_RELAY_CHUNKS) {
+              await handleChunkPacket(ctx, pkt.payload, {
+                protocol: 2,
+                deviceSegment: v2Match[1],
+                expectedIdx: idx
+              });
+            }
+          }
         }
       }
     }
@@ -15233,7 +16873,9 @@ ${output}`;
         const parsed = parseMqttStream(rxBuffer);
         rxBuffer = parsed.remaining;
         for (const pkt of parsed.packets) {
-          handleMqttPacket(pkt);
+          mqttChain = mqttChain.then(() => handleMqttPacket(pkt)).catch((err) => {
+            console.warn("[Farolingo Relay] Pacote MQTT inválido:", err?.message || err);
+          });
         }
       };
       sock.onerror = () => {
@@ -15250,35 +16892,47 @@ ${output}`;
         }
       };
     }
-    async function publishState(state) {
-      const ctx = await ctxPromise;
-      if (!ctx || !connected || !ws || ws.readyState !== 1) return false;
-      const baseRev = Math.floor(Date.now() / 100) >>> 0;
-      const revNumber = baseRev > lastOwnRevCounter ? baseRev : lastOwnRevCounter + 1 >>> 0;
-      lastOwnRevCounter = revNumber;
-      ownPublishedRevs.add(revNumber);
-      if (ownPublishedRevs.size > 24) {
-        ownPublishedRevs.delete(ownPublishedRevs.values().next().value);
-      }
-      const { encryptedChunks, encryptedMeta, totalChunks } = await packStateIntoEncryptedChunks(
-        ctx.aesKey,
-        state,
-        revNumber,
-        deviceId2
-      );
-      for (let i = 0; i < encryptedChunks.length; i++) {
-        const ok = sendRawMqtt(
-          buildMqttPublishPacket(`${ctx.baseTopic}/c/${i}`, encryptedChunks[i], true)
+    function publishState(state) {
+      const run = async () => {
+        const ctx = await ctxPromise;
+        if (!ctx || !connected || !ws || ws.readyState !== 1 || destroyed) return false;
+        const baseRev = Date.now() % 4294967296;
+        const revNumber = baseRev > lastOwnRevCounter ? baseRev : lastOwnRevCounter + 1 >>> 0;
+        lastOwnRevCounter = revNumber;
+        const packed = await packStateIntoEncryptedChunks(
+          ctx.aesKey,
+          state,
+          revNumber,
+          deviceId2
         );
-        if (!ok) return false;
-      }
-      for (let extra = totalChunks; extra < previousPublishedChunkCount; extra++) {
-        sendRawMqtt(buildMqttPublishPacket(`${ctx.baseTopic}/c/${extra}`, new Uint8Array(0), true));
-      }
-      previousPublishedChunkCount = totalChunks;
-      sendRawMqtt(buildMqttPublishPacket(`${ctx.baseTopic}/meta`, encryptedMeta, true));
-      await announcePresenceAndMaterialNeeds();
-      return true;
+        const { encryptedChunks, encryptedMeta, totalChunks, packetId } = packed;
+        const key = relayPacketKey(deviceId2, revNumber, packetId);
+        boundedAdd(ownPublishedPackets, key, 64);
+        const topics = getRelayPacketTopics(ctx.baseTopic, deviceId2);
+        if (!sendRawMqtt(buildMqttPublishPacket(topics.meta, encryptedMeta, true))) {
+          ownPublishedPackets.delete(key);
+          return false;
+        }
+        for (let i = 0; i < encryptedChunks.length; i++) {
+          const ok = sendRawMqtt(
+            buildMqttPublishPacket(topics.chunk(i), encryptedChunks[i], true)
+          );
+          if (!ok) return false;
+        }
+        for (let extra = totalChunks; extra < previousPublishedChunkCount; extra++) {
+          sendRawMqtt(buildMqttPublishPacket(topics.chunk(extra), new Uint8Array(0), true));
+        }
+        previousPublishedChunkCount = totalChunks;
+        try {
+          await announcePresenceAndMaterialNeeds();
+        } catch {
+        }
+        return true;
+      };
+      const result = publishChain.then(run, run);
+      publishChain = result.catch(() => {
+      });
+      return result;
     }
     function reconnectNow() {
       if (destroyed) return;
@@ -15294,6 +16948,8 @@ ${output}`;
       destroyed = true;
       clearInterval(pingTimer);
       clearTimeout(reconnectTimer);
+      pingTimer = null;
+      reconnectTimer = null;
       for (const { pc } of peerConnections.values()) {
         try {
           pc.close();
@@ -15301,13 +16957,23 @@ ${output}`;
         }
       }
       peerConnections.clear();
-      if (ws) {
+      const socket = ws;
+      ws = null;
+      if (socket) {
+        socket.onopen = null;
+        socket.onmessage = null;
+        socket.onerror = null;
+        socket.onclose = null;
         try {
-          ws.close();
+          socket.close();
         } catch {
         }
-        ws = null;
       }
+      revBuckets.clear();
+      metadataByDevice.clear();
+      metadataByPacket.clear();
+      legacyMetadataByRev.clear();
+      processingPackets.clear();
       setConnectedState(false);
     }
     connectSocket();
@@ -15496,17 +17162,19 @@ service cloud.firestore {
       return null;
     }
   }
+  var memoryDeviceId = "";
   function deviceId() {
     try {
-      let id = localStorage.getItem("farolingo_device_id");
-      if (!id) {
-        id = `d${Date.now().toString(36)}${Math.random().toString(36).slice(2, 8)}`;
-        localStorage.setItem("farolingo_device_id", id);
-      }
-      return id;
+      const stored = localStorage.getItem("farolingo_device_id");
+      if (stored) return stored;
     } catch {
-      return "device-unknown";
     }
+    if (!memoryDeviceId) memoryDeviceId = generateStableId("device");
+    try {
+      localStorage.setItem("farolingo_device_id", memoryDeviceId);
+    } catch {
+    }
+    return memoryDeviceId;
   }
   var metaKey = (storageId) => `farolingo_cloud_v1:${storageId}`;
   function readLocalMeta(storageId) {
@@ -15541,22 +17209,34 @@ service cloud.firestore {
     return bytes;
   }
   var VAULT_PASSPHRASE_KEY = "farolingo_vault_passphrase_v1";
+  var cloudVaultPassphrase = "";
+  try {
+    localStorage.removeItem(VAULT_PASSPHRASE_KEY);
+  } catch {
+  }
   function getCloudVaultPassphrase() {
-    try {
-      return String(localStorage.getItem(VAULT_PASSPHRASE_KEY) || "");
-    } catch {
-      return "";
-    }
+    return cloudVaultPassphrase;
   }
   function setCloudVaultPassphrase(passphrase = "") {
     const clean = String(passphrase || "").trim();
+    cloudVaultPassphrase = clean;
     try {
-      if (clean) localStorage.setItem(VAULT_PASSPHRASE_KEY, clean);
-      else localStorage.removeItem(VAULT_PASSPHRASE_KEY);
+      localStorage.removeItem(VAULT_PASSPHRASE_KEY);
     } catch {
     }
     emit2({ e2eeVaultEnabled: Boolean(clean) });
     return Boolean(clean);
+  }
+  function requireCloudVaultPassphrase() {
+    const passphrase = getCloudVaultPassphrase();
+    if (!passphrase) {
+      const err = new Error(
+        "A senha-mestra E2EE é obrigatória para novos backups na nuvem. Informe-a em Ajustes → Nuvem & Privacidade."
+      );
+      err.code = "E2EE_VAULT_PASSPHRASE_REQUIRED";
+      throw err;
+    }
+    return passphrase;
   }
   async function deriveVaultAesKey(passphrase, saltBytes) {
     const keyMat = await crypto.subtle.importKey(
@@ -15586,6 +17266,7 @@ service cloud.firestore {
     return out;
   }
   async function encodePayload(text) {
+    const vaultPass = requireCloudVaultPassphrase();
     let rawBytes;
     let compressed = false;
     if (canGzip) {
@@ -15595,22 +17276,20 @@ service cloud.firestore {
     } else {
       rawBytes = new TextEncoder().encode(text);
     }
-    const vaultPass = getCloudVaultPassphrase();
-    if (vaultPass && typeof crypto !== "undefined" && crypto.subtle) {
-      const salt = crypto.getRandomValues(new Uint8Array(16));
-      const iv = crypto.getRandomValues(new Uint8Array(12));
-      const aesKey = await deriveVaultAesKey(vaultPass, salt);
-      const cipherBuf = await crypto.subtle.encrypt({ name: "AES-GCM", iv }, aesKey, rawBytes);
-      const combined = new Uint8Array(12 + cipherBuf.byteLength);
-      combined.set(iv, 0);
-      combined.set(new Uint8Array(cipherBuf), 12);
-      return {
-        encoding: `aes256gcm-${compressed ? "gzip" : "utf8"}-v1:${hexFromBytes(salt)}`,
-        data: bytesToBase64(combined)
-      };
+    if (typeof crypto === "undefined" || !crypto.subtle) {
+      throw new Error("Este navegador não oferece Web Crypto para criptografar o backup E2EE.");
     }
-    if (!compressed) return { encoding: "json", data: text };
-    return { encoding: "gzip-base64", data: bytesToBase64(rawBytes) };
+    const salt = crypto.getRandomValues(new Uint8Array(16));
+    const iv = crypto.getRandomValues(new Uint8Array(12));
+    const aesKey = await deriveVaultAesKey(vaultPass, salt);
+    const cipherBuf = await crypto.subtle.encrypt({ name: "AES-GCM", iv }, aesKey, rawBytes);
+    const combined = new Uint8Array(12 + cipherBuf.byteLength);
+    combined.set(iv, 0);
+    combined.set(new Uint8Array(cipherBuf), 12);
+    return {
+      encoding: `aes256gcm-${compressed ? "gzip" : "utf8"}-v1:${hexFromBytes(salt)}`,
+      data: bytesToBase64(combined)
+    };
   }
   async function decodePayload(data, encoding) {
     if (typeof encoding === "string" && encoding.startsWith("aes256gcm-")) {
@@ -15890,7 +17569,9 @@ service cloud.firestore {
       }
       return;
     }
-    const nextKey = `${u.uid}::${normalizeAccountEmail(u.email || "")}`;
+    const pairingSecret = getOrCreateRelayPairingSecret(u.uid);
+    const currentDeviceId = deviceId();
+    const nextKey = `${u.uid}::${normalizeAccountEmail(u.email || "")}::${pairingSecret}::${currentDeviceId}`;
     if (realtimeSession && realtimeSessionKey === nextKey) {
       return;
     }
@@ -15902,7 +17583,7 @@ service cloud.firestore {
     realtimeSession = createRealtimeSyncSession({
       uid: u.uid,
       email: u.email || "",
-      deviceId: deviceId(),
+      deviceId: currentDeviceId,
       getLocalState: () => loadStateAsync(),
       onConnectionChange: (isConn) => {
         if (isConn) {
@@ -15979,6 +17660,7 @@ service cloud.firestore {
           }
         } catch (err) {
           console.warn("Farolingo: falha ao aplicar atualização em tempo real", err);
+          throw err;
         }
       },
       onRemoteMaterialBinary: async (materialUid, fullBase64) => {
@@ -15996,6 +17678,17 @@ service cloud.firestore {
         }
       }
     });
+  }
+  function restartRealtimeRelayForCurrentUser() {
+    if (realtimeSession) realtimeSession.destroy();
+    realtimeSession = null;
+    realtimeSessionKey = "";
+    clearTimeout(realtimePushTimer);
+    clearTimeout(initialConnectPushTimer);
+    realtimePushTimer = null;
+    initialConnectPushTimer = null;
+    pendingRealtimePush = true;
+    ensureRealtimeRelayForCurrentUser();
   }
   var pushTimer = null;
   var desktopMirrorTimer = null;
@@ -18955,6 +20648,23 @@ ${croppingImage && imageUrl && jsx`<${ImageCropperModal}
     stopSpeaking
   });
 
+  // js/utils/sandbox-message.js
+  var SANDBOX_MESSAGE_TYPES = /* @__PURE__ */ new Set([
+    "FAROLINGO_RESIZE",
+    "FAROLINGO_SPEAK",
+    "FAROLINGO_HINT",
+    "FAROLINGO_COMPLETE"
+  ]);
+  function isTrustedSandboxMessage(event, { channelId, inlineWindow, fullscreenWindow } = {}) {
+    if (!event || !event.source || event.origin !== "null") return false;
+    const sourceMatches = inlineWindow && event.source === inlineWindow || fullscreenWindow && event.source === fullscreenWindow;
+    if (!sourceMatches) return false;
+    const data = event.data;
+    return Boolean(
+      typeof channelId === "string" && channelId.length > 0 && data && typeof data === "object" && !Array.isArray(data) && data.version === 1 && data.channelId === channelId && SANDBOX_MESSAGE_TYPES.has(data.type)
+    );
+  }
+
   // js/components/html-sandbox-runner.js
   var { useCallback: useCallback2, useEffect: useEffect4, useMemo: useMemo3, useRef: useRef3, useState: useState7 } = React;
   var { ArrowLeft, CheckCircle2: CheckCircle23, Code2, Maximize2, RotateCcw: RotateCcw3, Sparkles } = Icons;
@@ -19005,6 +20715,7 @@ ${croppingImage && imageUrl && jsx`<${ImageCropperModal}
     fallbackDistractors = [],
     fallbackExplanation = "",
     onComplete,
+    onIframeComplete,
     onHint,
     previewMode = false,
     compact = false
@@ -19110,32 +20821,51 @@ ${croppingImage && imageUrl && jsx`<${ImageCropperModal}
     useEffect4(() => {
       setCompletedData(null);
     }, [cardId, effectiveHtml, css, js, runKey]);
-    const channelId = useMemo3(() => `farolingo-${cardId || "preview"}-${runKey}`, [cardId, runKey]);
+    const channelId = useMemo3(
+      () => `farolingo-${generateStableId("sandbox")}-${runKey}`,
+      [cardId, runKey, effectiveHtml, css, js]
+    );
     useEffect4(() => {
       function handleMessage(event) {
         const inlineWin = iframeRef.current?.contentWindow || null;
         const fsWin = fullscreenIframeRef.current?.contentWindow || null;
-        if (event.source && (inlineWin || fsWin) && event.source !== inlineWin && event.source !== fsWin) {
-          return;
-        }
+        if (!isTrustedSandboxMessage(event, {
+          channelId,
+          inlineWindow: inlineWin,
+          fullscreenWindow: fsWin
+        })) return;
         const data = event.data;
-        if (!data || data.channelId !== channelId) return;
         if (data.type === "FAROLINGO_RESIZE") {
+          const rawHeight = Number(data.height);
+          if (!Number.isFinite(rawHeight)) return;
           const minH = compact ? 140 : 200;
-          const h = Math.min(760, Math.max(minH, Number(data.height || 260) + 16));
+          const h = Math.min(760, Math.max(minH, rawHeight + 16));
           setIframeHeight(h);
         } else if (data.type === "FAROLINGO_SPEAK") {
-          speakText(data.text, data.lang || "pt-BR");
+          if (typeof data.text !== "string" || data.text.length > 2e3) return;
+          const lang = typeof data.lang === "string" && /^[a-zA-Z0-9-]{1,32}$/.test(data.lang) ? data.lang : "pt-BR";
+          speakText(data.text, lang);
         } else if (data.type === "FAROLINGO_HINT") {
+          if (typeof data.message !== "string" || data.message.length > 500) return;
           if (onHint) onHint(data.message);
         } else if (data.type === "FAROLINGO_COMPLETE") {
-          setCompletedData(data.payload);
-          if (onComplete) onComplete(data.payload);
+          const raw = data.payload && typeof data.payload === "object" && !Array.isArray(data.payload) ? data.payload : {};
+          const accuracy = Number(raw.accuracy);
+          const rating = Number(raw.manualRating);
+          const payload = {
+            correct: typeof raw.correct === "boolean" ? raw.correct : false,
+            accuracy: Number.isFinite(accuracy) ? Math.min(1, Math.max(0, accuracy)) : 0,
+            details: typeof raw.details === "string" ? raw.details.slice(0, 500) : "",
+            manualRating: Number.isInteger(rating) && rating >= 1 && rating <= 4 ? rating : null,
+            automatic: true
+          };
+          setCompletedData(payload);
+          if (onIframeComplete) onIframeComplete(payload);
         }
       }
       window.addEventListener("message", handleMessage);
       return () => window.removeEventListener("message", handleMessage);
-    }, [channelId, onComplete, onHint, compact]);
+    }, [channelId, onIframeComplete, onHint, compact]);
     const srcDoc = useMemo3(() => {
       const { bodyHtml, extractedCss, rootStyle, rootClass } = unwrapFullHtmlDocument(effectiveHtml);
       const renderedHtml = renderLatexInsideHtml(bodyHtml, { allowSandboxScripts: true });
@@ -19149,6 +20879,8 @@ ${addonCss}`.replace(/<\/style/gi, "<\\/style");
       const safeJs = `${addonScripts}
 ${String(js || "")}`.replace(/<\/script/gi, "<\\/script");
       const safeKatexCss = String(katexCssRaw || "").replace(/<\/style/gi, "<\\/style");
+      const pageOrigin = typeof window !== "undefined" && window.location?.origin;
+      const parentTargetOrigin = pageOrigin && pageOrigin !== "null" ? pageOrigin : "*";
       const combinedClass = ["card", isDark ? "nightMode night_mode" : "", rootClass].filter(Boolean).join(" ");
       const rootAttrs = [
         'id="farolingo-root"',
@@ -19158,6 +20890,7 @@ ${String(js || "")}`.replace(/<\/script/gi, "<\\/script");
       return `<!doctype html>
 <html lang="pt-BR" class="${isDark ? "dark nightMode" : ""}">
 <head>
+${SANDBOX_CSP_META}
 <meta charset="utf-8" />
 <meta name="viewport" content="width=device-width, initial-scale=1" />
 <style>
@@ -19192,13 +20925,17 @@ ${safeCss}
   };
 
   function post(type, extra) {
-    parent.postMessage(Object.assign({ channelId: CHANNEL, type: type }, extra || {}), '*');
+    parent.postMessage(
+      Object.assign({ version: 1, channelId: CHANNEL, type: type }, extra || {}),
+      ${JSON.stringify(parentTargetOrigin)}
+    );
   }
   window.__farolingoPost = post;
 
   window.Farolingo = {
     complete: function(opts) {
-      var payload = Object.assign({ correct: true, accuracy: 1, details: 'Concluído no módulo HTML!' }, opts || {});
+      // Não presumir acerto quando o módulo não informa uma avaliação.
+      var payload = Object.assign({ correct: false, accuracy: 0, details: 'Concluído no módulo HTML!' }, opts || {});
       post('FAROLINGO_COMPLETE', { payload: payload });
     },
     hint: function(message) {
@@ -19350,6 +21087,7 @@ ${showSource ? "Ocultar código" : "Ver HTML/CSS"}
   allow="fullscreen"
   allowFullScreen=${true}
   sandbox="allow-scripts"
+  referrerpolicy="no-referrer"
   srcDoc=${srcDoc}
   style=${{
       height: `${iframeHeight}px`
@@ -19372,6 +21110,7 @@ ${isFullscreen && typeof document !== "undefined" && document.body && ReactDOM?.
             allow="fullscreen"
             allowFullScreen=${true}
             sandbox="allow-scripts"
+            referrerpolicy="no-referrer"
             srcDoc=${srcDoc}
             className="block flex-1 w-full h-full min-h-0 border-0 m-0 p-0 bg-white" />
         </div>`,
@@ -19398,7 +21137,7 @@ ${css && jsx`<${React.Fragment}>
 </pre>
 <//>`}
 </div>`}
-${!previewMode && !completedData && jsx`<div
+${!previewMode && jsx`<div
 className="px-4 py-3 bg-indigo-50/70 border-t border-indigo-100 flex flex-wrap items-center justify-between gap-2 text-xs">
 <span
   className="text-indigo-900 font-medium flex items-center gap-1.5">
@@ -19411,6 +21150,8 @@ className="px-4 py-3 bg-indigo-50/70 border-t border-indigo-100 flex flex-wrap i
   <button
     type="button"
     onClick=${() => onComplete?.({
+      source: "user",
+      automatic: false,
       correct: false,
       accuracy: 0.4,
       details: "Solicitou rever o arquivo HTML em breve."
@@ -19421,6 +21162,8 @@ className="px-4 py-3 bg-indigo-50/70 border-t border-indigo-100 flex flex-wrap i
   <button
     type="button"
     onClick=${() => onComplete?.({
+      source: "user",
+      automatic: false,
       correct: true,
       accuracy: 1,
       details: "Concluiu revisão visual do arquivo HTML/CSS!"
@@ -21800,7 +23543,7 @@ ${zoomedImageUrl && jsx`<${ModalPortal} onClose=${() => setZoomedImageUrl(null)}
         await syncCloudNowManual();
         await onSynced?.();
         setShowSetupSteps(false);
-        setStatusMsg("Sincronização em tempo real ativa! PC e celular agora sincronizam automaticamente.");
+        setStatusMsg("Backup na nuvem atualizado. O relay instantâneo exige a mesma chave de pareamento nos aparelhos.");
       } catch (err) {
         if (err?.needsSetup) {
           setShowSetupSteps(true);
@@ -21826,7 +23569,7 @@ ${zoomedImageUrl && jsx`<${ModalPortal} onClose=${() => setZoomedImageUrl(null)}
       setBusy(true);
       setErrorMsg("");
       try {
-        const res = await fetch("/api/sync/export");
+        const res = await fetch("/api/backup/export");
         const snapshot = await res.json();
         const jsonStr = JSON.stringify(snapshot, null, 2);
         const day = (/* @__PURE__ */ new Date()).toISOString().slice(0, 10);
@@ -21849,7 +23592,8 @@ ${zoomedImageUrl && jsx`<${ModalPortal} onClose=${() => setZoomedImageUrl(null)}
       try {
         const raw = await file.text();
         const snapshot = JSON.parse(raw);
-        const res = await fetch("/api/sync/import", {
+        const importEndpoint = snapshot?.format === "farolingo-backup-v1" ? "/api/backup/import" : "/api/sync/import";
+        const res = await fetch(importEndpoint, {
           method: "POST",
           headers: { "Content-Type": "application/json" },
           body: JSON.stringify({ mode, snapshot })
@@ -22163,17 +23907,17 @@ ${zoomedImageUrl && jsx`<${ModalPortal} onClose=${() => setZoomedImageUrl(null)}
 
             <div className="rounded-xl bg-slate-50 border border-slate-200 p-4 space-y-2.5">
               <div className="font-bold text-slate-900">
-                Senha-Mestra E2EE Opcional (Cofre na Nuvem)
+                Senha-Mestra E2EE (obrigatória para novos backups)
               </div>
               <p className="text-slate-600">
-                Quando preenchida, todo backup enviado ao Firestore é criptografado ponta a ponta (AES-256-GCM) antes de sair deste dispositivo.
+                A senha-mestra é obrigatória para novos backups na nuvem e é criptografada com AES-256-GCM. Ela fica somente em memória nesta sessão, nunca no armazenamento local.
               </p>
               <div className="flex flex-wrap gap-2">
                 <input
                   type="password"
                   value=${vaultPassInput}
                   onChange=${(e) => setVaultPassInput(e.target.value)}
-                  placeholder="Deixe vazio para padrão ou digite uma senha-mestra"
+                  placeholder="Digite uma senha-mestra para ativar o cofre E2EE"
                   aria-label="Senha-Mestra E2EE do cofre na nuvem"
                   className="flex-1 min-w-48 px-3 py-2 rounded-lg bg-white border border-slate-300 text-slate-900 text-xs" />
                 <button
@@ -22181,7 +23925,7 @@ ${zoomedImageUrl && jsx`<${ModalPortal} onClose=${() => setZoomedImageUrl(null)}
                   onClick=${() => {
         const enabled = setCloudVaultPassphrase(vaultPassInput);
         setStatusMsg(
-          enabled ? "Senha-Mestra E2EE ativada para os próximos envios à nuvem!" : "Senha-Mestra E2EE desativada (modo compactado padrão)."
+          enabled ? "Senha-Mestra E2EE ativada somente nesta sessão para os próximos envios à nuvem." : "Senha removida da sessão. Novos envios à nuvem ficam bloqueados até você informar a senha-mestra."
         );
       }}
                   className="px-3.5 py-2 rounded-lg bg-indigo-600 hover:bg-indigo-700 text-white font-semibold cursor-pointer">
@@ -22195,23 +23939,26 @@ ${zoomedImageUrl && jsx`<${ModalPortal} onClose=${() => setZoomedImageUrl(null)}
                   Chave Privada de Pareamento Instantâneo (256 bits)
                 </div>
                 <p className="text-slate-600">
-                  Sincronizada automaticamente via cofre autenticado. Você também pode copiá-la ou rotacioná-la para revogar sessões antigas.
+                  A chave fica somente em memória nesta sessão e não é sincronizada automaticamente. Copie-a e forneça-a manualmente aos outros aparelhos por um canal seguro. A rotação encerra o canal atual e invalida o pareamento anterior.
                 </p>
                 <div className="flex flex-wrap gap-2">
                   <input
-                    type="text"
+                    type="password"
                     value=${relaySecretInput}
                     onChange=${(e) => setRelaySecretInput(e.target.value)}
+                    autoComplete="off"
+                    spellCheck=${false}
                     aria-label="Chave de pareamento E2EE"
                     className="flex-1 min-w-44 px-2.5 py-1.5 rounded-lg bg-white border border-slate-300 font-mono text-[11px] text-slate-800" />
                   <button
                     type="button"
                     onClick=${async () => {
         if (setRelayPairingSecret(activeUser.uid, relaySecretInput)) {
+          restartRealtimeRelayForCurrentUser();
           await copyTextCrossPlatform(relaySecretInput);
-          setStatusMsg("Chave de pareamento salva e copiada!");
+          setStatusMsg("Chave aplicada somente nesta sessão e copiada. Forneça a mesma chave aos outros aparelhos.");
         } else {
-          setErrorMsg("A chave deve ter ao menos 32 caracteres.");
+          setErrorMsg("A chave deve conter exatamente 64 caracteres hexadecimais (256 bits).");
         }
       }}
                     className="px-3 py-1.5 rounded-lg border border-slate-300 bg-white hover:bg-slate-100 font-semibold cursor-pointer">
@@ -22222,7 +23969,8 @@ ${zoomedImageUrl && jsx`<${ModalPortal} onClose=${() => setZoomedImageUrl(null)}
                     onClick=${() => {
         const next = rotateRelayPairingSecret(activeUser.uid);
         setRelaySecretInput(next);
-        setStatusMsg("Nova chave de 256 bits gerada! Sincronize para atualizar seus outros aparelhos.");
+        restartRealtimeRelayForCurrentUser();
+        setStatusMsg("Nova chave gerada em memória e canal atual reiniciado. Compartilhe a nova chave manualmente; o pareamento anterior foi invalidado.");
       }}
                     className="px-3 py-1.5 rounded-lg border border-amber-300 bg-amber-50 hover:bg-amber-100 text-amber-900 font-semibold cursor-pointer">
                     Rotacionar
@@ -22572,7 +24320,7 @@ ${zoomedImageUrl && jsx`<${ModalPortal} onClose=${() => setZoomedImageUrl(null)}
                   </span>`}
               </div>
               <p className="text-xs text-slate-500">
-                Restaure baralhos ou cartões excluídos com 1 clique (guardados por 60 dias).
+                Restaure baralhos, cartões ou materiais excluídos com 1 clique (guardados por 60 dias).
               </p>
             </div>
           </div>
@@ -23141,7 +24889,9 @@ ${zoomedImageUrl && jsx`<${ModalPortal} onClose=${() => setZoomedImageUrl(null)}
         ).length,
         weakCount: list.filter((c) => c.is_weak).length,
         theoreticalCount: list.filter((c) => Boolean(c.is_theoretical || c.is_language)).length,
-        mentalBaseCount: list.filter((c) => c.card_type !== "html_interactive").length,
+        mentalBaseCount: list.filter(
+          (c) => c.card_type !== "html_interactive" && c.has_mental_content !== false
+        ).length,
         dedicatedMentalCount: list.filter((c) => Boolean(c.is_mental_speed)).length
       };
     }, [cardSummaries, selectedCategory, selectedDeckIds]);
@@ -23225,7 +24975,9 @@ ${zoomedImageUrl && jsx`<${ModalPortal} onClose=${() => setZoomedImageUrl(null)}
       {
         mode: "mental_speed",
         title: "Speed Mental (De Cabeça)",
-        desc: matchingStats.dedicatedMentalCount > 0 ? `Treino contínuo ou na quantidade escolhida com questões rápidas de cabeça (${matchingStats.dedicatedMentalCount} dedicadas + etapas).` : "Treino rápido estilo MatSpeed e Zetamac: faça questões de cabeça no modo infinito ou na quantidade escolhida.",
+        desc: matchingStats.dedicatedMentalCount > 0 ? `Combina questões nativas e reformulações dos conceitos de todos os cartões da seleção (${matchingStats.dedicatedMentalCount} nativas + etapas).` : "Gera questões novas a partir dos conceitos de todos os cartões da seleção, sem depender de uma fila literal.",
+        features: ["Conceitos de todos os cartões", "∞ ou quantidade livre"],
+        cta: "Gerar questões",
         icon: Flame,
         accent: "text-amber-700 bg-amber-100",
         disabled: matchingStats.mentalBaseCount === 0
@@ -23400,17 +25152,16 @@ ${zoomedImageUrl && jsx`<${ModalPortal} onClose=${() => setZoomedImageUrl(null)}
               type="text"
               inputMode="numeric"
               pattern="[0-9]*"
-              maxLength=${4}
               placeholder="Qtd livre"
-              title="Digite qualquer quantidade exata de questões (ex.: 15, 75, 250)"
+              title="Digite qualquer quantidade positiva de questões, sem limite fixo"
               aria-label="Escolher quantidade personalizada de questões"
               value=${customLimitText}
               onChange=${(e) => {
       const digits = String(e.target.value || "").replace(/\D+/g, "");
       setCustomLimitText(digits);
-      const n = parseInt(digits, 10);
-      if (Number.isFinite(n) && n >= 1) {
-        setRoundLimit(Math.min(5e3, n));
+      const n = Number(digits);
+      if (Number.isSafeInteger(n) && n >= 1) {
+        setRoundLimit(n);
       }
     }}
               className="ag-speed-qty-input" />
@@ -23620,6 +25371,13 @@ ${zoomedImageUrl && jsx`<${ModalPortal} onClose=${() => setZoomedImageUrl(null)}
             </div>
             <h3 className="text-base font-bold text-slate-900">${m.title}</h3>
             <p className="text-xs sm:text-sm text-slate-600 leading-relaxed">${m.desc}</p>
+            ${m.features && jsx`<div className="flex flex-wrap gap-1.5">
+                ${m.features.map((feature) => jsx`<span
+                  key=${feature}
+                  className="px-2.5 py-1 rounded-lg bg-amber-50 border border-amber-200 text-amber-800 text-xs font-bold">
+                  ${feature}
+                </span>`)}
+              </div>`}
           </div>
 
           <button
@@ -23629,7 +25387,7 @@ ${zoomedImageUrl && jsx`<${ModalPortal} onClose=${() => setZoomedImageUrl(null)}
             className=${`w-full py-2.5 rounded-xl text-xs sm:text-sm font-bold inline-flex items-center justify-center gap-1.5 cursor-pointer ${m.disabled ? "bg-slate-100 text-slate-400 cursor-not-allowed" : "btn-duo-primary"}`}>
             ${m.disabled ? "Indisponível neste filtro" : jsx`<${React.Fragment}>
                     <${Play4} className="w-3.5 h-3.5 fill-current" />
-                    Iniciar
+                    <span>${m.cta || "Iniciar"}</span>
                   <//>`}
           </button>
         </div>`;
@@ -25860,12 +27618,12 @@ ${content}`);
   );
   function buildPreviewVisualTree(parsedDecks = []) {
     const rootMap = /* @__PURE__ */ new Map();
-    function ensureNode(map, name, fullPath, depth) {
-      const key = name.toLowerCase();
+    function ensureNode(map, name, fullPath, depth, key) {
       if (!map.has(key)) {
         map.set(key, {
           name,
           fullPath,
+          nodeKey: key,
           depth,
           ownCards: 0,
           totalCards: 0,
@@ -25874,20 +27632,21 @@ ${content}`);
       }
       return map.get(key);
     }
-    for (const d of parsedDecks) {
+    for (const [deckIndex, d] of parsedDecks.entries()) {
       const parts = String(d.path || "").split("::").map((s) => s.trim()).filter(Boolean);
       let curMap = rootMap;
       let curPath = "";
       let last = null;
       parts.forEach((seg, idx) => {
         curPath = curPath ? `${curPath}::${seg}` : seg;
-        last = ensureNode(curMap, seg, curPath, idx);
+        const isLeaf = idx === parts.length - 1;
+        const deckKey = d.uid || d.legacyDeckId || `deck-${deckIndex}`;
+        const key = isLeaf ? `deck:${deckKey}:${curPath}` : `folder:${seg}`;
+        last = ensureNode(curMap, seg, curPath, idx, key);
         last.totalCards += d.cards.length;
+        if (isLeaf) last.ownCards += d.cards.length;
         curMap = last.childrenMap;
       });
-      if (last) {
-        last.ownCards += d.cards.length;
-      }
     }
     function finalize(node) {
       const children = Array.from(node.childrenMap.values()).map(finalize).sort(
@@ -25896,6 +27655,7 @@ ${content}`);
       return {
         name: node.name,
         fullPath: node.fullPath,
+        nodeKey: node.nodeKey,
         depth: node.depth,
         ownCards: node.ownCards,
         totalCards: node.totalCards,
@@ -25910,7 +27670,7 @@ ${content}`);
   function renderPreviewTreeNodes(nodes = []) {
     return nodes.map(
       (node) => jsx`<div
-      key=${node.fullPath}
+      key=${node.nodeKey || node.fullPath}
       style=${{ marginLeft: node.depth > 0 ? `${Math.min(node.depth * 18, 90)}px` : "0px" }}
       className="space-y-1">
       <div className="flex items-center justify-between gap-2 px-3 py-1.5 rounded-xl bg-white border border-slate-200 text-xs">
@@ -25944,7 +27704,8 @@ ${content}`);
       if (!rawJson.trim()) return null;
       return parseHierarchicalDecksJson(rawJson, {
         rootPrefix,
-        fallbackDeckTitle: fallbackTitle
+        fallbackDeckTitle: fallbackTitle,
+        validateReferences: true
       });
     }, [rawJson, rootPrefix, fallbackTitle]);
     useEffect15(() => {
@@ -26001,19 +27762,23 @@ ${content}`);
             const zipFolderPrefix = normalizeHierarchyPath(segments, { allowSlashSplit: true });
             const subParsed = parseHierarchicalDecksJson(text2, {
               rootPrefix: zipFolderPrefix,
-              fallbackDeckTitle: leafFile
+              fallbackDeckTitle: leafFile,
+              validateReferences: true
             });
-            if (subParsed.ok) {
-              combinedDecks.push(
-                ...subParsed.decks.map((d) => ({
-                  title: joinDeckHierarchyPaths("", d.path),
-                  description: d.description,
-                  icon: d.icon,
-                  color: d.color,
-                  cards: d.cards
-                }))
-              );
+            if (!subParsed.ok) {
+              throw new Error(`${relPath}: ${subParsed.error || "JSON inválido."}`);
             }
+            combinedDecks.push(
+              ...subParsed.decks.map((d) => ({
+                title: joinDeckHierarchyPaths("", d.path),
+                ...d.uid ? { uid: d.uid } : {},
+                ...d.legacyDeckId ? { legacyDeckId: d.legacyDeckId } : {},
+                description: d.description,
+                icon: d.icon,
+                color: d.color,
+                cards: d.cards
+              }))
+            );
           }
           if (combinedDecks.length === 0) {
             throw new Error("Nenhum arquivo .json válido foi encontrado dentro do .zip.");
@@ -29427,7 +31192,11 @@ className="w-full px-3.5 py-2 rounded-xl bg-white border border-amber-200 text-x
       almostNote = "",
       manualRating = null
     }) {
-      if (!card || reviewInFlightRef.current) return;
+      if (!card || !currentStep || reviewInFlightRef.current) return;
+      if (typeof correct !== "boolean" || accuracy !== null && (typeof accuracy !== "number" || !Number.isFinite(accuracy) || accuracy < 0 || accuracy > 1) || manualRating !== null && (!Number.isInteger(manualRating) || manualRating < 1 || manualRating > 4)) {
+        pushToast({ tone: "error", message: "Revisão inválida; nenhum progresso foi alterado." });
+        return;
+      }
       reviewInFlightRef.current = true;
       freezeResponseTimer();
       const elapsed = Math.max(800, accumulatedMsRef.current);
@@ -29441,6 +31210,8 @@ className="w-full px-3.5 py-2 rounded-xl bg-white border border-amber-200 text-x
           },
           body: JSON.stringify({
             cardId: card.id,
+            reviewId: `${sessionData.sessionId || "session"}:${currentStep.stepId}`,
+            visitId: `${sessionData.sessionId || "session"}:${currentStep.stepId}`,
             correct,
             accuracy,
             responseTimeMs: elapsed,
@@ -29452,7 +31223,10 @@ className="w-full px-3.5 py-2 rounded-xl bg-white border border-amber-200 text-x
             freeReview: isFreeReview
           })
         });
-        const data = await res.json();
+        const data = await res.json().catch(() => null);
+        if (!res.ok || !data || typeof data !== "object" || Array.isArray(data) || data.ok === false) {
+          throw new Error(data?.error || `Falha ao salvar a revisão (HTTP ${res.status}).`);
+        }
         if (correct) {
           setCombo((c) => {
             const next = c + 1;
@@ -29534,33 +31308,28 @@ className="w-full px-3.5 py-2 rounded-xl bg-white border border-amber-200 text-x
           xp: earnedXp,
           updatedCard: data.card || card
         });
-      } catch {
-        stepRecordsRef.current[currentStep.stepId] = {
-          stepId: currentStep.stepId,
-          cardId: card.id,
-          prevSnapshot: null,
-          elapsedMs: elapsed,
-          masteryScore: correct ? 82 : 25,
-          correct: Boolean(correct),
-          xpEarned: correct ? 12 : 5,
-          spawnedStepIds: []
-        };
-        setFeedback({
-          correct,
-          almostNote,
-          label: correct ? "Excelente!" : "Vamos revisar juntos",
-          coachMessage: card.explanation || "",
-          understandingDiag: "",
-          masteryScore: correct ? 82 : 25,
-          responseTimeSec: Math.round(elapsed / 100) / 10,
-          humanInterval: correct ? "3 dias" : "5 minutos",
-          retrievability: correct ? 94 : 65,
-          xp: correct ? 12 : 5,
-          updatedCard: card
+      } catch (err) {
+        timerLockedRef.current = false;
+        setAnswerConfirmed(false);
+        lastTickMsRef.current = Date.now();
+        pushToast({
+          tone: "error",
+          message: err?.message || "Não foi possível salvar a revisão; tente novamente."
         });
       } finally {
         reviewInFlightRef.current = false;
       }
+    }
+    function handleHtmlSandboxComplete(payload) {
+      if (feedback || !payload || payload.source !== "user" || payload.automatic !== false || typeof payload.correct !== "boolean") {
+        return;
+      }
+      submitCardReview({
+        correct: payload.correct,
+        accuracy: payload.accuracy ?? 0,
+        almostNote: payload.details || "",
+        manualRating: payload.manualRating || null
+      });
     }
     async function undoRecordedStep(stepObj) {
       if (!stepObj) return;
@@ -29692,6 +31461,7 @@ className="w-full px-3.5 py-2 rounded-xl bg-white border border-amber-200 text-x
         },
         body: JSON.stringify({
           cardId: card.id,
+          reviewId: generateStableId("review"),
           correct: rating >= 2,
           manualRating: rating,
           forceManualRating: true,
@@ -29940,6 +31710,8 @@ className="w-full px-3.5 py-2 rounded-xl bg-white border border-amber-200 text-x
                   headers: { "Content-Type": "application/json" },
                   body: JSON.stringify({
                     cardId: p.cardId,
+                    reviewId: `${sessionData.sessionId || "session"}:${stepIdSnapshot}:pair:${p.cardId}`,
+                    visitId: `${sessionData.sessionId || "session"}:${stepIdSnapshot}:pair:${p.cardId}`,
                     correct: true,
                     accuracy: roundAccuracy,
                     responseTimeMs: perCardMs,
@@ -31147,16 +32919,7 @@ className="space-y-3 animate-pop">
   fallbackDistractors=${card.distractors}
   fallbackExplanation=${card.explanation}
   onHint=${(msg) => setShowHintBanner(msg)}
-  onComplete=${(payload) => {
-      if (!feedback) {
-        submitCardReview({
-          correct: payload.correct !== false,
-          accuracy: payload.accuracy ?? 1,
-          almostNote: payload.details || "",
-          manualRating: payload.manualRating || null
-        });
-      }
-    }} />
+  onComplete=${handleHtmlSandboxComplete} />
 </div>`}
     ${currentStep.stepType === "mindmap_cloze" && card && jsx`<${MindMapClozePlayer}
 key=${`${currentStep.stepId}-${stepResetNonce}`}
@@ -32529,8 +34292,8 @@ ${cropping && imageUrl && jsx`<${ImageCropperModal}
                   js=${jsCode}
                   previewMode=${true}
                   onHint=${(msg) => setTestAlert(`Dica exibida: ${msg}`)}
-                  onComplete=${(payload) => setTestAlert(
-      `Resposta validada (${Math.round((payload.accuracy ?? 1) * 100)}% de acerto).`
+                  onIframeComplete=${(payload) => setTestAlert(
+      `Resposta validada (${Math.round((payload.accuracy ?? 0) * 100)}% de acerto).`
     )} />
 
                 ${testAlert && jsx`<div className="rounded-xl bg-emerald-50 border border-emerald-200 px-4 py-3 text-xs sm:text-sm font-semibold text-emerald-900 flex items-center gap-2 animate-pop">
@@ -33227,7 +34990,8 @@ ${cropping && imageUrl && jsx`<${ImageCropperModal}
                     title=${material.title}
                     allow="fullscreen"
                     allowFullScreen=${true}
-                    sandbox="allow-scripts allow-modals allow-forms"
+                    sandbox="allow-scripts"
+                    referrerpolicy="no-referrer"
                     srcDoc=${preparedHtmlDoc}
                     className="block flex-1 w-full h-full min-h-0 border-0 m-0 p-0 bg-white" />` : material.kind === "pdf" ? jsx`<${UniversalPdfViewer}
                       dataBase64=${material.dataBase64}
@@ -33341,6 +35105,7 @@ ${cropping && imageUrl && jsx`<${ImageCropperModal}
     const [kindFilter, setKindFilter] = useState30("all");
     const [activeViewerId, setActiveViewerId] = useState30(initialMaterialId || null);
     const [notice, setNotice] = useState30("");
+    const [errorMessage, setErrorMessage] = useState30("");
     const [showNewFolderModal, setShowNewFolderModal] = useState30(false);
     const [newFolderName, setNewFolderName] = useState30("");
     const [showCreateNoteModal, setShowCreateNoteModal] = useState30(false);
@@ -33352,15 +35117,24 @@ ${cropping && imageUrl && jsx`<${ImageCropperModal}
     const [moveTargetFolder, setMoveTargetFolder] = useState30("");
     const [moveTargetTitle, setMoveTargetTitle] = useState30("");
     const [confirmDeleteFolder, setConfirmDeleteFolder] = useState30("");
+    const [confirmDeleteItem, setConfirmDeleteItem] = useState30("");
     const loadMaterials = useCallback6(async ({ silent = false } = {}) => {
       if (!silent) setLoading(true);
       try {
         const res = await fetch("/api/materials");
-        if (res.ok) {
-          const json = await res.json();
-          setMaterials(Array.isArray(json.materials) ? json.materials : []);
-          setExplicitFolders(Array.isArray(json.folders) ? json.folders : []);
+        if (!res.ok) {
+          const payload = await res.json().catch(() => ({}));
+          setErrorMessage(payload.error || "Não foi possível carregar os materiais.");
+          return false;
         }
+        const json = await res.json();
+        setMaterials(Array.isArray(json.materials) ? json.materials : []);
+        setExplicitFolders(Array.isArray(json.folders) ? json.folders : []);
+        setErrorMessage("");
+        return true;
+      } catch {
+        setErrorMessage("Falha de conexão ou resposta inválida ao carregar os materiais.");
+        return false;
       } finally {
         if (!silent) setLoading(false);
       }
@@ -33565,36 +35339,76 @@ ${cropping && imageUrl && jsx`<${ImageCropperModal}
     }
     async function handleDeleteMaterial(item, e) {
       e?.stopPropagation?.();
-      if (confirmDeleteFolder !== `item:${item.id}`) {
-        setConfirmDeleteFolder(`item:${item.id}`);
+      setErrorMessage("");
+      const deleteAction = getMaterialDeleteAction(confirmDeleteItem, item);
+      if (deleteAction.type === "confirm") {
+        setConfirmDeleteItem(deleteAction.itemId);
+        setConfirmDeleteFolder("");
         return;
       }
-      setConfirmDeleteFolder("");
-      const res = await fetch(`/api/materials/${item.id}`, { method: "DELETE" });
-      if (res.ok) {
-        setNotice(`"${item.title}" movido para a Lixeira (você pode restaurá-lo quando quiser).`);
-        scheduleBackgroundCloudPush();
-        await loadMaterials();
+      if (deleteAction.type === "invalid") {
+        setErrorMessage("Material inválido. Recarregue a lista e tente novamente.");
+        return;
+      }
+      setConfirmDeleteItem("");
+      let res;
+      try {
+        res = await fetch(deleteAction.url, { method: "DELETE" });
+      } catch {
+        setErrorMessage("Falha de conexão. O arquivo não foi excluído; tente novamente.");
+        return;
+      }
+      if (!res.ok) {
+        const payload = await res.json().catch(() => ({}));
+        setErrorMessage(payload.error || "Não foi possível mover o arquivo para a Lixeira.");
+        return;
+      }
+      setNotice(`"${item.title}" movido para a Lixeira. Você pode restaurá-lo quando quiser.`);
+      scheduleBackgroundCloudPush();
+      try {
+        const reloaded = await loadMaterials();
+        if (!reloaded) throw new Error("reload_failed");
         await onRefreshBootstrap?.();
+      } catch {
+        setErrorMessage("O arquivo foi movido para a Lixeira, mas a lista não pôde ser atualizada. Recarregue a aba.");
       }
     }
     async function handleConfirmDeleteFolder(prefix) {
-      const res = await fetch("/api/materials/folders/delete", {
-        method: "POST",
-        headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({ prefix })
-      });
-      if (res.ok) {
-        if (currentFolder === prefix || currentFolder.startsWith(`${prefix}::`)) {
-          const parts = prefix.split("::");
-          parts.pop();
-          setCurrentFolder(parts.join("::"));
-        }
-        setConfirmDeleteFolder("");
-        setNotice(`Pasta "${formatFolderBreadcrumb(prefix)}" movida para a Lixeira.`);
-        scheduleBackgroundCloudPush();
-        await loadMaterials();
+      setErrorMessage("");
+      if (!prefix || String(prefix).startsWith("item:")) {
+        setErrorMessage("Selecione a pasta que deseja excluir.");
+        return;
+      }
+      let res;
+      try {
+        res = await fetch("/api/materials/folders/delete", {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({ prefix })
+        });
+      } catch {
+        setErrorMessage("Falha de conexão. A pasta não foi excluída; tente novamente.");
+        return;
+      }
+      if (!res.ok) {
+        const payload = await res.json().catch(() => ({}));
+        setErrorMessage(payload.error || "Não foi possível excluir a pasta.");
+        return;
+      }
+      if (currentFolder === prefix || currentFolder.startsWith(`${prefix}::`)) {
+        const parts = prefix.split("::");
+        parts.pop();
+        setCurrentFolder(parts.join("::"));
+      }
+      setConfirmDeleteFolder("");
+      setNotice(`Pasta "${formatFolderBreadcrumb(prefix)}" movida para a Lixeira.`);
+      scheduleBackgroundCloudPush();
+      try {
+        const reloaded = await loadMaterials();
+        if (!reloaded) throw new Error("reload_failed");
         await onRefreshBootstrap?.();
+      } catch {
+        setErrorMessage("A pasta foi movida para a Lixeira, mas a lista não pôde ser atualizada. Recarregue a aba.");
       }
     }
     const breadcrumbSegments = useMemo13(() => {
@@ -33705,6 +35519,20 @@ ${cropping && imageUrl && jsx`<${ImageCropperModal}
         </button>
       </div>`}
 
+    ${errorMessage && jsx`<div role="alert" className="p-3.5 rounded-xl bg-rose-50 border border-rose-200 text-rose-900 text-xs font-semibold flex items-center justify-between gap-3">
+        <div className="flex items-center gap-2">
+          <${X21} className="w-4 h-4 text-rose-600 shrink-0" />
+          <span>${errorMessage}</span>
+        </div>
+        <button
+          type="button"
+          onClick=${() => setErrorMessage("")}
+          className="text-rose-700 cursor-pointer"
+          aria-label="Fechar aviso de erro">
+          <${X21} className="w-4 h-4" />
+        </button>
+      </div>`}
+
     ${isDragOver && jsx`<div className="rounded-2xl border-2 border-dashed border-indigo-500 bg-indigo-50/70 p-6 text-center text-sm font-bold text-indigo-800">
         Solte seus arquivos (.html, .pdf, .md, .docx, .pptx ou imagens) para salvar em ${currentFolder ? `"${formatFolderBreadcrumb(currentFolder)}"` : "Meus Materiais"}
       </div>`}
@@ -33791,7 +35619,12 @@ ${cropping && imageUrl && jsx`<${ImageCropperModal}
                   <${Folder6} className="w-5 h-5" />
                 </div>
                 <div className="min-w-0">
-                  <div className="font-bold text-sm text-slate-900 truncate">${folderNode.name}</div>
+                  <div className="font-bold text-sm text-slate-900 truncate" title=${folderNode.fullPath}>
+                    ${folderNode.name}
+                  </div>
+                  ${folderNode.fullPath.includes("::") && jsx`<div className="text-[11px] text-slate-400 truncate" title=${formatFolderBreadcrumb(folderNode.fullPath)}>
+                      ${formatFolderBreadcrumb(folderNode.fullPath)}
+                    </div>`}
                   <div className="text-[11px] text-slate-500">
                     ${folderNode.totalItemsCount} ${folderNode.totalItemsCount === 1 ? "arquivo" : "arquivos"}
                     ${folderNode.children.length > 0 ? ` · ${folderNode.children.length} ${folderNode.children.length === 1 ? "subpasta" : "subpastas"}` : ""}
@@ -33817,7 +35650,10 @@ ${cropping && imageUrl && jsx`<${ImageCropperModal}
                 <button
                   type="button"
                   title="Excluir pasta"
-                  onClick=${() => setConfirmDeleteFolder(folderNode.fullPath)}
+                  onClick=${() => {
+        setConfirmDeleteItem("");
+        setConfirmDeleteFolder(folderNode.fullPath);
+      }}
                   className="p-1.5 rounded-lg hover:bg-rose-50 text-slate-400 hover:text-rose-600 cursor-pointer">
                   <${Trash213} className="w-3.5 h-3.5" />
                 </button>
@@ -33889,7 +35725,7 @@ ${cropping && imageUrl && jsx`<${ImageCropperModal}
                         ${item.previewSnippet && jsx`<p className="text-xs text-slate-500 truncate">${item.previewSnippet}</p>`}
 
                         <div className="text-[11px] text-slate-400 flex flex-wrap items-center gap-2">
-                          ${isSearchingOrFiltering && item.folder && jsx`<span className="text-slate-600 font-medium">
+                          ${item.folder && jsx`<span className="text-slate-600 font-medium" title=${formatFolderBreadcrumb(item.folder)}>
                               📁 ${formatFolderBreadcrumb(item.folder)}
                             </span>`}
                           <span>${formatBytesHuman(item.sizeBytes)}</span>
@@ -33932,7 +35768,7 @@ ${cropping && imageUrl && jsx`<${ImageCropperModal}
                         <${FolderInput4} className="w-3.5 h-3.5" />
                       </button>
 
-                      ${confirmDeleteFolder === `item:${item.id}` ? jsx`<div className="inline-flex items-center gap-1 bg-rose-50 border border-rose-200 rounded-lg px-1.5 py-1">
+                      ${confirmDeleteItem === String(item.id) ? jsx`<div className="inline-flex items-center gap-1 bg-rose-50 border border-rose-200 rounded-lg px-1.5 py-1">
                               <button
                                 type="button"
                                 onClick=${(e) => handleDeleteMaterial(item, e)}
@@ -33943,7 +35779,7 @@ ${cropping && imageUrl && jsx`<${ImageCropperModal}
                                 type="button"
                                 onClick=${(e) => {
         e.stopPropagation();
-        setConfirmDeleteFolder("");
+        setConfirmDeleteItem("");
       }}
                                 className="px-1.5 py-0.5 rounded text-[11px] font-semibold text-slate-600 hover:bg-white cursor-pointer">
                                 Não
@@ -34185,7 +36021,10 @@ ${cropping && imageUrl && jsx`<${ImageCropperModal}
 
   // js/core/mental-speed-engine.js
   function cleanPlainAnswer(raw = "") {
-    const unwrapped = unwrapAllClozeText(String(raw || ""));
+    const unwrapped = unwrapAllClozeText(String(raw ?? "")).replace(
+      /\b(?:R|US)\$/gi,
+      (currency) => `${currency.slice(0, -1)}\\$`
+    );
     const plain = stripLatexToPlainMath(stripHtmlKeepMath(unwrapped)).replace(/^[•▪▸‣·\-*]+\s*/, "").replace(/\s+/g, " ").trim();
     return plain;
   }
@@ -34199,6 +36038,16 @@ ${cropping && imageUrl && jsx`<${ImageCropperModal}
     s = s.replace(/\s+/g, " ").trim();
     return s;
   }
+  function promptRevealsAnswer(text, answer) {
+    const haystack = normalizeForExactCompare(text);
+    const needle = normalizeForExactCompare(answer);
+    if (!haystack || !needle) return false;
+    if (/^[+-]?\d+(?:\.\d+)?$/.test(needle)) {
+      const escaped = needle.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+      return new RegExp(`(^|\\D)${escaped}(\\D|$)`).test(haystack);
+    }
+    return haystack.includes(needle);
+  }
   function extractLeadingNumericCore(normStr = "") {
     const m = String(normStr || "").match(
       /^([+-]?\d+(?:\.\d+)?(?:\s*\/\s*[+-]?\d+(?:\.\d+)?)?)\s*(?:%|m\/s|km\/h|m\/s2|s|min|h|g|kg|mol|mols|l|ml|j|kj|w|v|a|n|pa|hz|°c|k|cm|mm|m|km|un|unidades|dias|anos|meses|reais)?$/i
@@ -34206,34 +36055,8 @@ ${cropping && imageUrl && jsx`<${ImageCropperModal}
     if (!m) return "";
     return m[1].replace(/\s+/g, "");
   }
-  function extractShortMentalAnswer(card = {}) {
-    if (!card || typeof card !== "object") return "";
-    if (card.mental_answer && String(card.mental_answer).trim()) {
-      return stripHtmlKeepMath(unwrapAllClozeText(String(card.mental_answer))).trim();
-    }
-    const quizAns = stripHtmlKeepMath(unwrapAllClozeText(String(card.quiz_answer || ""))).trim();
-    const firstBackLine = stripHtmlKeepMath(
-      unwrapAllClozeText(
-        String(card.back || "").split(/---\s*passo\s*---|<br\s*\/?>|\n/i)[0] || ""
-      )
-    ).replace(/^[•▪▸‣·\-*]+\s*/, "").trim();
-    if (firstBackLine && firstBackLine.length <= 36) {
-      return firstBackLine.replace(/\.$/, "").trim();
-    }
-    if (quizAns && quizAns.length <= 48) {
-      return quizAns.replace(/\.$/, "").trim();
-    }
-    if (quizAns) {
-      const shortClause = quizAns.split(/\s*(?:,|—|–|;\s|pois\b|porque\b|cuj[ao]s?\b|que\s)/i)[0]?.trim();
-      if (shortClause && shortClause.length >= 2 && shortClause.length <= 34) {
-        return shortClause;
-      }
-    }
-    const thesis = stripHtmlKeepMath(
-      unwrapAllClozeText(extractQuizThesisLine(card.back || "", card.quiz_answer || ""))
-    ).trim();
-    const core = stripHtmlKeepMath(unwrapAllClozeText(extractCoreAnswerOnly(card.back || ""))).trim();
-    return (core && core.length <= 48 ? core : thesis) || firstBackLine || "Confirmar";
+  function extractShortMentalAnswer2(card = {}) {
+    return extractShortMentalAnswer(card);
   }
   function buildNumericMentalDistractors(answerStr = "", seed = 1) {
     const clean = cleanPlainAnswer(answerStr);
@@ -34326,7 +36149,7 @@ ${cropping && imageUrl && jsx`<${ImageCropperModal}
     const validDists = [];
     const pushDist = (d) => {
       if (d == null) return;
-      const rawStr = typeof d === "object" ? extractShortMentalAnswer(d) : String(d || "");
+      const rawStr = typeof d === "object" ? extractShortMentalAnswer2(d) : String(d || "");
       const txt = stripHtmlKeepMath(unwrapAllClozeText(rawStr)).replace(/^[•▪▸‣·\-*]+\s*/, "").trim();
       if (!txt) return;
       const n = normalizeForExactCompare(txt);
@@ -34343,7 +36166,7 @@ ${cropping && imageUrl && jsx`<${ImageCropperModal}
     }
     if (validDists.length < 3) {
       for (const sib of siblingPool || []) {
-        const sibStr = typeof sib === "object" && sib !== null ? extractShortMentalAnswer(sib) : String(sib || "");
+        const sibStr = typeof sib === "object" && sib !== null ? extractShortMentalAnswer2(sib) : String(sib || "");
         const shortSib = cleanCorrect.length <= 36 && sibStr.length > 52 ? sibStr.split(/[.,;—]/)[0] : sibStr;
         pushDist(shortSib);
         if (validDists.length >= 3) break;
@@ -34375,9 +36198,10 @@ ${cropping && imageUrl && jsx`<${ImageCropperModal}
   function buildMentalStepsForCard(card = {}, seed = 0) {
     if (!card || typeof card !== "object") return [];
     const siblingPool = Array.isArray(card._siblingQuizPool) ? card._siblingQuizPool : [];
-    if (Array.isArray(card.mental_steps) && card.mental_steps.length >= 2) {
-      const total = card.mental_steps.length;
-      return card.mental_steps.map((st, idx) => {
+    const explicitSteps = getMentalSteps(card.mental_steps);
+    if (explicitSteps.length >= 2) {
+      const total = explicitSteps.length;
+      return explicitSteps.map((st, idx) => {
         const ans = stripHtmlKeepMath(unwrapAllClozeText(String(st.answer || ""))).trim();
         return {
           stepIndex: idx,
@@ -34435,7 +36259,7 @@ ${cropping && imageUrl && jsx`<${ImageCropperModal}
             stepPrompt = blk.slice(0, lastEq.index).replace(/[:=]\s*$/, "").trim() || stepPrompt;
           } else if (isLast) {
             stepPrompt = "Conclusão final: qual é o resultado?";
-            stepAns = extractShortMentalAnswer(card);
+            stepAns = extractShortMentalAnswer2(card);
           } else {
             const colonIdx = blk.indexOf(":");
             if (colonIdx > 2 && colonIdx < 60) {
@@ -34499,9 +36323,15 @@ ${cropping && imageUrl && jsx`<${ImageCropperModal}
     }
     return [];
   }
+  function withMutationCycle(front, mutationRound, cycleLength) {
+    const round = Math.max(1, Math.floor(Number(mutationRound) || 1));
+    const cycle = Math.floor((round - 1) / Math.max(1, cycleLength));
+    return cycle > 0 ? `Revisão ${cycle + 1}: ${front}` : front;
+  }
   function trySynthesizeVerifiedMathMutation(card, mutationRound = 1) {
     const frontPlain = stripHtmlKeepMath(unwrapAllClozeText(String(card.front || ""))).trim();
-    const shortAns = extractShortMentalAnswer(card);
+    const shortAns = extractShortMentalAnswer2(card);
+    if (promptRevealsAnswer(frontPlain, shortAns)) return null;
     const normAns = normalizeForExactCompare(shortAns);
     const ansCore = extractLeadingNumericCore(normAns);
     if (!ansCore || ansCore.includes("/")) return null;
@@ -34531,15 +36361,20 @@ ${cropping && imageUrl && jsx`<${ImageCropperModal}
             [12, 50],
             [50, 180]
           ];
-          const [newP, newV] = mentalPairs[(mutationRound - 1) % mentalPairs.length];
+          const availablePairs = mentalPairs.filter(
+            ([p, v]) => p !== pOrig || v !== vOrig
+          );
+          const pairs = availablePairs.length > 0 ? availablePairs : mentalPairs;
+          const pairIndex = (Math.max(1, mutationRound) - 1) % pairs.length;
+          const [newP, newV] = pairs[pairIndex];
           const newAns = mode === "direct" ? newP / 100 * newV : mode === "discount" ? (1 - newP / 100) * newV : (1 + newP / 100) * newV;
-          const hasCurrency = /R\$/i.test(shortAns);
-          const formattedAns = hasCurrency ? `R$ ${newAns}` : String(newAns);
+          const currencyPrefix = shortAns.match(/^\s*(R\$|US\$)\s*/i)?.[1] || "";
+          const formattedAns = currencyPrefix ? `${currencyPrefix} ${newAns}` : String(newAns);
           let mutatedFront = frontPlain.replace(pctMatch[1] + "%", `${newP}%`).replace(pctMatch[1] + " %", `${newP}%`);
           mutatedFront = mutatedFront.replace(pctMatch[2], String(newV));
-          const stepExplain = mode === "direct" ? `${formattedAns}<br>• De cabeça: ${newP}% de ${newV} = (${newP} × ${newV}) ÷ 100 = ${newAns}.` : mode === "discount" ? `${formattedAns}<br>• Desconto de ${newP}% sobre ${newV} = ${newV} - ${newP / 100 * newV} = ${newAns}.` : `${formattedAns}<br>• Acréscimo de ${newP}% sobre ${newV} = ${newV} + ${newP / 100 * newV} = ${newAns}.`;
+          const stepExplain = mode === "direct" ? `${formattedAns}<br>• De cabeça: ${newP}% de ${currencyPrefix}${currencyPrefix ? " " : ""}${newV} = (${newP} × ${newV}) ÷ 100 = ${newAns}.` : mode === "discount" ? `${formattedAns}<br>• Desconto de ${newP}% sobre ${currencyPrefix}${currencyPrefix ? " " : ""}${newV} = ${newV} - ${newP / 100 * newV} = ${newAns}.` : `${formattedAns}<br>• Acréscimo de ${newP}% sobre ${currencyPrefix}${currencyPrefix ? " " : ""}${newV} = ${newV} + ${newP / 100 * newV} = ${newAns}.`;
           return {
-            front: mutatedFront,
+            front: withMutationCycle(mutatedFront, mutationRound, pairs.length),
             mental_answer: formattedAns,
             quiz_answer: formattedAns,
             back: stepExplain,
@@ -34575,7 +36410,7 @@ ${cropping && imageUrl && jsx`<${ImageCropperModal}
           const fAns = `${nAns}${unitSuffix}`;
           const fFront = frontPlain.slice(0, numTokens[0].index) + String(na) + frontPlain.slice(numTokens[0].index + numTokens[0][0].length, numTokens[1].index) + String(nb) + frontPlain.slice(numTokens[1].index + numTokens[1][0].length);
           return {
-            front: fFront,
+            front: withMutationCycle(fFront, mutationRound, factors.length),
             mental_answer: fAns,
             quiz_answer: fAns,
             back: `${fAns}<br>• Cálculo mental: $${na} \\times ${nb} = ${nAns}$${unitSuffix}.`,
@@ -34601,7 +36436,7 @@ ${cropping && imageUrl && jsx`<${ImageCropperModal}
           const fAns = `${nAns}${unitSuffix}`;
           const fFront = frontPlain.slice(0, numTokens[0].index) + String(na) + frontPlain.slice(numTokens[0].index + numTokens[0][0].length, numTokens[1].index) + String(nb) + frontPlain.slice(numTokens[1].index + numTokens[1][0].length);
           return {
-            front: fFront,
+            front: withMutationCycle(fFront, mutationRound, pairs.length),
             mental_answer: fAns,
             quiz_answer: fAns,
             back: `${fAns}<br>• Cálculo mental: $\\frac{${na}}{${nb}} = ${nAns}$${unitSuffix}.`,
@@ -34612,6 +36447,159 @@ ${cropping && imageUrl && jsx`<${ImageCropperModal}
       }
     }
     return null;
+  }
+  function getMentalConceptName(card = {}) {
+    const answerKey = normalizeForExactCompare(extractShortMentalAnswer2(card));
+    const containsAnswer = (text) => Boolean(answerKey && normalizeForExactCompare(text).includes(answerKey));
+    const cachedName = String(card._mentalConceptName || "");
+    if (cachedName && !containsAnswer(cachedName)) return cachedName;
+    const title = cleanPlainAnswer(card.title ?? "").replace(/\s*\?\s*$/, "").trim();
+    if (title && !/^(?:conceito|cartão|cartao|questão|questao|card)\b/i.test(title) && !containsAnswer(title)) {
+      return title.slice(0, 100);
+    }
+    const front = cleanPlainAnswer(card.front ?? "").replace(/\s*\?\s*$/, "").trim();
+    if (front) {
+      const withoutQuestion = front.replace(/^(?:qual|quais|o que|quanto|quantos|quantas)\s+(?:é|são)\s+/i, "").replace(/^(?:qual|quais|o que|quanto|quantos|quantas|defina|explique|calcule|descubra|resolva)\b[\s:]*/i, "").trim();
+      const conceptSource = withoutQuestion === front ? front : withoutQuestion;
+      const concept = conceptSource.replace(/^(?:o|a|os|as)\s+(?:resultado|valor)\b.*$/i, "").trim().slice(0, 100);
+      if (concept && !containsAnswer(concept)) return concept;
+    }
+    return "o conceito apresentado";
+  }
+  function safeMentalConceptName(card, answer) {
+    const concept = getMentalConceptName(card);
+    return promptRevealsAnswer(concept, answer) ? "o conceito apresentado" : concept;
+  }
+  function safeMentalConceptPrompt(card, answer, occurrenceIdx = 0) {
+    const concept = safeMentalConceptName(card, answer);
+    const occurrence = Math.max(0, Math.floor(Number(occurrenceIdx) || 0));
+    const cycle = Math.floor(occurrence / 4);
+    const prefix = cycle > 0 ? `Revisão ${cycle + 1}: ` : "";
+    const prompts = [
+      `Qual é a ideia central de "${concept}"?`,
+      `Complete a definição de "${concept}": ______`,
+      `Sem consultar o cartão, explique "${concept}" em uma frase curta.`,
+      `Aplique "${concept}" a um exemplo novo: qual é o ponto central?`
+    ];
+    return `${prefix}${prompts[occurrence % 4]}`;
+  }
+  function makeMentalConceptCloze(card = {}, answer = "") {
+    const toPlain = (value) => stripHtmlKeepMath(unwrapAllClozeText(String(value || ""))).replace(/\s+/g, " ").trim();
+    const front = toPlain(card.front);
+    const back = toPlain(card.back);
+    const countOccurrences = (text, needle) => {
+      let count = 0;
+      let index = text.indexOf(needle);
+      while (index >= 0) {
+        count += 1;
+        index = text.indexOf(needle, index + needle.length);
+      }
+      return count;
+    };
+    const candidates = Array.from(
+      new Set([answer, cleanPlainAnswer(answer)].map((value) => cleanPlainAnswer(value)).filter(Boolean))
+    );
+    const sources = [
+      { text: back, other: front },
+      { text: front, other: back }
+    ];
+    for (const candidate of candidates) {
+      const needle = candidate.toLocaleLowerCase("pt-BR");
+      if (needle.length < 2 || needle.length > 80) continue;
+      for (const source of sources) {
+        const plain = source.text;
+        const lowerPlain = plain.toLocaleLowerCase("pt-BR");
+        const lowerOther = source.other.toLocaleLowerCase("pt-BR");
+        if (plain.length <= needle.length + 8 || countOccurrences(lowerPlain, needle) !== 1 || countOccurrences(lowerOther, needle) !== 0) {
+          continue;
+        }
+        const index = lowerPlain.indexOf(needle);
+        const masked = `${plain.slice(0, index)}______${plain.slice(index + needle.length)}`.replace(/\s+/g, " ").trim();
+        if (masked && masked !== plain) return masked;
+      }
+    }
+    return "";
+  }
+  function buildConceptualMentalVariant(card = {}, occurrenceIdx = 0, siblingPool = []) {
+    const conceptName = getMentalConceptName(card);
+    const answer = extractShortMentalAnswer2(card);
+    if (!answer || answer === "Confirmar") return null;
+    const occurrence = Math.max(0, Math.floor(Number(occurrenceIdx) || 0));
+    const mode = occurrence % 4;
+    const cycle = Math.floor(occurrence / 4);
+    const withConceptCycle = (front) => cycle > 0 ? `Revisão ${cycle + 1}: ${front}` : front;
+    const originalBack = String(card.back ?? "");
+    const originalFront = String(card.front ?? "");
+    const base = {
+      back: originalBack || answer,
+      mental_answer: answer,
+      quiz_answer: card.quiz_answer || answer,
+      distractors: card.distractors || [],
+      isConceptualMutation: true,
+      conceptName
+    };
+    const numericAnswer = extractLeadingNumericCore(normalizeForExactCompare(answer));
+    if (numericAnswer && originalFront && /\d/.test(originalFront)) {
+      const numericBody = cleanPlainAnswer(originalFront).replace(/\?+$/, "").replace(/^(?:qual|quais|o que|quanto|quantos|quantas)\s+(?:é|são)\s+/i, "").replace(/^(?:calcule|descubra|determine|resolva)(?:\s+de cabeça)?[\s:]+/i, "").replace(/^(?:o|a|os|as)\s+(?:resultado|valor)\s*(?:de\s*)?/i, "").replace(/^(?:resultado|valor)\s*(?:de\s*)?/i, "").trim();
+      const body = numericBody || cleanPlainAnswer(originalFront);
+      const numericPrompts = [
+        `Calcule de cabeça: ${body} = ?`,
+        `Sem calculadora, resolva: ${body}`,
+        `Pratique "${conceptName}": ${body}`,
+        `Revise "${conceptName}": qual é o resultado de ${body}?`
+      ];
+      return {
+        ...base,
+        front: withConceptCycle(numericPrompts[mode]),
+        badgeMode: "Cálculo · conceito"
+      };
+    }
+    if (mode === 1) {
+      const cloze = makeMentalConceptCloze(card, answer);
+      if (cloze) {
+        return {
+          ...base,
+          front: withConceptCycle(`Complete a ideia de "${conceptName}": ${cloze}`),
+          badgeMode: "Conceito · lacuna"
+        };
+      }
+      return {
+        ...base,
+        front: withConceptCycle(`Complete a definição de "${conceptName}": ______`),
+        badgeMode: "Conceito · completar"
+      };
+    }
+    if (mode === 2) {
+      return {
+        ...base,
+        front: withConceptCycle(`Sem consultar o cartão, explique "${conceptName}" em uma frase curta.`),
+        badgeMode: "Conceito · explicar"
+      };
+    }
+    if (mode === 3) {
+      const sibling = siblingPool[occurrence % Math.max(1, siblingPool.length)];
+      if (sibling) {
+        return {
+          ...base,
+          front: withConceptCycle(`Compare "${conceptName}" com "${sibling}": qual é a ideia central de "${conceptName}"?`),
+          badgeMode: "Conceito · comparar"
+        };
+      }
+      return {
+        ...base,
+        front: withConceptCycle(`Aplique "${conceptName}" a um exemplo novo: qual é o ponto central?`),
+        badgeMode: "Conceito · aplicar"
+      };
+    }
+    const literalFront = cleanPlainAnswer(originalFront);
+    const prompt = `Qual é a ideia central de "${conceptName}"?`;
+    return {
+      ...base,
+      front: withConceptCycle(
+        literalFront === prompt ? `Sem consultar o cartão, ${prompt.charAt(0).toLowerCase()}${prompt.slice(1)}` : prompt
+      ),
+      badgeMode: "Conceito · definição"
+    };
   }
   function materializeMentalQuestion(card = {}, occurrenceIdx = 0, sequenceNumber = 1, extraSiblings = []) {
     let variants = [];
@@ -34629,30 +36617,49 @@ ${cropping && imageUrl && jsx`<${ImageCropperModal}
       {
         front: card.front,
         back: card.back,
-        mental_answer: card.mental_answer || "",
-        quiz_answer: card.quiz_answer || "",
-        cloze_sentence: card.cloze_sentence || "",
-        cloze_target: card.cloze_target || "",
+        mental_answer: card.mental_answer ?? "",
+        quiz_answer: card.quiz_answer ?? "",
+        cloze_sentence: card.cloze_sentence ?? "",
+        cloze_target: card.cloze_target ?? "",
         distractors: cardDistractors
       },
       ...variants
     ];
-    const siblingPool = [
+    const siblingSources = [
       ...Array.isArray(card._siblingQuizPool) ? card._siblingQuizPool : [],
       ...Array.isArray(extraSiblings) ? extraSiblings : []
-    ].map((s) => typeof s === "object" && s !== null ? extractShortMentalAnswer(s) : String(s || "")).filter(Boolean);
-    let activeVariant = basePool[occurrenceIdx % basePool.length];
-    let badgeMode = occurrenceIdx > 0 && variants.length > 0 ? `Variação ${occurrenceIdx % basePool.length + 1}` : "";
-    if (occurrenceIdx >= basePool.length) {
-      const extraRound = occurrenceIdx - basePool.length + 1;
-      const mathMut = trySynthesizeVerifiedMathMutation(card, extraRound);
-      if (mathMut) {
+    ];
+    const siblingPool = siblingSources.map((s) => typeof s === "object" && s !== null ? extractShortMentalAnswer2(s) : String(s || "")).filter(Boolean);
+    const siblingConceptNames = siblingSources.filter((s) => s && typeof s === "object").map((s) => getMentalConceptName(s)).filter((name) => name && name !== getMentalConceptName(card));
+    let activeVariant = occurrenceIdx < basePool.length ? basePool[occurrenceIdx] : basePool[0];
+    let badgeMode = occurrenceIdx > 0 && variants.length > 0 ? `Variação ${Math.min(occurrenceIdx, basePool.length - 1) + 1}` : "";
+    const reservedFronts = new Set(
+      basePool.map((variant) => normalizeForExactCompare(variant.front || "")).filter(Boolean)
+    );
+    const isNativeMental = Boolean(card.is_mental_speed);
+    const isAfterStaticPool = occurrenceIdx >= basePool.length;
+    const isOriginalCommonCard = !isNativeMental && occurrenceIdx === 0;
+    const explicitMentalSteps = getMentalSteps(card.mental_steps);
+    const hasExplicitMentalSteps = explicitMentalSteps.length >= 2;
+    if (hasExplicitMentalSteps) {
+      activeVariant = basePool[0];
+      badgeMode = "";
+    }
+    const shouldTryMathMutation = !hasExplicitMentalSteps && (isNativeMental && isAfterStaticPool || isOriginalCommonCard || !isNativeMental && isAfterStaticPool);
+    if (shouldTryMathMutation) {
+      const extraRound = isAfterStaticPool ? occurrenceIdx - basePool.length + 1 : 1;
+      const mathRound = isNativeMental ? extraRound : isOriginalCommonCard ? 1 : extraRound + 1;
+      const mathMut = trySynthesizeVerifiedMathMutation(card, mathRound);
+      const normalizedOriginal = normalizeForExactCompare(card.front);
+      const normalizedActive = normalizeForExactCompare(activeVariant.front);
+      const normalizedMath = normalizeForExactCompare(mathMut?.front || "");
+      if (mathMut && normalizedMath !== normalizedOriginal && normalizedMath !== normalizedActive && !reservedFronts.has(normalizedMath)) {
         activeVariant = {
           ...activeVariant,
           ...mathMut
         };
-        badgeMode = `Valores dinâmicos #${extraRound}`;
-      } else if (extraRound % 2 === 1 && activeVariant.cloze_sentence && /\{\{c\d+::/i.test(activeVariant.cloze_sentence) && activeVariant.cloze_target && cleanPlainAnswer(activeVariant.cloze_target).length <= 42) {
+        badgeMode = `Valores dinâmicos #${mathRound}`;
+      } else if (isAfterStaticPool && extraRound === 1 && activeVariant.cloze_sentence && /\{\{c\d+::/i.test(activeVariant.cloze_sentence) && activeVariant.cloze_target && cleanPlainAnswer(activeVariant.cloze_target).length <= 42) {
         const blanked = maskClozeAsBlank(activeVariant.cloze_sentence);
         const targetClean = stripHtmlKeepMath(unwrapAllClozeText(activeVariant.cloze_target)).trim();
         if (blanked && targetClean) {
@@ -34667,17 +36674,43 @@ ${cropping && imageUrl && jsx`<${ImageCropperModal}
         }
       }
     }
+    const shouldReformulateConcept = !hasExplicitMentalSteps && (isOriginalCommonCard || isAfterStaticPool);
+    const hasSpecialVariant = activeVariant.isDynamicMutation || badgeMode === "Lacuna rápida";
+    if (shouldReformulateConcept && !hasSpecialVariant) {
+      const conceptualVariant = buildConceptualMentalVariant(
+        card,
+        occurrenceIdx,
+        siblingConceptNames
+      );
+      if (conceptualVariant) {
+        activeVariant = { ...activeVariant, ...conceptualVariant };
+        badgeMode = conceptualVariant.badgeMode;
+      }
+    }
     const activeVariantDistractors = normalizeStringList(activeVariant.distractors);
     const effectiveCard = {
       ...card,
-      front: activeVariant.front || card.front,
-      back: activeVariant.back || card.back,
-      mental_answer: activeVariant.mental_answer || "",
-      quiz_answer: activeVariant.quiz_answer || card.quiz_answer || "",
+      mental_steps: explicitMentalSteps,
+      front: activeVariant.front ?? card.front,
+      back: activeVariant.back ?? card.back,
+      mental_answer: activeVariant.mental_answer ?? "",
+      quiz_answer: activeVariant.quiz_answer ?? card.quiz_answer ?? "",
       distractors: activeVariantDistractors.length > 0 ? activeVariantDistractors : cardDistractors
     };
+    const shortAnswer = extractShortMentalAnswer2(effectiveCard);
+    const preservedSourceFront = hasExplicitMentalSteps || occurrenceIdx < basePool.length && (isNativeMental || occurrenceIdx > 0);
+    if (!preservedSourceFront && promptRevealsAnswer(effectiveCard.front, shortAnswer)) {
+      const safeConcept = safeMentalConceptPrompt(card, shortAnswer, occurrenceIdx);
+      effectiveCard.front = safeConcept;
+      activeVariant = {
+        ...activeVariant,
+        isDynamicMutation: false,
+        isConceptualMutation: true,
+        conceptName: safeMentalConceptName(card, shortAnswer)
+      };
+      badgeMode = "Conceito · definição";
+    }
     const steps = badgeMode === "Lacuna rápida" || activeVariant.isDynamicMutation ? [] : buildMentalStepsForCard(effectiveCard, sequenceNumber);
-    const shortAnswer = extractShortMentalAnswer(effectiveCard);
     const balancedQuiz = buildBalancedQuizSet(
       {
         ...effectiveCard,
@@ -34697,6 +36730,10 @@ ${cropping && imageUrl && jsx`<${ImageCropperModal}
     if (options.length > 0 && !options.some((o) => o.isCorrect)) {
       options[0].isCorrect = true;
     }
+    let fallbackFront = card.cloze_sentence ? maskClozeAsBlank(card.cloze_sentence) || card.cloze_sentence : safeMentalConceptPrompt(card, shortAnswer, occurrenceIdx);
+    if (promptRevealsAnswer(fallbackFront, shortAnswer)) {
+      fallbackFront = safeMentalConceptPrompt(card, shortAnswer, occurrenceIdx);
+    }
     const normTarget = normalizeForExactCompare(shortAnswer);
     const canInstantAutoCheck = steps.length > 0 ? cleanPlainAnswer(steps[0].answer).length <= 28 : normTarget.length >= 1 && normTarget.length <= 28;
     return {
@@ -34705,7 +36742,7 @@ ${cropping && imageUrl && jsx`<${ImageCropperModal}
       deckId: card.deck_id,
       deckTitle: card.deck_title || "Baralho",
       title: card.title || "",
-      front: effectiveCard.front,
+      front: effectiveCard.front || fallbackFront,
       shortAnswer,
       quizAnswer: balancedQuiz.correctOption || shortAnswer,
       fullBack: effectiveCard.back || "",
@@ -34715,6 +36752,8 @@ ${cropping && imageUrl && jsx`<${ImageCropperModal}
       imageUrl: card.image_url || "",
       badgeMode,
       isNativeMentalSpeed: Boolean(card.is_mental_speed),
+      isConceptual: Boolean(activeVariant.isConceptualMutation),
+      conceptName: activeVariant.conceptName || getMentalConceptName(card),
       isMultiStep: steps.length >= 2,
       steps,
       options,
@@ -34756,10 +36795,18 @@ ${cropping && imageUrl && jsx`<${ImageCropperModal}
     }
     return { correct: false, note: "" };
   }
+  function isMentalSpeedCandidate2(card = {}) {
+    return isMentalSpeedCandidate(card);
+  }
+  function extractMentalConcepts(cards = []) {
+    return (cards || []).filter(isMentalSpeedCandidate2).map((card, index) => ({
+      ...card,
+      _mentalConceptId: String(card.uid ?? card.id ?? `concept-${index}`),
+      _mentalConceptName: getMentalConceptName(card)
+    }));
+  }
   function prepareMentalSpeedPool(cards = [], order = "random") {
-    const usable = (cards || []).filter(
-      (c) => c && !c.suspended && c.card_type !== "html_interactive" && (c.front || c.title)
-    );
+    const usable = extractMentalConcepts(cards);
     if (usable.length === 0) return [];
     const shuffle = (arr) => {
       const copy = [...arr];
@@ -34801,7 +36848,9 @@ ${cropping && imageUrl && jsx`<${ImageCropperModal}
     buildNumericMentalDistractors,
     checkInstantZetamacMatch,
     evaluateMentalSpeedAnswer,
-    extractShortMentalAnswer,
+    extractMentalConcepts,
+    isMentalSpeedCandidate: isMentalSpeedCandidate2,
+    extractShortMentalAnswer: extractShortMentalAnswer2,
     materializeMentalQuestion,
     prepareMentalSpeedPool
   });
@@ -34851,15 +36900,17 @@ ${cropping && imageUrl && jsx`<${ImageCropperModal}
     const [elapsedMs, setElapsedMs] = useState31(0);
     const [inputMode, setInputMode] = useState31("hybrid");
     const [instantAutoAdvance, setInstantAutoAdvance] = useState31(true);
-    const cursorRef = useRef12(0);
-    const occurrencesRef = useRef12({});
+    const cursorRef = useRef12(rawPool.length > 0 ? 1 : 0);
+    const occurrencesRef = useRef12(
+      rawPool.length > 0 ? { [rawPool[0].id]: 1 } : {}
+    );
     const retryQueueRef = useRef12([]);
     const reviewedCardIdsRef = useRef12(/* @__PURE__ */ new Set());
     const questionStartMsRef = useRef12(Date.now());
     const inputRef = useRef12(null);
     const [sequenceNum, setSequenceNum] = useState31(1);
     const [currentItem, setCurrentItem] = useState31(
-      () => rawPool.length > 0 ? materializeMentalQuestion(rawPool[0], 0, 1) : null
+      () => rawPool.length > 0 ? materializeMentalQuestion(rawPool[0], 0, 1, rawPool.slice(1, 13)) : null
     );
     const [activeStepIdx, setActiveStepIdx] = useState31(0);
     const [completedSteps, setCompletedSteps] = useState31([]);
@@ -34910,6 +36961,7 @@ ${cropping && imageUrl && jsx`<${ImageCropperModal}
           headers: { "Content-Type": "application/json" },
           body: JSON.stringify({
             cardId,
+            reviewId: `${sessionData.sessionId || "mental-speed"}:${cardId}`,
             rating: correct ? 3 : 1,
             correct,
             mode: "typing",
@@ -34918,7 +36970,7 @@ ${cropping && imageUrl && jsx`<${ImageCropperModal}
         }).catch(() => {
         });
       },
-      [sessionData.freeReview]
+      [sessionData.freeReview, sessionData.sessionId]
     );
     const pullNextQuestion = useCallback7(
       (nextSeq, activePool = pool) => {
@@ -34936,7 +36988,12 @@ ${cropping && imageUrl && jsx`<${ImageCropperModal}
         }
         const prevOcc = Number(occurrencesRef.current[chosenCard.id] || 0);
         occurrencesRef.current[chosenCard.id] = prevOcc + 1;
-        const nextQ = materializeMentalQuestion(chosenCard, prevOcc, nextSeq);
+        const nextQ = materializeMentalQuestion(
+          chosenCard,
+          prevOcc,
+          nextSeq,
+          activePool.filter((card) => card.id !== chosenCard.id).slice(0, 12)
+        );
         setSequenceNum(nextSeq);
         setCurrentItem(nextQ);
         setActiveStepIdx(0);
@@ -34974,7 +37031,9 @@ ${cropping && imageUrl && jsx`<${ImageCropperModal}
         setCompletedSteps([]);
         setTypedValue("");
         questionStartMsRef.current = Date.now();
-        setCurrentItem(freshPool[0] ? materializeMentalQuestion(freshPool[0], 0, 1) : null);
+        setCurrentItem(
+          freshPool[0] ? materializeMentalQuestion(freshPool[0], 0, 1, freshPool.slice(1, 13)) : null
+        );
       },
       [rawPool, timerDurationSec, targetCount]
     );
@@ -35117,9 +37176,9 @@ ${cropping && imageUrl && jsx`<${ImageCropperModal}
       return jsx`<div className="fixed inset-0 z-50 bg-slate-50 overflow-y-auto p-4 sm:p-6">
       <div className="ag-speed-shell py-8 space-y-4 animate-pop">
         <div className="rounded-2xl bg-white border border-slate-200 p-6 text-center space-y-3">
-          <h2 className="text-lg font-bold text-slate-900">Nenhum cartão disponível</h2>
+          <h2 className="text-lg font-bold text-slate-900">Nenhum conceito disponível</h2>
           <p className="text-xs sm:text-sm text-slate-600">
-            Selecione ao menos um baralho ou pasta com cartões ativos na aba Praticar.
+            Selecione ao menos um baralho ou pasta com cartões ativos na aba Praticar. O Speed Mental usa os conceitos de todos eles para gerar as questões.
           </p>
           <button
             type="button"
@@ -35153,7 +37212,7 @@ ${cropping && imageUrl && jsx`<${ImageCropperModal}
               </h1>
             </div>
             <p className="text-xs text-slate-500">
-              ${sessionData.deckTitle || "Todos os conteúdos selecionados"} · ${pool.length} ${pool.length === 1 ? "conceito-base" : "conceitos-base"}
+              ${sessionData.deckTitle || "Todos os conteúdos selecionados"} · ${pool.length} ${pool.length === 1 ? "conceito-base" : "conceitos-base"} · questões reformuladas
             </p>
           </div>
         </div>
@@ -35213,17 +37272,16 @@ ${cropping && imageUrl && jsx`<${ImageCropperModal}
             type="text"
             inputMode="numeric"
             pattern="[0-9]*"
-            maxLength=${4}
             placeholder="Qtd livre"
-            title="Digite qualquer quantidade exata de questões"
+            title="Digite qualquer quantidade positiva de questões, sem limite fixo"
             aria-label="Quantidade personalizada de questões"
             value=${customQtyDraft}
             onChange=${(e) => {
       const digits = String(e.target.value || "").replace(/\D+/g, "");
       setCustomQtyDraft(digits);
-      const n = parseInt(digits, 10);
-      if (Number.isFinite(n) && n >= 1) {
-        setTargetCount(Math.min(5e3, n));
+      const n = Number(digits);
+      if (Number.isSafeInteger(n) && n >= 1) {
+        setTargetCount(n);
         if (finished && solvedCount < n) setFinished(false);
       }
     }}

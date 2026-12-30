@@ -4,6 +4,24 @@ Plataforma multiplataforma de estudo ativo, repetição espaçada (**FSRS**) e p
 
 ---
 
+## ⬇️ Download Rápido — link direto no GitHub
+
+### Linux — download rápido
+
+[**Baixar Farolingo-Linux.deb**](https://github.com/IsaacMCampos/Farolingo/raw/36dad2570a0b21d5d1287514aaeda8455713b86c/Farolingo-Linux.deb)<br>
+[*Baixar versão portátil (.tar.gz)*](https://github.com/IsaacMCampos/Farolingo/raw/36dad2570a0b21d5d1287514aaeda8455713b86c/Farolingo-Linux-x86_64.tar.gz)
+
+| Plataforma | Botão de download |
+| :--- | :--- |
+| **Windows Desktop** | [**Baixar Farolingo-Desktop.exe**](https://github.com/IsaacMCampos/Farolingo/raw/36dad2570a0b21d5d1287514aaeda8455713b86c/Farolingo-Desktop.exe) |
+| **Linux (Debian / Ubuntu)** | [**Baixar Farolingo-Linux.deb**](https://github.com/IsaacMCampos/Farolingo/raw/36dad2570a0b21d5d1287514aaeda8455713b86c/Farolingo-Linux.deb) |
+| **Linux (Portátil x86_64)** | [**Baixar Farolingo-Linux-x86_64.tar.gz**](https://github.com/IsaacMCampos/Farolingo/raw/36dad2570a0b21d5d1287514aaeda8455713b86c/Farolingo-Linux-x86_64.tar.gz) |
+| **Android** | [**Baixar Farolingo-Android.apk**](https://github.com/IsaacMCampos/Farolingo/raw/36dad2570a0b21d5d1287514aaeda8455713b86c/Farolingo-Android.apk) — *artefato público anterior; recompilação pendente* |
+
+Todos os links baixam diretamente os artefatos versionados no commit com a correção. Os builds temporários de desenvolvimento não são publicados.
+
+---
+
 ## Plataformas incluídas neste repositório
 
 | Plataforma | Arquivo / Caminho | Como usar |
@@ -13,6 +31,37 @@ Plataforma multiplataforma de estudo ativo, repetição espaçada (**FSRS**) e p
 | **Linux (Debian / Ubuntu)** | `Farolingo-Linux.deb` | Instale com `sudo dpkg -i Farolingo-Linux.deb`. |
 | **Windows Desktop** | `Farolingo-Desktop.exe` | Executável nativo Win32 + WebView2 embutido (sem instalador externo). |
 | **Android** | `Farolingo-Android.apk` | APK assinado (v2/v3) com servidor local e backup nativo. |
+
+---
+
+## Atualização automática
+
+A inicialização verifica o canal em `updates/latest.json` na Web/PWA e usa as
+pontes nativas no Linux, Windows e Android. O pacote é baixado por HTTPS, tem
+tamanho e SHA-256 conferidos antes da instalação. Falhas de rede mantêm o app
+atual funcionando offline.
+
+O manifesto versionado começa **vazio**: esta implementação não publica uma
+release por conta própria. Para publicar uma nova versão, compile todos os alvos,
+atenha-se ao `versionCode` do Android e use uma keystore externa:
+
+```bash
+npm run build:fallback
+npm run build:exe
+npm run build:linux
+npm run build:apk
+FAROLINGO_UPDATE_BASE_URL="https://raw.githubusercontent.com/IsaacMCampos/Farolingo/main" \
+  npm run build:updates
+```
+
+Versionar os artefatos na branch `main` e publicar o `updates/latest.json`
+gerado. O canal raw evita os redirects de releases que podem ser bloqueados por
+CORS nos WebViews. A primeira versão que contém o updater precisa ser instalada uma vez;
+as versões seguintes são atualizadas sem reinstalação manual. Linux e Windows
+mantêm backup e restauram o executável anterior se o self-test falhar. No
+Android, o sistema pode pedir confirmação ou permissão de fontes desconhecidas.
+
+Detalhes e formato do manifesto estão em [`updates/README.md`](updates/README.md).
 
 ---
 
@@ -29,7 +78,7 @@ Plataforma multiplataforma de estudo ativo, repetição espaçada (**FSRS**) e p
 - `desktop/windows/` — Código C/Win32 + WebView2 e script `build-exe.mjs`.
 - `mobile/android/` — Código Java Android (`MainActivity`, `LocalAssetServer`) e script `build-apk.mjs`.
 - `scripts/` — Gerador do bundle `file://` e verificador de integridade.
-- `tests/run-tests.mjs` — Suíte automatizada completa (**77 testes** cobrindo FSRS, CSS, sincronização, segurança, renderização ReactDOM e binários).
+- `tests/run-tests.mjs` — Suíte automatizada completa (**92 testes** cobrindo FSRS, CSS, sincronização, segurança, renderização ReactDOM e binários).
 
 ---
 
@@ -39,7 +88,7 @@ Plataforma multiplataforma de estudo ativo, repetição espaçada (**FSRS**) e p
 # Instalar dependências de build (esbuild)
 npm install
 
-# Rodar todos os 77 testes automatizados
+# Rodar todos os 92 testes automatizados
 npm test
 
 # Recompilar o bundle file:// e verificar integridade

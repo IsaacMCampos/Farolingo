@@ -7,6 +7,7 @@ import {
   normalizeAccountEmail,
   saveStateAsync,
 } from '../api/storage.js';
+import { generateStableId } from '../core/identity.js';
 import { mergeAccountStatesBidirectional } from '../core/state-merge.js';
 import { authService } from './auth.js';
 import { recordDiagnostic } from './diagnostics.js';
@@ -14,7 +15,6 @@ import { firebaseConfig } from './firebase-config.js';
 import {
   createRealtimeSyncSession,
   getOrCreateRelayPairingSecret,
-  setRelayPairingSecret,
 } from './realtime-relay.js';
 
 /**
@@ -227,17 +227,18 @@ function currentCloudIdentity() {
   }
 }
 
+let memoryDeviceId = '';
+
 function deviceId() {
   try {
-    let id = localStorage.getItem('farolingo_device_id');
-    if (!id) {
-      id = `d${Date.now().toString(36)}${Math.random().toString(36).slice(2, 8)}`;
-      localStorage.setItem('farolingo_device_id', id);
-    }
-    return id;
-  } catch {
-    return 'device-unknown';
-  }
+    const stored = localStorage.getItem('farolingo_device_id');
+    if (stored) return stored;
+  } catch {}
+  if (!memoryDeviceId) memoryDeviceId = generateStableId('device');
+  try {
+    localStorage.setItem('farolingo_device_id', memoryDeviceId);
+  } catch {}
+  return memoryDeviceId;
 }
 
 const metaKey = (storageId) => `farolingo_cloud_v1:${storageId}`;
@@ -281,23 +282,38 @@ function base64ToBytes(b64) {
 }
 
 const VAULT_PASSPHRASE_KEY = 'farolingo_vault_passphrase_v1';
+let cloudVaultPassphrase = '';
+
+// Migra instalações antigas sem manter a senha em storage persistente. A senha
+// precisa ser digitada novamente nesta sessão; backups legados continuam legíveis.
+try {
+  localStorage.removeItem(VAULT_PASSPHRASE_KEY);
+} catch {}
 
 export function getCloudVaultPassphrase() {
-  try {
-    return String(localStorage.getItem(VAULT_PASSPHRASE_KEY) || '');
-  } catch {
-    return '';
-  }
+  return cloudVaultPassphrase;
 }
 
 export function setCloudVaultPassphrase(passphrase = '') {
   const clean = String(passphrase || '').trim();
+  cloudVaultPassphrase = clean;
   try {
-    if (clean) localStorage.setItem(VAULT_PASSPHRASE_KEY, clean);
-    else localStorage.removeItem(VAULT_PASSPHRASE_KEY);
+    localStorage.removeItem(VAULT_PASSPHRASE_KEY);
   } catch {}
   emit({ e2eeVaultEnabled: Boolean(clean) });
   return Boolean(clean);
+}
+
+function requireCloudVaultPassphrase() {
+  const passphrase = getCloudVaultPassphrase();
+  if (!passphrase) {
+    const err = new Error(
+      'A senha-mestra E2EE é obrigatória para novos backups na nuvem. Informe-a em Ajustes → Nuvem & Privacidade.',
+    );
+    err.code = 'E2EE_VAULT_PASSPHRASE_REQUIRED';
+    throw err;
+  }
+  return passphrase;
 }
 
 async function deriveVaultAesKey(passphrase, saltBytes) {
@@ -333,6 +349,9 @@ function bytesFromHex(hex) {
 }
 
 async function encodePayload(text) {
+  // Não há fallback plaintext para novos envios: até mesmo gzip seria legível
+  // por Anyone com acesso autenticado ao Firestore.
+  const vaultPass = requireCloudVaultPassphrase();
   let rawBytes;
   let compressed = false;
   if (canGzip) {
@@ -343,23 +362,20 @@ async function encodePayload(text) {
     rawBytes = new TextEncoder().encode(text);
   }
 
-  const vaultPass = getCloudVaultPassphrase();
-  if (vaultPass && typeof crypto !== 'undefined' && crypto.subtle) {
-    const salt = crypto.getRandomValues(new Uint8Array(16));
-    const iv = crypto.getRandomValues(new Uint8Array(12));
-    const aesKey = await deriveVaultAesKey(vaultPass, salt);
-    const cipherBuf = await crypto.subtle.encrypt({ name: 'AES-GCM', iv }, aesKey, rawBytes);
-    const combined = new Uint8Array(12 + cipherBuf.byteLength);
-    combined.set(iv, 0);
-    combined.set(new Uint8Array(cipherBuf), 12);
-    return {
-      encoding: `aes256gcm-${compressed ? 'gzip' : 'utf8'}-v1:${hexFromBytes(salt)}`,
-      data: bytesToBase64(combined),
-    };
+  if (typeof crypto === 'undefined' || !crypto.subtle) {
+    throw new Error('Este navegador não oferece Web Crypto para criptografar o backup E2EE.');
   }
-
-  if (!compressed) return { encoding: 'json', data: text };
-  return { encoding: 'gzip-base64', data: bytesToBase64(rawBytes) };
+  const salt = crypto.getRandomValues(new Uint8Array(16));
+  const iv = crypto.getRandomValues(new Uint8Array(12));
+  const aesKey = await deriveVaultAesKey(vaultPass, salt);
+  const cipherBuf = await crypto.subtle.encrypt({ name: 'AES-GCM', iv }, aesKey, rawBytes);
+  const combined = new Uint8Array(12 + cipherBuf.byteLength);
+  combined.set(iv, 0);
+  combined.set(new Uint8Array(cipherBuf), 12);
+  return {
+    encoding: `aes256gcm-${compressed ? 'gzip' : 'utf8'}-v1:${hexFromBytes(salt)}`,
+    data: bytesToBase64(combined),
+  };
 }
 
 async function decodePayload(data, encoding) {
@@ -695,7 +711,9 @@ function ensureRealtimeRelayForCurrentUser() {
     return;
   }
 
-  const nextKey = `${u.uid}::${normalizeAccountEmail(u.email || '')}`;
+  const pairingSecret = getOrCreateRelayPairingSecret(u.uid);
+  const currentDeviceId = deviceId();
+  const nextKey = `${u.uid}::${normalizeAccountEmail(u.email || '')}::${pairingSecret}::${currentDeviceId}`;
   if (realtimeSession && realtimeSessionKey === nextKey) {
     return;
   }
@@ -709,7 +727,7 @@ function ensureRealtimeRelayForCurrentUser() {
   realtimeSession = createRealtimeSyncSession({
     uid: u.uid,
     email: u.email || '',
-    deviceId: deviceId(),
+    deviceId: currentDeviceId,
     getLocalState: () => loadStateAsync(),
     onConnectionChange: (isConn) => {
       if (isConn) {
@@ -792,6 +810,7 @@ function ensureRealtimeRelayForCurrentUser() {
         }
       } catch (err) {
         console.warn('Farolingo: falha ao aplicar atualização em tempo real', err);
+        throw err;
       }
     },
     onRemoteMaterialBinary: async (materialUid, fullBase64) => {
@@ -808,6 +827,19 @@ function ensureRealtimeRelayForCurrentUser() {
       } catch {}
     },
   });
+}
+
+/** Encerra o canal antigo e deriva uma nova sessão com a chave atual. */
+export function restartRealtimeRelayForCurrentUser() {
+  if (realtimeSession) realtimeSession.destroy();
+  realtimeSession = null;
+  realtimeSessionKey = '';
+  clearTimeout(realtimePushTimer);
+  clearTimeout(initialConnectPushTimer);
+  realtimePushTimer = null;
+  initialConnectPushTimer = null;
+  pendingRealtimePush = true;
+  ensureRealtimeRelayForCurrentUser();
 }
 
 // ---------- enviar ----------

@@ -10,6 +10,7 @@
  */
 
 import { registerOnAG } from '../env.js';
+import { SANDBOX_CSP_META } from '../utils/html-sanitizer.js';
 
 /**
  * Normaliza caminhos de pastas aceitando tanto `::` (padrão Anki/Farolingo)
@@ -153,6 +154,7 @@ ${sandboxStorageShim}
 <html lang="pt-BR">
 <head>
   <meta charset="UTF-8">
+  ${SANDBOX_CSP_META}
   ${viewportMeta}
   <style>
     body {
@@ -173,6 +175,13 @@ ${src}
   }
 
   let output = src;
+  // A política precisa aparecer antes de qualquer script/recurso do documento
+  // original; políticas posteriores apenas restringem ainda mais.
+  if (/<head[\s>]/i.test(output)) {
+    output = output.replace(/<head([^>]*)>/i, `<head$1>\n${SANDBOX_CSP_META}`);
+  } else {
+    output = output.replace(/<html([^>]*)>/i, `<html$1><head>${SANDBOX_CSP_META}</head>`);
+  }
   if (!/<meta[^>]+name=["']viewport["']/i.test(output)) {
     if (/<head[\s>]/i.test(output)) {
       output = output.replace(/<head([^>]*)>/i, `<head$1>\n${viewportMeta}`);

@@ -5,6 +5,7 @@ import {
   FIREBASE_FIRESTORE_CONSOLE_URL,
   FIRESTORE_RULES_TEXT,
   getCloudVaultPassphrase,
+  restartRealtimeRelayForCurrentUser,
   setCloudVaultPassphrase,
   subscribeCloudSyncStatus,
   syncCloudNowManual,
@@ -92,7 +93,7 @@ function SyncAndMobileModal({ onClose, onSynced }) {
       await syncCloudNowManual();
       await onSynced?.();
       setShowSetupSteps(false);
-      setStatusMsg('Sincronização em tempo real ativa! PC e celular agora sincronizam automaticamente.');
+      setStatusMsg('Backup na nuvem atualizado. O relay instantâneo exige a mesma chave de pareamento nos aparelhos.');
     } catch (err) {
       if (err?.needsSetup) {
         setShowSetupSteps(true);
@@ -121,7 +122,7 @@ function SyncAndMobileModal({ onClose, onSynced }) {
     setBusy(true);
     setErrorMsg('');
     try {
-      const res = await fetch('/api/sync/export');
+      const res = await fetch('/api/backup/export');
       const snapshot = await res.json();
       const jsonStr = JSON.stringify(snapshot, null, 2);
       const day = new Date().toISOString().slice(0, 10);
@@ -148,7 +149,9 @@ function SyncAndMobileModal({ onClose, onSynced }) {
     try {
       const raw = await file.text();
       const snapshot = JSON.parse(raw);
-      const res = await fetch('/api/sync/import', {
+      const importEndpoint =
+        snapshot?.format === 'farolingo-backup-v1' ? '/api/backup/import' : '/api/sync/import';
+      const res = await fetch(importEndpoint, {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({ mode, snapshot }),
@@ -530,17 +533,17 @@ function SyncAndMobileModal({ onClose, onSynced }) {
 
             <div className="rounded-xl bg-slate-50 border border-slate-200 p-4 space-y-2.5">
               <div className="font-bold text-slate-900">
-                Senha-Mestra E2EE Opcional (Cofre na Nuvem)
+                Senha-Mestra E2EE (obrigatória para novos backups)
               </div>
               <p className="text-slate-600">
-                Quando preenchida, todo backup enviado ao Firestore é criptografado ponta a ponta (AES-256-GCM) antes de sair deste dispositivo.
+                A senha-mestra é obrigatória para novos backups na nuvem e é criptografada com AES-256-GCM. Ela fica somente em memória nesta sessão, nunca no armazenamento local.
               </p>
               <div className="flex flex-wrap gap-2">
                 <input
                   type="password"
                   value=${vaultPassInput}
                   onChange=${(e) => setVaultPassInput(e.target.value)}
-                  placeholder="Deixe vazio para padrão ou digite uma senha-mestra"
+                  placeholder="Digite uma senha-mestra para ativar o cofre E2EE"
                   aria-label="Senha-Mestra E2EE do cofre na nuvem"
                   className="flex-1 min-w-48 px-3 py-2 rounded-lg bg-white border border-slate-300 text-slate-900 text-xs" />
                 <button
@@ -549,8 +552,8 @@ function SyncAndMobileModal({ onClose, onSynced }) {
                     const enabled = setCloudVaultPassphrase(vaultPassInput);
                     setStatusMsg(
                       enabled
-                        ? 'Senha-Mestra E2EE ativada para os próximos envios à nuvem!'
-                        : 'Senha-Mestra E2EE desativada (modo compactado padrão).',
+                        ? 'Senha-Mestra E2EE ativada somente nesta sessão para os próximos envios à nuvem.'
+                        : 'Senha removida da sessão. Novos envios à nuvem ficam bloqueados até você informar a senha-mestra.',
                     );
                   }}
                   className="px-3.5 py-2 rounded-lg bg-indigo-600 hover:bg-indigo-700 text-white font-semibold cursor-pointer">
@@ -566,23 +569,26 @@ function SyncAndMobileModal({ onClose, onSynced }) {
                   Chave Privada de Pareamento Instantâneo (256 bits)
                 </div>
                 <p className="text-slate-600">
-                  Sincronizada automaticamente via cofre autenticado. Você também pode copiá-la ou rotacioná-la para revogar sessões antigas.
+                  A chave fica somente em memória nesta sessão e não é sincronizada automaticamente. Copie-a e forneça-a manualmente aos outros aparelhos por um canal seguro. A rotação encerra o canal atual e invalida o pareamento anterior.
                 </p>
                 <div className="flex flex-wrap gap-2">
                   <input
-                    type="text"
+                    type="password"
                     value=${relaySecretInput}
                     onChange=${(e) => setRelaySecretInput(e.target.value)}
+                    autoComplete="off"
+                    spellCheck=${false}
                     aria-label="Chave de pareamento E2EE"
                     className="flex-1 min-w-44 px-2.5 py-1.5 rounded-lg bg-white border border-slate-300 font-mono text-[11px] text-slate-800" />
                   <button
                     type="button"
                     onClick=${async () => {
                       if (setRelayPairingSecret(activeUser.uid, relaySecretInput)) {
+                        restartRealtimeRelayForCurrentUser();
                         await copyTextCrossPlatform(relaySecretInput);
-                        setStatusMsg('Chave de pareamento salva e copiada!');
+                        setStatusMsg('Chave aplicada somente nesta sessão e copiada. Forneça a mesma chave aos outros aparelhos.');
                       } else {
-                        setErrorMsg('A chave deve ter ao menos 32 caracteres.');
+                        setErrorMsg('A chave deve conter exatamente 64 caracteres hexadecimais (256 bits).');
                       }
                     }}
                     className="px-3 py-1.5 rounded-lg border border-slate-300 bg-white hover:bg-slate-100 font-semibold cursor-pointer">
@@ -593,7 +599,8 @@ function SyncAndMobileModal({ onClose, onSynced }) {
                     onClick=${() => {
                       const next = rotateRelayPairingSecret(activeUser.uid);
                       setRelaySecretInput(next);
-                      setStatusMsg('Nova chave de 256 bits gerada! Sincronize para atualizar seus outros aparelhos.');
+                      restartRealtimeRelayForCurrentUser();
+                      setStatusMsg('Nova chave gerada em memória e canal atual reiniciado. Compartilhe a nova chave manualmente; o pareamento anterior foi invalidado.');
                     }}
                     className="px-3 py-1.5 rounded-lg border border-amber-300 bg-amber-50 hover:bg-amber-100 text-amber-900 font-semibold cursor-pointer">
                     Rotacionar

@@ -4,26 +4,45 @@ import {
   expandMultiClozeSiblings,
 } from '../../core/anki-power-features.js';
 import { generateStructuredCardsFromInput } from '../../core/autogenerator.js';
+import { generateUniqueStableId } from '../../core/identity.js';
 import { parseHierarchicalDecksJson } from '../../core/json-deck-importer.js';
 import { cleanNotionMarkdown, truncatePreservingMath } from '../../core/math-text.js';
+import { findDecksByExactPath, normDeckPath } from '../helpers.js';
 import { addRoute } from '../router.js';
 import { jsonResponse, saveStateAsync } from '../storage.js';
-import { commitParsedHierarchicalDecks } from './17-json-decks.js';
+import {
+  assertUniqueImportedCardUids,
+  cardDataWithoutImportReferences,
+  commitParsedHierarchicalDecks,
+} from './17-json-decks.js';
 
 addRoute(
   ({ pathname, method }) => pathname === '/api/autogenerate' && method === 'POST',
   async ({ body, nowMs, state }) => {
     const rawTrimmed = String(body.rawText || '').trim();
+    const requestedDeckRef = body.deckId;
+    const hasRequestedDeckRef =
+      requestedDeckRef !== undefined && requestedDeckRef !== null && requestedDeckRef !== '' && requestedDeckRef !== '__new__';
+    if (
+      hasRequestedDeckRef &&
+      (!Number.isSafeInteger(Number(requestedDeckRef)) || Number(requestedDeckRef) <= 0)
+    ) {
+      return jsonResponse({ error: 'Baralho de destino inválido.' }, 400);
+    }
     const looksLikeJsonInput =
       rawTrimmed.startsWith('{') || rawTrimmed.startsWith('[') || /```(?:json)?/i.test(rawTrimmed);
     const hierarchyPack = looksLikeJsonInput
       ? parseHierarchicalDecksJson(rawTrimmed, {
           rootPrefix: body.rootPrefix || '',
           fallbackDeckTitle: (body.title || '').trim() || 'Novo Estudo Automático',
+          validateReferences: true,
         })
       : { ok: false };
 
     const aiPack = tryParseAiGeneratedPack(body.rawText);
+    if (looksLikeJsonInput && !hierarchyPack.ok) {
+      return jsonResponse({ error: hierarchyPack.error || 'JSON de baralhos inválido.' }, 400);
+    }
 
     // Se o JSON contém múltiplos baralhos/subpastas (ou árvore de pastas que o parser simples não lê),
     // preserva 100% da hierarquia de pastas e subpastas!
@@ -93,6 +112,7 @@ addRoute(
     if (generated.length === 0) {
       return jsonResponse({ error: 'Cole o JSON da IA ou pelo menos 2 frases/definições.' }, 400);
     }
+    assertUniqueImportedCardUids({ decks: [{ cards: generated }] }, nowMs);
     if (body.previewOnly) {
       return jsonResponse({
         ok: true,
@@ -103,11 +123,35 @@ addRoute(
       });
     }
 
-    let deckId = body.deckId ? Number(body.deckId) : null;
+    const expandedGenerated = generated.flatMap((c) =>
+      expandMultiClozeSiblings(c, nowMs, state.cards),
+    );
+    const existingCardByUid = new Map();
+    for (const card of state.cards || []) {
+      if (!card?.uid) continue;
+      const uid = String(card.uid);
+      existingCardByUid.set(uid, existingCardByUid.has(uid) ? null : card);
+    }
+    for (const card of expandedGenerated) {
+      const uid = String(card.uid || card.cardUid || card.card_uid || '').trim();
+      if (uid && existingCardByUid.get(uid) === null) {
+        const error = new Error(`UID de cartão ambíguo no estado: ${uid}.`);
+        error.code = 'STATE_INTEGRITY_ERROR';
+        throw error;
+      }
+    }
+
+    const hasDeckRef = body.deckId !== undefined && body.deckId !== null && body.deckId !== '' && body.deckId !== '__new__';
+    let deckId = hasDeckRef ? Number(body.deckId) : null;
+    if (hasDeckRef && (!Number.isSafeInteger(deckId) || deckId <= 0)) {
+      return jsonResponse({ error: 'Baralho de destino inválido.' }, 400);
+    }
     if (!deckId) {
-      const existingSameTitle = (state.decks || []).find(
-        (d) => String(d.title || '').trim().toLowerCase() === finalTitle.trim().toLowerCase(),
-      );
+      const exactMatches = findDecksByExactPath(state.decks, finalTitle);
+      if (exactMatches.length > 1) {
+        return jsonResponse({ error: 'Caminho de baralho ambíguo; informe deckId.' }, 409);
+      }
+      const existingSameTitle = exactMatches[0] || null;
       if (existingSameTitle) {
         deckId = existingSameTitle.id;
         existingSameTitle.updated_at_ms = nowMs;
@@ -115,8 +159,8 @@ addRoute(
         deckId = state.nextDeckId++;
         state.decks.push({
           id: deckId,
-          uid: `deck-${nowMs}-${deckId}`,
-          slug: `auto-${nowMs}`,
+          uid: generateUniqueStableId('deck', state.decks, 'uid'),
+          slug: generateUniqueStableId('deck', state.decks, 'slug'),
           title: finalTitle,
           description: aiPack?.deckMeta?.description || 'Gerado automaticamente no Farolingo',
           category: aiPack?.deckMeta?.category || 'Personalizado',
@@ -129,6 +173,9 @@ addRoute(
         });
       }
     }
+    if (!state.decks.some((d) => d.id === deckId)) {
+      return jsonResponse({ error: 'Baralho de destino não encontrado.' }, 404);
+    }
     const existingDeckCardsByFront = new Map();
     for (const ec of state.cards || []) {
       if (ec.deck_id === deckId && !ec.is_reversed_sibling) {
@@ -139,12 +186,14 @@ addRoute(
       }
     }
 
-    const expandedGenerated = generated.flatMap((c) => expandMultiClozeSiblings(c, nowMs));
     let updatedExistingCount = 0;
     let newlyInsertedCount = 0;
     for (const c of expandedGenerated) {
       const fk = `${String(c.front || '').trim().replace(/\s+/g, ' ').toLowerCase()}|||${Number(c.card_ord || 0)}`;
-      const existingSameFront = existingDeckCardsByFront.get(fk);
+      const importedCardUid = String(c.uid || c.cardUid || c.card_uid || '').trim();
+      const existingSameFront = importedCardUid
+        ? existingCardByUid.get(importedCardUid) || null
+        : existingDeckCardsByFront.get(fk);
       if (existingSameFront) {
         existingSameFront.title = c.title || existingSameFront.title;
         existingSameFront.front = c.front || existingSameFront.front;
@@ -174,6 +223,12 @@ addRoute(
             new Set([...(existingSameFront.tags || []), ...c.tags]),
           );
         }
+        if (importedCardUid) {
+          existingSameFront.deck_id = deckId;
+          for (const key of ['deckId', 'deck_uid', 'deckUid', 'cardUid', 'card_uid']) {
+            delete existingSameFront[key];
+          }
+        }
         existingSameFront.updated_at_ms = nowMs;
         updatedExistingCount++;
         continue;
@@ -181,9 +236,12 @@ addRoute(
 
       const cardId = state.nextCardId++;
       const inserted = {
-        ...c,
+        ...cardDataWithoutImportReferences(c),
         id: cardId,
-        uid: `card-${nowMs}-${cardId}`,
+        uid:
+          importedCardUid && !existingCardByUid.has(importedCardUid)
+            ? importedCardUid
+            : generateUniqueStableId('card', state.cards, 'uid'),
         deck_id: deckId,
         suspended: false,
         taught: c.card_type === 'html_interactive',
@@ -201,6 +259,9 @@ addRoute(
         fsrs_updated_at_ms: nowMs,
       };
       state.cards.push(inserted);
+      if (importedCardUid && !existingCardByUid.has(importedCardUid)) {
+        existingCardByUid.set(importedCardUid, inserted);
+      }
       newlyInsertedCount++;
 
       if (body.includeReverse || c.reverse === true || c.note_type === 'basic_reversed') {
@@ -214,7 +275,7 @@ addRoute(
           state.cards.push({
             ...rev,
             id: revId,
-            uid: `card-${nowMs}-${revId}`,
+            uid: generateUniqueStableId('card', state.cards, 'uid'),
             created_at_ms: nowMs,
             updated_at_ms: nowMs,
             fsrs_updated_at_ms: nowMs,
@@ -238,14 +299,20 @@ addRoute(
 addRoute(
   ({ pathname, method }) => pathname === '/api/html-cards' && method === 'POST',
   async ({ body, nowMs, state }) => {
-    const rawDeckId = body.deckId && body.deckId !== '__new__' ? Number(body.deckId) : null;
-    let deckId = Number.isFinite(rawDeckId) && rawDeckId > 0 ? rawDeckId : null;
-    const requestedNewTitle = String(body.newDeckTitle || '').trim();
+    const hasDeckRef = body.deckId !== undefined && body.deckId !== null && body.deckId !== '' && body.deckId !== '__new__';
+    const rawDeckId = hasDeckRef ? Number(body.deckId) : null;
+    let deckId = Number.isSafeInteger(rawDeckId) && rawDeckId > 0 ? rawDeckId : null;
+    if (hasDeckRef && !deckId) {
+      return jsonResponse({ error: 'Baralho de destino inválido.' }, 400);
+    }
+    const requestedNewTitle = normDeckPath(body.newDeckTitle || '');
 
     if (!deckId && requestedNewTitle) {
-      const existingSameTitle = (state.decks || []).find(
-        (d) => String(d.title || '').trim().toLowerCase() === requestedNewTitle.toLowerCase(),
-      );
+      const exactMatches = findDecksByExactPath(state.decks, requestedNewTitle);
+      if (exactMatches.length > 1) {
+        return jsonResponse({ error: 'Caminho de baralho ambíguo; informe deckId.' }, 409);
+      }
+      const existingSameTitle = exactMatches[0] || null;
       if (existingSameTitle) {
         deckId = existingSameTitle.id;
         existingSameTitle.updated_at_ms = nowMs;
@@ -253,8 +320,8 @@ addRoute(
         deckId = state.nextDeckId++;
         state.decks.push({
           id: deckId,
-          uid: `deck-${nowMs}-${deckId}`,
-          slug: `html-${nowMs}`,
+          uid: generateUniqueStableId('deck', state.decks, 'uid'),
+          slug: generateUniqueStableId('deck', state.decks, 'slug'),
           title: requestedNewTitle,
           description: 'Arquivos HTML/CSS interativos personalizados',
           category: requestedNewTitle.includes('::')
@@ -274,8 +341,8 @@ addRoute(
         deckId = state.nextDeckId++;
         state.decks.push({
           id: deckId,
-          uid: `deck-${nowMs}-${deckId}`,
-          slug: `html-${nowMs}`,
+          uid: generateUniqueStableId('deck', state.decks, 'uid'),
+          slug: generateUniqueStableId('deck', state.decks, 'slug'),
           title: 'Módulos HTML/CSS',
           description: 'Arquivos interativos',
           category: 'HTML Interativo',
@@ -288,10 +355,13 @@ addRoute(
         });
       }
     }
+    if (!state.decks.some((d) => d.id === deckId)) {
+      return jsonResponse({ error: 'Baralho de destino não encontrado.' }, 404);
+    }
     const cardId = state.nextCardId++;
     const insertedCard = {
       id: cardId,
-      uid: `card-${nowMs}-${cardId}`,
+      uid: generateUniqueStableId('card', state.cards, 'uid'),
       deck_id: deckId,
       card_type: 'html_interactive',
       title: body.title || 'Módulo HTML/CSS',

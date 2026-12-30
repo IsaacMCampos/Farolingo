@@ -35,6 +35,18 @@ const MAX_ZIP_ENTRIES = 12_000;
 const MAX_SQLITE_BYTES = 128 * 1024 * 1024;
 const MAX_SINGLE_MEDIA_BYTES = 15 * 1024 * 1024;
 const MAX_TOTAL_MEDIA_BYTES = 160 * 1024 * 1024;
+const MAX_MEDIA_MANIFEST_BYTES = 16 * 1024 * 1024;
+const MAX_APKG_CARD_ROWS = 15_000;
+
+function getDeclaredZipEntrySize(entry) {
+  const size = Number(entry?._data?.uncompressedSize);
+  return Number.isSafeInteger(size) && size >= 0 ? size : null;
+}
+
+function getDeclaredZipEntryCompressedSize(entry) {
+  const size = Number(entry?._data?.compressedSize);
+  return Number.isSafeInteger(size) && size >= 0 ? size : null;
+}
 
 async function importApkgInBrowser(arrayBuffer, fallbackTitle = 'Baralho Importado (.apkg)') {
   if (!arrayBuffer || arrayBuffer.byteLength > MAX_APKG_FILE_BYTES) {
@@ -59,6 +71,16 @@ async function importApkgInBrowser(arrayBuffer, fallbackTitle = 'Baralho Importa
     throw new Error('Arquivo .apkg inválido: banco interno não encontrado.');
   }
 
+  const declaredChosenSize = getDeclaredZipEntrySize(chosen);
+  const declaredChosenCompressedSize = getDeclaredZipEntryCompressedSize(chosen);
+  if (
+    declaredChosenSize === null ||
+    declaredChosenSize > MAX_SQLITE_BYTES ||
+    (declaredChosenCompressedSize !== null && declaredChosenCompressedSize > MAX_SQLITE_BYTES)
+  ) {
+    // Sem metadados confiáveis não extraímos um banco potencialmente perigoso.
+    throw new Error('Banco interno do .apkg excede o limite de segurança ou não tem tamanho declarado.');
+  }
   const rawChosenBytes = await chosen.async('uint8array');
   if (rawChosenBytes.byteLength > MAX_SQLITE_BYTES) {
     throw new Error('Banco interno do .apkg excede o limite de segurança de 128 MB.');
@@ -76,56 +98,84 @@ async function importApkgInBrowser(arrayBuffer, fallbackTitle = 'Baralho Importa
   const mediaEntry = zip.file('media');
   if (mediaEntry) {
     try {
-      const rawManifest = maybeDecompress(await mediaEntry.async('uint8array'));
-      if (rawManifest.byteLength <= 16 * 1024 * 1024) {
-        const text = new TextDecoder().decode(rawManifest).trim();
-        let manifest = {};
-        if (text.startsWith('{')) {
-          manifest = JSON.parse(text);
-        } else {
-          const top = parseProtobufFields(rawManifest);
-          (top[1] || []).forEach((entryBuf, idx) => {
-            const sub = parseProtobufFields(entryBuf);
-            if (sub[1]?.[0]) {
-              manifest[String(idx)] = new TextDecoder().decode(sub[1][0]);
-            }
-          });
-        }
-
-        for (const [k, filename] of Object.entries(manifest)) {
-          const mf = zip.file(String(k));
-          if (!mf || !filename) continue;
-          const compressedChunk = await mf.async('uint8array');
-          if (compressedChunk.byteLength > MAX_SINGLE_MEDIA_BYTES) {
-            skippedLargeMediaCount++;
-            continue;
-          }
-          const bytes = maybeDecompress(compressedChunk);
-          if (
-            bytes.byteLength > MAX_SINGLE_MEDIA_BYTES ||
-            totalUnpackedMediaBytes + bytes.byteLength > MAX_TOTAL_MEDIA_BYTES
-          ) {
-            skippedLargeMediaCount++;
-            continue;
-          }
-          totalUnpackedMediaBytes += bytes.byteLength;
-          const mime = guessAudioOrImageMime(filename);
-          if (mime === 'image/svg+xml') {
-            const rawSvg = new TextDecoder('utf-8', { fatal: false }).decode(bytes);
-            const cleanSvg = sanitizeSvgMarkup(rawSvg);
-            const cleanBytes = new TextEncoder().encode(cleanSvg);
-            mediaUrlMap[filename] = `data:image/svg+xml;base64,${uint8ToBase64(cleanBytes)}`;
+      const declaredManifestSize = getDeclaredZipEntrySize(mediaEntry);
+      const declaredManifestCompressedSize = getDeclaredZipEntryCompressedSize(mediaEntry);
+      if (
+        declaredManifestSize === null ||
+        declaredManifestSize > MAX_MEDIA_MANIFEST_BYTES ||
+        (declaredManifestCompressedSize !== null &&
+          declaredManifestCompressedSize > MAX_MEDIA_MANIFEST_BYTES)
+      ) {
+        skippedLargeMediaCount += 1;
+      } else {
+        const rawManifest = maybeDecompress(await mediaEntry.async('uint8array'));
+        if (rawManifest.byteLength <= MAX_MEDIA_MANIFEST_BYTES) {
+          const text = new TextDecoder().decode(rawManifest).trim();
+          let manifest = {};
+          if (text.startsWith('{')) {
+            manifest = JSON.parse(text);
           } else {
-            const rawDataUri = `data:${mime};base64,${uint8ToBase64(bytes)}`;
-            if (mime.startsWith('image/')) {
-              mediaUrlMap[filename] = await compressDataUriToWebp(rawDataUri, 1100, 0.82);
-            } else if (mime.startsWith('audio/')) {
-              mediaUrlMap[filename] = rawDataUri;
+            const top = parseProtobufFields(rawManifest);
+            (top[1] || []).forEach((entryBuf, idx) => {
+              const sub = parseProtobufFields(entryBuf);
+              if (sub[1]?.[0]) {
+                manifest[String(idx)] = new TextDecoder().decode(sub[1][0]);
+              }
+            });
+          }
+
+          for (const [k, filename] of Object.entries(manifest)) {
+            const mf = zip.file(String(k));
+            if (!mf || !filename) continue;
+            const declaredMediaSize = getDeclaredZipEntrySize(mf);
+            const declaredMediaCompressedSize = getDeclaredZipEntryCompressedSize(mf);
+            if (
+              declaredMediaSize === null ||
+              declaredMediaSize > MAX_SINGLE_MEDIA_BYTES ||
+              totalUnpackedMediaBytes + declaredMediaSize > MAX_TOTAL_MEDIA_BYTES ||
+              (declaredMediaCompressedSize !== null &&
+                declaredMediaCompressedSize > MAX_SINGLE_MEDIA_BYTES)
+            ) {
+              skippedLargeMediaCount++;
+              continue;
+            }
+            const compressedChunk = await mf.async('uint8array');
+            if (compressedChunk.byteLength > MAX_SINGLE_MEDIA_BYTES) {
+              skippedLargeMediaCount++;
+              continue;
+            }
+            const bytes = maybeDecompress(compressedChunk);
+            if (
+              bytes.byteLength > MAX_SINGLE_MEDIA_BYTES ||
+              totalUnpackedMediaBytes + bytes.byteLength > MAX_TOTAL_MEDIA_BYTES
+            ) {
+              skippedLargeMediaCount++;
+              continue;
+            }
+            totalUnpackedMediaBytes += bytes.byteLength;
+            const mime = guessAudioOrImageMime(filename);
+            if (mime === 'image/svg+xml') {
+              const rawSvg = new TextDecoder('utf-8', { fatal: false }).decode(bytes);
+              const cleanSvg = sanitizeSvgMarkup(rawSvg);
+              const cleanBytes = new TextEncoder().encode(cleanSvg);
+              mediaUrlMap[filename] = `data:image/svg+xml;base64,${uint8ToBase64(cleanBytes)}`;
+            } else {
+              const rawDataUri = `data:${mime};base64,${uint8ToBase64(bytes)}`;
+              if (mime.startsWith('image/')) {
+                mediaUrlMap[filename] = await compressDataUriToWebp(rawDataUri, 1100, 0.82);
+              } else if (mime.startsWith('audio/')) {
+                mediaUrlMap[filename] = rawDataUri;
+              }
             }
           }
+        } else {
+          skippedLargeMediaCount += 1;
         }
       }
-    } catch {}
+    } catch (err) {
+      skippedLargeMediaCount += 1;
+      console.warn('Farolingo: mídia APKG ignorada após falha de leitura/validação.', err);
+    }
   }
 
   try {
@@ -163,11 +213,25 @@ async function importApkgInBrowser(arrayBuffer, fallbackTitle = 'Baralho Importa
     );
     const deckTitle = String(deckNames[0]?.name || fallbackTitle).replace(/\s*::\s*/g, '::');
 
+    const rowCount = Number(
+      queryObjects(
+        db,
+        'SELECT COUNT(*) AS total FROM cards c JOIN notes n ON c.nid = n.id',
+      )[0]?.total || 0,
+    );
+    if (!Number.isSafeInteger(rowCount) || rowCount < 0) {
+      throw new Error('Não foi possível validar a quantidade de cartões do .apkg.');
+    }
+    if (rowCount > MAX_APKG_CARD_ROWS) {
+      throw new Error(
+        `Pacote .apkg contém ${rowCount} cartões; o limite seguro é ${MAX_APKG_CARD_ROWS}. Nenhuma importação parcial foi aplicada.`,
+      );
+    }
     const rows = queryObjects(
       db,
       `SELECT c.id as cid, c.nid, c.did, c.ord, c.type, c.queue, c.due, c.flags, c.ivl, c.factor, c.reps, c.lapses, c.data as cdata,
             n.mid, n.flds, n.tags
-     FROM cards c JOIN notes n ON c.nid = n.id LIMIT 15000`,
+     FROM cards c JOIN notes n ON c.nid = n.id`,
     );
 
     const parsed = rows.map((r) => {
@@ -491,12 +555,12 @@ async function importApkgInBrowser(arrayBuffer, fallbackTitle = 'Baralho Importa
       description: `Importado do Anki com ${cards.length} cartões.`,
       cards,
       stats: {
-        totalRowsInDb: rows.length,
+        totalRowsInDb: rowCount,
         importedCardsCount: cards.length,
-        skippedEmptyRows: Math.max(0, rows.length - cards.length),
+        skippedEmptyRows: Math.max(0, rowCount - cards.length),
         mediaImportedCount: Object.keys(mediaUrlMap).length,
         skippedLargeMediaCount,
-        hitRowCap: rows.length >= 15000,
+        hitRowCap: false,
       },
     };
   } finally {

@@ -10,6 +10,7 @@ import { StepByStepReveal, parseProgressiveResolution } from '../components/step
 import { ANKI_FLAGS, getFlagMeta } from '../core/anki-power-features.js';
 import { buildCompleteWordBankBlocks, extractCoreAnswerOnly, extractQuizThesisLine } from '../core/card-fields.js';
 import { buildCleanClozeDistractors, maskClozeAsBlank, mergeBrokenMathBlocks, parseClozeSegments, repairCorruptedLatexControlChars, splitPreservingMath, stripLatexToPlainMath, unwrapAllClozeText } from '../core/math-text.js';
+import { generateStableId } from '../core/identity.js';
 import { buildBalancedQuizSet, buildSmartClozeFallback, deriveCardSmartHint, evaluateSmartTypingRecall, extractQuizAnswerSummary, hasConceptPolarityConflict, isBrokenOrStaleClozeSentence } from '../core/smart-hints.js';
 import { scheduleBackgroundCloudPush } from '../services/cloud-sync.js';
 import { pushToast } from '../services/diagnostics.js';
@@ -757,7 +758,17 @@ function GuidedSessionPlayer({ sessionData, profile, decks = [], onClose, onSess
     almostNote = '',
     manualRating = null,
   }) {
-    if (!card || reviewInFlightRef.current) return;
+    if (!card || !currentStep || reviewInFlightRef.current) return;
+    if (
+      typeof correct !== 'boolean' ||
+      (accuracy !== null &&
+        (typeof accuracy !== 'number' || !Number.isFinite(accuracy) || accuracy < 0 || accuracy > 1)) ||
+      (manualRating !== null &&
+        (!Number.isInteger(manualRating) || manualRating < 1 || manualRating > 4))
+    ) {
+      pushToast({ tone: 'error', message: 'Revisão inválida; nenhum progresso foi alterado.' });
+      return;
+    }
     reviewInFlightRef.current = true;
     freezeResponseTimer();
     const elapsed = Math.max(800, accumulatedMsRef.current);
@@ -771,6 +782,8 @@ function GuidedSessionPlayer({ sessionData, profile, decks = [], onClose, onSess
         },
         body: JSON.stringify({
           cardId: card.id,
+          reviewId: `${sessionData.sessionId || 'session'}:${currentStep.stepId}`,
+          visitId: `${sessionData.sessionId || 'session'}:${currentStep.stepId}`,
           correct,
           accuracy,
           responseTimeMs: elapsed,
@@ -782,7 +795,16 @@ function GuidedSessionPlayer({ sessionData, profile, decks = [], onClose, onSess
           freeReview: isFreeReview,
         }),
       });
-      const data = await res.json();
+      const data = await res.json().catch(() => null);
+      if (
+        !res.ok ||
+        !data ||
+        typeof data !== 'object' ||
+        Array.isArray(data) ||
+        data.ok === false
+      ) {
+        throw new Error(data?.error || `Falha ao salvar a revisão (HTTP ${res.status}).`);
+      }
       if (correct) {
         setCombo((c) => {
           const next = c + 1;
@@ -875,34 +897,40 @@ function GuidedSessionPlayer({ sessionData, profile, decks = [], onClose, onSess
         xp: earnedXp,
         updatedCard: data.card || card,
       });
-    } catch {
-      stepRecordsRef.current[currentStep.stepId] = {
-        stepId: currentStep.stepId,
-        cardId: card.id,
-        prevSnapshot: null,
-        elapsedMs: elapsed,
-        masteryScore: correct ? 82 : 25,
-        correct: Boolean(correct),
-        xpEarned: correct ? 12 : 5,
-        spawnedStepIds: [],
-      };
-      setFeedback({
-        correct,
-        almostNote,
-        label: correct ? 'Excelente!' : 'Vamos revisar juntos',
-        coachMessage: card.explanation || '',
-        understandingDiag: '',
-        masteryScore: correct ? 82 : 25,
-        responseTimeSec: Math.round(elapsed / 100) / 10,
-        humanInterval: correct ? '3 dias' : '5 minutos',
-        retrievability: correct ? 94 : 65,
-        xp: correct ? 12 : 5,
-        updatedCard: card,
+    } catch (err) {
+      // Uma falha de transporte não é uma resposta do usuário: não registrar
+      // snapshot, XP, combo ou agendamento fictício. Libera o timer para nova tentativa.
+      timerLockedRef.current = false;
+      setAnswerConfirmed(false);
+      lastTickMsRef.current = Date.now();
+      pushToast({
+        tone: 'error',
+        message: err?.message || 'Não foi possível salvar a revisão; tente novamente.',
       });
     } finally {
       reviewInFlightRef.current = false;
     }
   }
+  function handleHtmlSandboxComplete(payload) {
+    // Somente os botões manuais do runner podem alterar o progresso. A
+    // autoavaliação do iframe é apenas visual e nunca vira revisão/FSRS/XP.
+    if (
+      feedback ||
+      !payload ||
+      payload.source !== 'user' ||
+      payload.automatic !== false ||
+      typeof payload.correct !== 'boolean'
+    ) {
+      return;
+    }
+    submitCardReview({
+      correct: payload.correct,
+      accuracy: payload.accuracy ?? 0,
+      almostNote: payload.details || '',
+      manualRating: payload.manualRating || null,
+    });
+  }
+
   async function undoRecordedStep(stepObj) {
     if (!stepObj) return;
     const rec = stepRecordsRef.current[stepObj.stepId];
@@ -1038,6 +1066,7 @@ function GuidedSessionPlayer({ sessionData, profile, decks = [], onClose, onSess
       },
       body: JSON.stringify({
         cardId: card.id,
+        reviewId: generateStableId('review'),
         correct: rating >= 2,
         manualRating: rating,
         forceManualRating: true,
@@ -1326,6 +1355,8 @@ function GuidedSessionPlayer({ sessionData, profile, decks = [], onClose, onSess
                 headers: { 'Content-Type': 'application/json' },
                 body: JSON.stringify({
                   cardId: p.cardId,
+                  reviewId: `${sessionData.sessionId || 'session'}:${stepIdSnapshot}:pair:${p.cardId}`,
+                  visitId: `${sessionData.sessionId || 'session'}:${stepIdSnapshot}:pair:${p.cardId}`,
                   correct: true,
                   accuracy: roundAccuracy,
                   responseTimeMs: perCardMs,
@@ -2859,16 +2890,7 @@ className="space-y-3 animate-pop">
   fallbackDistractors=${card.distractors}
   fallbackExplanation=${card.explanation}
   onHint=${(msg) => setShowHintBanner(msg)}
-  onComplete=${(payload) => {
-    if (!feedback) {
-      submitCardReview({
-        correct: payload.correct !== false,
-        accuracy: payload.accuracy ?? 1,
-        almostNote: payload.details || '',
-        manualRating: payload.manualRating || null,
-      });
-    }
-  }} />
+  onComplete=${handleHtmlSandboxComplete} />
 </div>`
     }
     ${

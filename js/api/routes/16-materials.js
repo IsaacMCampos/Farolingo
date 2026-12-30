@@ -9,6 +9,7 @@ import {
   extractMaterialPreviewSnippet,
   normalizeMaterialFolderPath,
 } from '../../core/materials-tree.js';
+import { generateUniqueStableId } from '../../core/identity.js';
 import { getTrashSummary, moveMaterialsToTrash } from '../../core/trash-bin.js';
 import { addRoute } from '../router.js';
 import { jsonResponse, saveStateAsync } from '../storage.js';
@@ -92,7 +93,7 @@ addRoute(
       const id = state.nextMaterialId++;
       const record = {
         id,
-        uid: `mat-${nowMs}-${id}-${idx}`,
+        uid: generateUniqueStableId('mat', state.materials, 'uid'),
         title,
         folder,
         kind,
@@ -288,6 +289,18 @@ addRoute(
         return cur === prefix || cur.startsWith(`${prefix}::`);
       })
       .map((m) => m.id);
+
+    const knownFolders = [
+      ...state.materialFolders,
+      ...Object.keys(state.materialFolderCreatedAt || {}),
+      ...state.materials.map((m) => m.folder || ''),
+    ].map(normalizeMaterialFolderPath).filter(Boolean);
+    const folderExists = knownFolders.some(
+      (folder) => folder === prefix || folder.startsWith(`${prefix}::`),
+    );
+    if (!folderExists && idsToTrash.length === 0) {
+      return jsonResponse({ error: 'Pasta não encontrada.' }, 404);
+    }
 
     moveMaterialsToTrash(state, idsToTrash, nowMs);
     if (!state.deletedMaterialFolders || typeof state.deletedMaterialFolders !== 'object') {

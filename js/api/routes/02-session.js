@@ -13,12 +13,14 @@
  */
 
 import { addRoute } from '../router.js';
+import { generateStableId } from '../../core/identity.js';
 import { hydrateLocalCard, jsonResponse, shuffleList } from '../storage.js';
 import { filterCardsByAnkiQuery, isCardBuriedToday } from '../../core/anki-power-features.js';
 import {
   buildCompleteWordBankBlocks,
   extractQuizThesisLine,
   isCalculationExerciseCard,
+  isMentalSpeedCandidate,
   isTheoreticalWordBankCard,
   resolvePairLabels,
 } from '../../core/card-fields.js';
@@ -148,11 +150,22 @@ addRoute(
     // Sessão rápida e revisão livre usam cartões diretos quando não especificado
     const mode = url.searchParams.get('mode') || (quickMinutes || freeReview ? 'flashcard' : 'guided');
     const isInfinite = url.searchParams.get('infinite') === '1';
-    const explicitLimit = url.searchParams.get('limit')
-      ? Math.min(5000, Math.max(1, Number(url.searchParams.get('limit'))))
-      : quickMinutes
-        ? Math.max(5, Math.round(quickMinutes * 2.4))
+    const rawLimit = url.searchParams.get('limit');
+    const parsedLimit = rawLimit === null ? null : Number(rawLimit);
+    const normalizedLimit =
+      parsedLimit !== null && Number.isFinite(parsedLimit)
+        ? Math.max(1, Math.floor(parsedLimit))
         : null;
+    // Speed Mental gera sob demanda: não precisa materializar nem limitar a
+    // meta ao tamanho do baralho. Outros modos mantêm o teto de segurança.
+    const explicitLimit =
+      normalizedLimit !== null
+        ? mode === 'mental_speed' && Number.isSafeInteger(normalizedLimit)
+          ? normalizedLimit
+          : Math.min(5000, normalizedLimit)
+        : quickMinutes
+          ? Math.max(5, Math.round(quickMinutes * 2.4))
+          : null;
 
     const isDeckScoped = Boolean(deckId || deckIdsParam.length > 0 || folderPrefix);
     const autoPaceEnabled =
@@ -412,17 +425,15 @@ addRoute(
     });
 
     if (mode === 'mental_speed') {
-      const allMentalCandidates = hydrated
-        .filter((c) => c.card_type !== 'html_interactive' && (c.front || c.title))
-        .map((c) => {
-          const sameDeck = (thesesByDeckId.get(c.deck_id) || [])
-            .filter((item) => item.id !== c.id && (!c.note_id || item.noteId !== c.note_id))
-            .map((item) => item.text);
-          return {
-            ...c,
-            _siblingQuizPool: Array.from(new Set(sameDeck)).slice(0, 12),
-          };
-        });
+      const allMentalCandidates = hydrated.filter(isMentalSpeedCandidate).map((c) => {
+        const sameDeck = (thesesByDeckId.get(c.deck_id) || [])
+          .filter((item) => item.id !== c.id && (!c.note_id || item.noteId !== c.note_id))
+          .map((item) => item.text);
+        return {
+          ...c,
+          _siblingQuizPool: Array.from(new Set(sameDeck)).slice(0, 12),
+        };
+      });
 
       const singleTitle =
         deckId && deckTitleMap[deckId]
@@ -438,6 +449,7 @@ addRoute(
         infinite: isInfinite,
         targetCount: isInfinite ? null : explicitLimit || 25,
         order: orderMode,
+        conceptCount: allMentalCandidates.length,
         mentalCards: allMentalCandidates,
         steps:
           allMentalCandidates.length > 0
@@ -784,6 +796,7 @@ addRoute(
               : singleDeckTitle || 'Sessão de estudo';
 
     return jsonResponse({
+      sessionId: generateStableId('session'),
       deckTitle: sessionTitle,
       blindExam,
       weakOnly,

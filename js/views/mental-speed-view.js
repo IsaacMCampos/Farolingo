@@ -24,6 +24,7 @@ import {
 } from '../core/mental-speed-engine.js';
 import { formatFolderBreadcrumb } from '../utils/deck-tree.js';
 
+
 const { useCallback, useEffect, useMemo, useRef, useState } = React;
 const {
   ArrowLeft,
@@ -78,8 +79,10 @@ export function MentalSpeedView({ sessionData = {}, onExit }) {
   const [instantAutoAdvance, setInstantAutoAdvance] = useState(true);
 
   // Estado da fila contínua / infinita
-  const cursorRef = useRef(0);
-  const occurrencesRef = useRef({});
+  const cursorRef = useRef(rawPool.length > 0 ? 1 : 0);
+  const occurrencesRef = useRef(
+    rawPool.length > 0 ? { [rawPool[0].id]: 1 } : {},
+  );
   const retryQueueRef = useRef([]);
   const reviewedCardIdsRef = useRef(new Set());
   const questionStartMsRef = useRef(Date.now());
@@ -87,7 +90,9 @@ export function MentalSpeedView({ sessionData = {}, onExit }) {
 
   const [sequenceNum, setSequenceNum] = useState(1);
   const [currentItem, setCurrentItem] = useState(() =>
-    rawPool.length > 0 ? materializeMentalQuestion(rawPool[0], 0, 1) : null,
+    rawPool.length > 0
+      ? materializeMentalQuestion(rawPool[0], 0, 1, rawPool.slice(1, 13))
+      : null,
   );
   const [activeStepIdx, setActiveStepIdx] = useState(0);
   const [completedSteps, setCompletedSteps] = useState([]);
@@ -145,6 +150,7 @@ export function MentalSpeedView({ sessionData = {}, onExit }) {
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({
           cardId,
+          reviewId: `${sessionData.sessionId || 'mental-speed'}:${cardId}`,
           rating: correct ? 3 : 1,
           correct,
           mode: 'typing',
@@ -152,7 +158,7 @@ export function MentalSpeedView({ sessionData = {}, onExit }) {
         }),
       }).catch(() => {});
     },
-    [sessionData.freeReview],
+    [sessionData.freeReview, sessionData.sessionId],
   );
 
   const pullNextQuestion = useCallback(
@@ -173,7 +179,12 @@ export function MentalSpeedView({ sessionData = {}, onExit }) {
       const prevOcc = Number(occurrencesRef.current[chosenCard.id] || 0);
       occurrencesRef.current[chosenCard.id] = prevOcc + 1;
 
-      const nextQ = materializeMentalQuestion(chosenCard, prevOcc, nextSeq);
+      const nextQ = materializeMentalQuestion(
+        chosenCard,
+        prevOcc,
+        nextSeq,
+        activePool.filter((card) => card.id !== chosenCard.id).slice(0, 12),
+      );
       setSequenceNum(nextSeq);
       setCurrentItem(nextQ);
       setActiveStepIdx(0);
@@ -212,7 +223,11 @@ export function MentalSpeedView({ sessionData = {}, onExit }) {
       setCompletedSteps([]);
       setTypedValue('');
       questionStartMsRef.current = Date.now();
-      setCurrentItem(freshPool[0] ? materializeMentalQuestion(freshPool[0], 0, 1) : null);
+      setCurrentItem(
+        freshPool[0]
+          ? materializeMentalQuestion(freshPool[0], 0, 1, freshPool.slice(1, 13))
+          : null,
+      );
     },
     [rawPool, timerDurationSec, targetCount],
   );
@@ -394,9 +409,9 @@ export function MentalSpeedView({ sessionData = {}, onExit }) {
     return jsx`<div className="fixed inset-0 z-50 bg-slate-50 overflow-y-auto p-4 sm:p-6">
       <div className="ag-speed-shell py-8 space-y-4 animate-pop">
         <div className="rounded-2xl bg-white border border-slate-200 p-6 text-center space-y-3">
-          <h2 className="text-lg font-bold text-slate-900">Nenhum cartão disponível</h2>
+          <h2 className="text-lg font-bold text-slate-900">Nenhum conceito disponível</h2>
           <p className="text-xs sm:text-sm text-slate-600">
-            Selecione ao menos um baralho ou pasta com cartões ativos na aba Praticar.
+            Selecione ao menos um baralho ou pasta com cartões ativos na aba Praticar. O Speed Mental usa os conceitos de todos eles para gerar as questões.
           </p>
           <button
             type="button"
@@ -431,7 +446,7 @@ export function MentalSpeedView({ sessionData = {}, onExit }) {
               </h1>
             </div>
             <p className="text-xs text-slate-500">
-              ${sessionData.deckTitle || 'Todos os conteúdos selecionados'} · ${pool.length} ${pool.length === 1 ? 'conceito-base' : 'conceitos-base'}
+              ${sessionData.deckTitle || 'Todos os conteúdos selecionados'} · ${pool.length} ${pool.length === 1 ? 'conceito-base' : 'conceitos-base'} · questões reformuladas
             </p>
           </div>
         </div>
@@ -502,17 +517,16 @@ export function MentalSpeedView({ sessionData = {}, onExit }) {
             type="text"
             inputMode="numeric"
             pattern="[0-9]*"
-            maxLength=${4}
             placeholder="Qtd livre"
-            title="Digite qualquer quantidade exata de questões"
+            title="Digite qualquer quantidade positiva de questões, sem limite fixo"
             aria-label="Quantidade personalizada de questões"
             value=${customQtyDraft}
             onChange=${(e) => {
               const digits = String(e.target.value || '').replace(/\D+/g, '');
               setCustomQtyDraft(digits);
-              const n = parseInt(digits, 10);
-              if (Number.isFinite(n) && n >= 1) {
-                setTargetCount(Math.min(5000, n));
+              const n = Number(digits);
+              if (Number.isSafeInteger(n) && n >= 1) {
+                setTargetCount(n);
                 if (finished && solvedCount < n) setFinished(false);
               }
             }}

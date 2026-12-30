@@ -22,17 +22,41 @@ function clamp(val, min, max) {
   return Math.min(max, Math.max(min, val));
 }
 
+function isFiniteNumber(value) {
+  return typeof value === 'number' && Number.isFinite(value);
+}
+
+function parseRating(value) {
+  const rating = Number(value);
+  if (!Number.isFinite(rating) || !Number.isInteger(rating) || rating < 1 || rating > 4) {
+    throw new RangeError('Rating FSRS deve ser um número inteiro entre 1 e 4.');
+  }
+  return rating;
+}
+
+function finiteOr(value, fallback) {
+  const parsed = Number(value);
+  return Number.isFinite(parsed) ? parsed : fallback;
+}
+
 /**
  * Calcula a probabilidade atual de lembrar o cartão (Retrievability R em 0..1)
  * Fórmula FSRS-4.5/5: R(t, S) = (1 + FACTOR * t / S)^DECAY
  */
 function calculateRetrievability(card, nowMs = Date.now()) {
+  if (!isFiniteNumber(nowMs)) throw new RangeError('Timestamp FSRS inválido.');
   if (!card || card.state === 'new' || !card.stability || card.stability <= 0) {
     return 0;
   }
-  const lastReview = card.last_review_ms || nowMs;
+  const stability = Number(card.stability);
+  const lastReview = card.last_review_ms
+    ? Number(card.last_review_ms)
+    : nowMs;
+  if (!Number.isFinite(stability) || !Number.isFinite(lastReview)) {
+    throw new RangeError('Dados FSRS inválidos no cartão.');
+  }
   const elapsedDays = Math.max(0, (nowMs - lastReview) / 86_400_000);
-  const r = Math.pow(1 + (FACTOR * elapsedDays) / card.stability, DECAY);
+  const r = Math.pow(1 + (FACTOR * elapsedDays) / stability, DECAY);
   return clamp(r, 0, 1);
 }
 
@@ -98,18 +122,27 @@ function scheduleCard(
   stabilityMultiplier = 1.0,
   desiredRetention = DESIRED_RETENTION,
 ) {
-  const g = clamp(Math.round(rating), 1, 4);
-  const sMult = clamp(Number(stabilityMultiplier || 1.0), 0.65, 1.2);
-  const targetR = clamp(Number(desiredRetention || DESIRED_RETENTION), 0.8, 0.97);
+  const g = parseRating(rating);
+  const sMult = clamp(finiteOr(stabilityMultiplier, 1.0), 0.65, 1.2);
+  const targetR = clamp(finiteOr(desiredRetention, DESIRED_RETENTION), 0.8, 0.97);
+  if (!isFiniteNumber(nowMs)) throw new RangeError('Timestamp FSRS inválido.');
+  const rawLastReviewMs = card.last_review_ms;
+  const lastReviewMs =
+    rawLastReviewMs === null || rawLastReviewMs === undefined || rawLastReviewMs === ''
+      ? null
+      : Number(rawLastReviewMs);
+  if (lastReviewMs !== null && !Number.isFinite(lastReviewMs)) {
+    throw new RangeError('Timestamp da última revisão do cartão é inválido.');
+  }
   const prevState = card.state || 'new';
-  const prevS = Number(card.stability || 0);
-  const prevD = Number(card.difficulty || 5);
-  const prevEase = Number(card.ease_factor || 2.5);
-  const reps = Number(card.reps || 0) + 1;
-  let lapses = Number(card.lapses || 0);
+  const prevS = Math.max(0, finiteOr(card.stability, 0));
+  const prevD = Math.min(10, Math.max(1, finiteOr(card.difficulty, 5)));
+  const prevEase = Math.min(3.5, Math.max(1.3, finiteOr(card.ease_factor, 2.5)));
+  const reps = Math.max(0, Math.round(finiteOr(card.reps, 0))) + 1;
+  let lapses = Math.max(0, Math.round(finiteOr(card.lapses, 0)));
 
-  const elapsedDays = card.last_review_ms
-    ? Math.max(0, (nowMs - card.last_review_ms) / 86_400_000)
+  const elapsedDays = lastReviewMs
+    ? Math.max(0, (nowMs - lastReviewMs) / 86_400_000)
     : 0;
 
   let stability;
@@ -276,10 +309,35 @@ function autoGradePerformance({
   exerciseMode = 'quiz',
   cardState = 'new',
 }) {
-  const clampedMs = clamp(Number(responseTimeMs || 6000), 400, 120_000);
+  if (
+    manualRating !== null &&
+    manualRating !== undefined &&
+    (!Number.isFinite(Number(manualRating)) ||
+      !Number.isInteger(Number(manualRating)) ||
+      Number(manualRating) < 1 ||
+      Number(manualRating) > 4)
+  ) {
+    throw new RangeError('Rating manual deve ser um número inteiro entre 1 e 4.');
+  }
+  const parsedResponseMs = Number(responseTimeMs ?? 6000);
+  const parsedHints = Number(hintsUsed ?? 0);
+  const parsedAttempts = Number(attempts ?? 1);
+  const parsedAccuracy = accuracy === null || accuracy === undefined
+    ? null
+    : Number(accuracy);
+  if (!Number.isFinite(parsedResponseMs) || parsedResponseMs < 0) {
+    throw new RangeError('Tempo de resposta inválido.');
+  }
+  if (!Number.isFinite(parsedHints) || !Number.isFinite(parsedAttempts)) {
+    throw new RangeError('Dicas e tentativas devem ser números finitos.');
+  }
+  if (parsedAccuracy !== null && (!Number.isFinite(parsedAccuracy) || parsedAccuracy < 0 || parsedAccuracy > 1)) {
+    throw new RangeError('Precisão deve ser um número entre 0 e 1.');
+  }
+  const clampedMs = clamp(parsedResponseMs, 400, 120_000);
   const secStr = `${(clampedMs / 1000).toFixed(1)}s`;
-  const hints = Math.max(0, Number(hintsUsed || 0));
-  const tries = Math.max(1, Number(attempts || 1));
+  const hints = Math.max(0, parsedHints);
+  const tries = Math.max(1, parsedAttempts);
 
   // Limites de tempo adaptados: cards de cálculo/fórmula têm janela natural maior de conta mental
   const fastMs = isMathOrCalc ? 15_000 : 8_500;
@@ -422,8 +480,7 @@ function autoGradePerformance({
   }
 
   // Caminho 2: Modos objetivos (Quiz, Cloze, Word Bank, Digitação, HTML Lab)
-  const effectiveScore =
-    accuracy !== null && accuracy !== undefined ? Number(accuracy) : correct ? 1 : 0;
+  const effectiveScore = parsedAccuracy !== null ? parsedAccuracy : correct ? 1 : 0;
 
   if (!correct || effectiveScore < 0.5) {
     return {
@@ -493,7 +550,9 @@ function autoGradePerformance({
  * evitando virada prematura de dia às 21h no Brasil (UTC-3).
  */
 function getLocalDateKey(ms = Date.now()) {
+  if (!isFiniteNumber(ms)) throw new RangeError('Timestamp local inválido.');
   const d = new Date(ms);
+  if (Number.isNaN(d.getTime())) throw new RangeError('Timestamp local fora do intervalo suportado.');
   const y = d.getFullYear();
   const m = String(d.getMonth() + 1).padStart(2, '0');
   const day = String(d.getDate()).padStart(2, '0');

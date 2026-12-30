@@ -89,6 +89,72 @@ public class MainActivity extends Activity {
             .trim();
     }
 
+    private int getLocalServerPort() {
+        if (assetServer != null) return assetServer.getBoundPort();
+        return getSharedPreferences(PREFS_NAME, MODE_PRIVATE).getInt(PREF_SERVER_PORT, 45732);
+    }
+
+    /** Somente a origem HTTP local usada pelo servidor embutido pode manter a ponte native. */
+    private boolean isLocalAppUri(Uri uri) {
+        if (uri == null || !"http".equalsIgnoreCase(uri.getScheme()) || uri.getUserInfo() != null) {
+            return false;
+        }
+        String host = uri.getHost() == null ? "" : uri.getHost().toLowerCase(Locale.ROOT);
+        return uri.getPort() == getLocalServerPort() &&
+            ("localhost".equals(host) || "127.0.0.1".equals(host) || "::1".equals(host) || "[::1]".equals(host));
+    }
+
+    private boolean isLocalAppOrigin(Uri uri) {
+        if (!isLocalAppUri(uri)) return false;
+        String path = uri.getPath();
+        return uri.getQuery() == null && uri.getFragment() == null &&
+            (path == null || path.isEmpty() || "/".equals(path));
+    }
+
+    private void handleWebPermissionRequest(final PermissionRequest request) {
+        if (request == null) return;
+        Uri origin = request.getOrigin();
+        String[] resources = request.getResources();
+        if (!isLocalAppOrigin(origin) || resources == null || resources.length != 1 ||
+            !PermissionRequest.RESOURCE_AUDIO_CAPTURE.equals(resources[0]) ||
+            pendingWebPermission != null) {
+            request.deny();
+            return;
+        }
+
+        // A permissão do sistema, por si só, não autoriza captura: exige confirmação
+        // explícita do usuário nesta atividade e nova verificação da origem ao conceder.
+        new android.app.AlertDialog.Builder(this)
+            .setTitle("Permitir microfone?")
+            .setMessage("O Farolingo local solicitará acesso ao microfone. Somente o aplicativo local poderá usá-lo.")
+            .setPositiveButton("Permitir", (dialog, which) -> {
+                if (!isLocalAppOrigin(request.getOrigin())) {
+                    request.deny();
+                    return;
+                }
+                pendingWebPermission = request;
+                if (checkSelfPermission(Manifest.permission.RECORD_AUDIO) == PackageManager.PERMISSION_GRANTED) {
+                    if (isLocalAppOrigin(request.getOrigin())) {
+                        request.grant(new String[]{PermissionRequest.RESOURCE_AUDIO_CAPTURE});
+                        pendingWebPermission = null;
+                    } else {
+                        request.deny();
+                        pendingWebPermission = null;
+                    }
+                } else {
+                    requestPermissions(new String[]{Manifest.permission.RECORD_AUDIO}, REQ_RECORD_AUDIO);
+                }
+            })
+            .setNegativeButton("Negar", (dialog, which) -> {
+                pendingWebPermission = null;
+                request.deny();
+            })
+            .setOnCancelListener(dialog -> {
+                if (pendingWebPermission != request) request.deny();
+            })
+            .show();
+    }
+
     @SuppressLint({"SetJavaScriptEnabled", "AddJavascriptInterface"})
     private void configureWebViewDefaults(WebView target) {
         WebSettings settings = target.getSettings();
@@ -136,17 +202,17 @@ public class MainActivity extends Activity {
             @Override
             public boolean shouldOverrideUrlLoading(WebView view, WebResourceRequest request) {
                 Uri uri = request.getUrl();
-                String host = uri != null && uri.getHost() != null ? uri.getHost().toLowerCase(Locale.ROOT) : "";
-                if (
-                    "localhost".equals(host) ||
-                    "127.0.0.1".equals(host) ||
-                    host.endsWith(".google.com") ||
-                    host.endsWith(".googleapis.com") ||
-                    host.endsWith(".firebaseapp.com") ||
-                    host.endsWith(".web.app")
-                ) {
+                if (uri == null) return true;
+                if (isLocalAppUri(uri)) return false;
+                // Blob local é usado pelos downloads; data:/file: não devem herdar a ponte.
+                if ("blob".equalsIgnoreCase(uri.getScheme())) {
+                    Uri blobOrigin = Uri.parse(uri.getSchemeSpecificPart());
+                    if (isLocalAppUri(blobOrigin)) return false;
+                }
+                if ("about".equalsIgnoreCase(uri.getScheme()) && "blank".equals(uri.getSchemeSpecificPart())) {
                     return false;
                 }
+                // Conteúdo externo abre no navegador do sistema, nunca na WebView com ponte.
                 try {
                     startActivity(new Intent(Intent.ACTION_VIEW, uri));
                 } catch (Exception ignored) {}
@@ -209,20 +275,7 @@ public class MainActivity extends Activity {
 
             @Override
             public void onPermissionRequest(final PermissionRequest request) {
-                runOnUiThread(() -> {
-                    for (String res : request.getResources()) {
-                        if (PermissionRequest.RESOURCE_AUDIO_CAPTURE.equals(res)) {
-                            if (checkSelfPermission(Manifest.permission.RECORD_AUDIO) == PackageManager.PERMISSION_GRANTED) {
-                                request.grant(new String[]{PermissionRequest.RESOURCE_AUDIO_CAPTURE});
-                            } else {
-                                pendingWebPermission = request;
-                                requestPermissions(new String[]{Manifest.permission.RECORD_AUDIO}, REQ_RECORD_AUDIO);
-                            }
-                            return;
-                        }
-                    }
-                    request.deny();
-                });
+                runOnUiThread(() -> handleWebPermissionRequest(request));
             }
 
             @Override
@@ -378,6 +431,11 @@ public class MainActivity extends Activity {
         });
         popup.setWebChromeClient(new WebChromeClient() {
             @Override
+            public void onPermissionRequest(PermissionRequest request) {
+                request.deny();
+            }
+
+            @Override
             public void onCloseWindow(WebView window) {
                 closeOAuthPopupWindow();
             }
@@ -498,15 +556,13 @@ public class MainActivity extends Activity {
         Uri uri = intent.getData();
         if (uri == null || !"farolingo".equalsIgnoreCase(uri.getScheme())) return;
         String sid = uri.getQueryParameter("sid");
-        String b64Data = uri.getQueryParameter("data");
         intent.setData(null);
 
         // Exige correspondência exata com o `sid` criptográfico gerado nesta sessão (TTL 5 min, uso único)
         String expectedSid = this.pendingOAuthSid;
         long nowMs = System.currentTimeMillis();
         if (
-            expectedSid == null ||
-            expectedSid.length() < 16 ||
+            !LocalAssetServer.isValidOAuthSid(expectedSid) ||
             nowMs > this.pendingOAuthDeadlineMs ||
             sid == null ||
             !expectedSid.equals(sid)
@@ -520,10 +576,6 @@ public class MainActivity extends Activity {
             String jsonPayload = null;
             if (assetServer != null) {
                 jsonPayload = assetServer.consumeOAuthResult(sid);
-            }
-            if ((jsonPayload == null || jsonPayload.isEmpty()) && b64Data != null && !b64Data.isEmpty()) {
-                byte[] raw = Base64.decode(b64Data, Base64.URL_SAFE | Base64.NO_PADDING | Base64.NO_WRAP);
-                jsonPayload = new String(raw, StandardCharsets.UTF_8);
             }
             if (jsonPayload == null || jsonPayload.isEmpty()) return;
 
@@ -540,7 +592,7 @@ public class MainActivity extends Activity {
 
     private void launchSystemBrowserForGoogleAuth(String sid) {
         int port = assetServer != null ? assetServer.getBoundPort() : 45732;
-        String cleanSid = (sid != null && sid.length() >= 16) ? sid : null;
+        String cleanSid = LocalAssetServer.isValidOAuthSid(sid) ? sid : null;
         if (cleanSid == null) return;
         this.pendingOAuthSid = cleanSid;
         this.pendingOAuthDeadlineMs = System.currentTimeMillis() + (5L * 60_000L);
@@ -614,12 +666,17 @@ public class MainActivity extends Activity {
     public void onRequestPermissionsResult(int requestCode, String[] permissions, int[] grantResults) {
         super.onRequestPermissionsResult(requestCode, permissions, grantResults);
         if (requestCode == REQ_RECORD_AUDIO && pendingWebPermission != null) {
-            if (grantResults.length > 0 && grantResults[0] == PackageManager.PERMISSION_GRANTED) {
-                pendingWebPermission.grant(new String[]{PermissionRequest.RESOURCE_AUDIO_CAPTURE});
-            } else {
-                pendingWebPermission.deny();
-            }
+            PermissionRequest pending = pendingWebPermission;
             pendingWebPermission = null;
+            if (
+                grantResults.length > 0 &&
+                grantResults[0] == PackageManager.PERMISSION_GRANTED &&
+                isLocalAppOrigin(pending.getOrigin())
+            ) {
+                pending.grant(new String[]{PermissionRequest.RESOURCE_AUDIO_CAPTURE});
+            } else {
+                pending.deny();
+            }
         }
     }
 
@@ -661,6 +718,12 @@ public class MainActivity extends Activity {
     @Override
     protected void onDestroy() {
         closeOAuthPopupWindow();
+        if (pendingWebPermission != null) {
+            try {
+                pendingWebPermission.deny();
+            } catch (Exception ignored) {}
+            pendingWebPermission = null;
+        }
         if (ttsEngine != null) {
             try {
                 ttsEngine.stop();

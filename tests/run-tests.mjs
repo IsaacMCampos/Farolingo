@@ -476,8 +476,10 @@ await test('13. Exportação e mesclagem de sincronização preservam planos, f�
 await test('14. Modo file:// (index.html direto), Windows Desktop (.exe) e Android (.apk) íntegros', async () => {
   // 1) Verifica carregamento de index.html em protocolo file:// via js/file-fallback.bundle.js
   const indexHtml = fs.readFileSync(path.join(ROOT, 'index.html'), 'utf8');
-  assert.ok(indexHtml.includes("window.location.protocol === 'file:'"));
-  assert.ok(indexHtml.includes('js/file-fallback.bundle.js'));
+  const bootstrapLoader = fs.readFileSync(path.join(ROOT, 'js/bootstrap-loader.js'), 'utf8');
+  assert.ok(indexHtml.includes('js/bootstrap-loader.js'));
+  assert.ok(bootstrapLoader.includes("window.location.protocol === 'file:'"));
+  assert.ok(bootstrapLoader.includes('js/file-fallback.bundle.js'));
 
   const fallbackPath = path.join(ROOT, 'js/file-fallback.bundle.js');
   assert.ok(fs.existsSync(fallbackPath) && fs.statSync(fallbackPath).size > 200_000);
@@ -954,8 +956,16 @@ await test('26. Canal em tempo real E2EE (AES-256-GCM + Gzip + pacotes MQTT 3.1.
     materials: [{ id: 1, uid: 'm1', title: 'Tabela de Funções', folder: 'Química', kind: 'markdown', content: '# Hidrocarbonetos', updated_at_ms: 9000 }],
   };
 
-  const { encryptedChunks } = await packStateIntoEncryptedChunks(desktopCtx.aesKey, sampleState, 42, 'dev-pc');
+  const packed = await packStateIntoEncryptedChunks(desktopCtx.aesKey, sampleState, 42, 'dev-pc');
+  const { encryptedChunks } = packed;
   assert.ok(encryptedChunks.length >= 1);
+  assert.equal(packed.deviceId, 'dev-pc');
+  assert.match(packed.packetId, /^[0-9a-f]{32}$/);
+  await assert.rejects(
+    () => packStateIntoEncryptedChunks(desktopCtx.aesKey, sampleState, 43, ''),
+    /deviceId/,
+    'Novos pacotes exigem deviceId explícito',
+  );
 
   // Outra conta jamais consegue descriptografar o pacote (AES-256-GCM autenticado)
   const rejected = await unpackEncryptedChunk(strangerCtx.aesKey, encryptedChunks[0]);
@@ -989,6 +999,26 @@ await test('26. Canal em tempo real E2EE (AES-256-GCM + Gzip + pacotes MQTT 3.1.
   assert.equal(restoredOnMobile.decks[0].title, 'Química::Orgânica');
   assert.equal(restoredOnMobile.cards.length, 40);
   assert.equal(restoredOnMobile.materials[0].title, 'Tabela de Funções');
+  await assert.rejects(
+    () => reassembleUnpackedChunks(unpackedParts.slice(0, -1)),
+    /fragment|pacote|chunk/i,
+    'Fragmento incompleto é rejeitado',
+  );
+  const fragmentA = { ...unpackedParts[0], total: 2, idx: 0 };
+  const fragmentB = { ...unpackedParts[0], total: 2, idx: 1 };
+  await assert.rejects(
+    () => reassembleUnpackedChunks([
+      fragmentA,
+      { ...fragmentB, packetId: 'f'.repeat(32) },
+    ]),
+    /fragment|pacote|chunk|mistur/i,
+    'Fragmentos de pacotes diferentes não são misturados',
+  );
+  await assert.rejects(
+    () => reassembleUnpackedChunks([fragmentA, { ...fragmentA }]),
+    /fragment|pacote|chunk|duplic/i,
+    'Replay de fragmento é rejeitado em vez de corromper a montagem',
+  );
 });
 
 await test('27. Visualizador HTML no celular e PC: sem barra inferior preta, tela cheia real (Portal 100dvh) e botão Voltar', async () => {
@@ -1944,6 +1974,32 @@ await test('43. Pacotes nativos Linux (.deb e portátil .tar.gz x86_64) íntegro
   const debContents = execFileSync('dpkg-deb', ['-c', debPath], { encoding: 'utf8' });
   assert.ok(debContents.includes('./usr/bin/farolingo'), 'Binário nativo /usr/bin/farolingo presente no .deb');
   assert.ok(debContents.includes('farolingo.desktop'), 'Atalho de menu .desktop presente no .deb');
+
+  // Recompilar o bundle web não basta: os dois pacotes devem embuter os handlers
+  // atuais de exclusão e a instrução da Lixeira, não apenas os artefatos antigos.
+  const portableBinary = execFileSync('tar', ['-xOf', tarPath, 'Farolingo-Linux/farolingo'], {
+    maxBuffer: 16 * 1024 * 1024,
+  });
+  const debArchive = execFileSync('dpkg-deb', ['--fsys-tarfile', debPath], {
+    maxBuffer: 16 * 1024 * 1024,
+  });
+  const debBinary = execFileSync('tar', ['-xOf', '-', './usr/bin/farolingo'], {
+    input: debArchive,
+    maxBuffer: 16 * 1024 * 1024,
+  });
+  assert.ok(debBinary.equals(portableBinary), '.deb e .tar.gz devem conter o mesmo binário recompilado');
+  for (const [packageName, binary] of [['.deb', debBinary], ['.tar.gz', portableBinary]]) {
+    for (const marker of [
+      'getMaterialDeleteAction',
+      'confirmDeleteItem',
+      'Restaure baralhos, cartões ou materiais',
+    ]) {
+      assert.ok(
+        binary.includes(Buffer.from(marker)),
+        `${packageName} deve embuter o conteúdo atual: ${marker}`,
+      );
+    }
+  }
 
   const linuxSrc = fs.readFileSync(path.join(ROOT, 'desktop/linux/farolingo_linux.c'), 'utf8');
   assert.ok(linuxSrc.includes('http://localhost:%d/'), 'Linux Desktop usa http://localhost (autorizado no Firebase Auth)');
@@ -3306,8 +3362,10 @@ await test('56. Isolamento entre contas em aparelho compartilhado, FSRS no mesmo
   // 6) Verificações estáticas de segurança, acessibilidade e virtualização PDF
   const sandboxSrc = fs.readFileSync(path.join(ROOT, 'js/components/html-sandbox-runner.js'), 'utf8');
   assert.ok(
-    sandboxSrc.includes('event.source !== inlineWin') && sandboxSrc.includes('fullscreenIframeRef'),
-    'HtmlSandboxRunner valida event.source contra o iframe do cartão',
+    sandboxSrc.includes('isTrustedSandboxMessage(event') &&
+      sandboxSrc.includes('inlineWindow: inlineWin') &&
+      sandboxSrc.includes('fullscreenWindow: fsWin'),
+    'HtmlSandboxRunner valida event.source contra o iframe do cartão via/helper',
   );
   const modalSrc = fs.readFileSync(path.join(ROOT, 'js/components/modal-portal.js'), 'utf8');
   assert.ok(
@@ -3361,10 +3419,14 @@ await test('57. Sincronismo binário multiplataforma (v30): Web, file://, Linux 
     assert.ok(winCSrc.includes(endpoint), `farolingo_desktop.c suporta ${endpoint}`);
   }
 
-  // 3) APK Android embute exatamente o CACHE_NAME atual + keystore persistente + backup nativo Java
+  // 3) APK Android embute o CACHE_NAME atual; chaves ficam fora do repositório
+  const apkBuildSrc = fs.readFileSync(path.join(ROOT, 'mobile/android/build-apk.mjs'), 'utf8');
   assert.ok(
-    fs.existsSync(path.join(ROOT, 'mobile/android/farolingo-release.jks')),
-    'Keystore persistente mobile/android/farolingo-release.jks preservada para upgrades sem perda de dados',
+    !fs.existsSync(path.join(ROOT, 'mobile/android/farolingo-release.jks')) &&
+      !fs.existsSync(path.join(ROOT, 'mobile/android/farolingo-dev-local.jks')) &&
+      apkBuildSrc.includes('FAROLINGO_ANDROID_KEYSTORE') &&
+      !apkBuildSrc.includes('repackDir'),
+    'Build Android exige SDK completo e keystore externa, sem reutilizar artefato/DEX antigo',
   );
   const apkBytes = fs.readFileSync(path.join(ROOT, 'Farolingo-Android.apk'));
   const JSZip = window.JSZip;
@@ -3401,9 +3463,12 @@ await test('58. Ponte OAuth Desktop/Windows, Service Worker v30 e botão Voltar 
   );
 
   const bridgeHtml = fs.readFileSync(path.join(ROOT, 'google-auth-bridge.html'), 'utf8');
+  const bridgeModule = fs.readFileSync(path.join(ROOT, 'js/google-auth-bridge.js'), 'utf8');
   assert.ok(
-    bridgeHtml.includes("platform === 'windows'") && bridgeHtml.includes("platform === 'linux'"),
-    'google-auth-bridge.html reconhece tanto Windows quanto Linux sem redirecionar para intent:// Android',
+    bridgeHtml.includes('js/google-auth-bridge.js') &&
+      bridgeModule.includes("'windows'") &&
+      bridgeModule.includes("'linux'"),
+    'A ponte OAuth externa reconhece Windows/Linux sem colocar credenciais na URL Android',
   );
 
   const mainActSrc = fs.readFileSync(
@@ -4092,10 +4157,19 @@ await test('70. Criptografia E2EE Cloud Vault (PBKDF2 100k + AES-256-GCM) e Chav
     encryptRelayBytes,
     decryptRelayBytes,
     generateRandomRelaySecret,
+    getOrCreateRelayPairingSecret,
+    purgeLegacyRelayPairingSecrets,
     rotateRelayPairingSecret,
+    setRelayPairingSecret,
   } = await import('../js/services/realtime-relay.js');
 
   try {
+    setCloudVaultPassphrase('');
+    await assert.rejects(
+      () => encodeCloudPayload('backup sem criptografia'),
+      /obrigatória|Senha-Mestra/i,
+      'Novos backups são rejeitados sem senha, sem fallback plaintext/gzip',
+    );
     setCloudVaultPassphrase('frase-secreta-super-forte-2026');
     const secretJson = JSON.stringify({ decks: [{ title: 'Segredo E2EE' }], cards: [{ front: 'P', back: 'R' }] });
     const packet = await encodeCloudPayload(secretJson);
@@ -4115,6 +4189,25 @@ await test('70. Criptografia E2EE Cloud Vault (PBKDF2 100k + AES-256-GCM) e Chav
     setCloudVaultPassphrase('');
   }
 
+  // Relay 256-bit secret rotation e ausência de persistência
+  const relayUid = 'uid-relay-storage-test';
+  const legacyKey = `farolingo_relay_secret_v1:${relayUid}`;
+  localStorage.setItem(legacyKey, 'a'.repeat(64));
+  purgeLegacyRelayPairingSecrets();
+  assert.equal(localStorage.getItem(legacyKey), null, 'Chave legada persistida é removida sem ser reutilizada');
+  const memorySecret = getOrCreateRelayPairingSecret(relayUid);
+  assert.match(memorySecret, /^[0-9a-f]{64}$/);
+  assert.equal(localStorage.getItem(legacyKey), null, 'Geração não grava segredo no localStorage');
+  assert.equal(getOrCreateRelayPairingSecret(relayUid), memorySecret, 'A sessão mantém a mesma chave em memória');
+  assert.equal(setRelayPairingSecret(relayUid, 'not-a-256-bit-secret'), false, 'Segredos fracos são rejeitados');
+  assert.equal(setRelayPairingSecret(relayUid, 'c'.repeat(64)), true);
+  assert.equal(localStorage.getItem(legacyKey), null, 'Aplicação manual também não persiste a chave');
+  await assert.rejects(
+    () => deriveAccountRelayContext(relayUid, 'ana@example.com', 'weak'),
+    /64 caracteres/,
+    'Derivação rejeita uma chave explícita inadequada',
+  );
+
   // Relay 256-bit secret rotation
   const s1 = generateRandomRelaySecret();
   const s2 = rotateRelayPairingSecret('uid-relay-test');
@@ -4130,7 +4223,7 @@ await test('70. Criptografia E2EE Cloud Vault (PBKDF2 100k + AES-256-GCM) e Chav
   assert.equal(new TextDecoder().decode(dec), 'sincronia-tempo-real', 'Roundtrip AES-256-GCM no relay');
 });
 
-await test('71. Router SESSION_API_TOKEN + AbortSignal + Idempotência de Bonus XP + FSRS manual soberano', async () => {
+await test('71. Router SESSION_API_TOKEN + AbortSignal + rejeição de XP forjado + FSRS manual soberano', async () => {
   const { apiFetch, getSessionApiToken } = await import('../js/api/router.js');
 
   assert.ok(getSessionApiToken().length >= 32, 'Gera token de sessão local de 128+ bits');
@@ -4144,29 +4237,17 @@ await test('71. Router SESSION_API_TOKEN + AbortSignal + Idempotência de Bonus 
     'apiFetch respeita AbortSignal abortado',
   );
 
-  // Bonus XP idempotente por sessionKey
+  // XP não pode ser atribuído arbitrariamente por uma rota pública.
   const beforeBoot = await (await globalThis.fetch('/api/bootstrap')).json();
   const xp0 = beforeBoot.profile.xp_total;
-  const sessionKey = `sess-idem-${Date.now()}`;
-  const b1 = await (
-    await globalThis.fetch('/api/bonus-xp', {
-      method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({ xp: 15, reason: 'pomodoro', sessionKey }),
-    })
-  ).json();
-  const b2 = await (
-    await globalThis.fetch('/api/bonus-xp', {
-      method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({ xp: 15, reason: 'pomodoro', sessionKey }),
-    })
-  ).json();
-  assert.equal(b1.xpAdded, 15, 'Primeira chamada concede +15 XP');
-  assert.equal(b2.alreadyClaimed, true, 'Segunda chamada com mesmo sessionKey é deduplicada');
-  assert.equal(b2.xpAdded, 0, 'Retry duplicado não soma XP extra');
-  const afterBonusBoot = await (await globalThis.fetch('/api/bootstrap')).json();
-  assert.equal(afterBonusBoot.profile.xp_total, xp0 + 15, 'XP total do perfil reflete exatamente +15');
+  const forgedBonus = await globalThis.fetch('/api/bonus-xp', {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({ xp: 500, reason: 'pomodoro', sessionKey: `sess-idem-${Date.now()}` }),
+  });
+  assert.equal(forgedBonus.status, 404, 'Bônus não existe como mutação pública arbitária');
+  const afterForgedBonusBoot = await (await globalThis.fetch('/api/bootstrap')).json();
+  assert.equal(afterForgedBonusBoot.profile.xp_total, xp0, 'XP permanece inalterado');
 
   // FSRS soberano quando auto_grade_enabled === false
   await globalThis.fetch('/api/profile', {
@@ -4546,6 +4627,7 @@ await test('76. Modo Speed Mental (Zetamac / MatSpeed) infinito ou quantidade li
   assert.equal(infSession.infinite, true);
   assert.equal(infSession.targetCount, null);
   assert.equal(infSession.mentalCards.length, 3);
+  assert.equal(infSession.conceptCount, infSession.mentalCards.length);
 
   const customSession = await (
     await globalThis.fetch(`/api/session?deckId=${targetDeckId}&mode=mental_speed&limit=135`)
@@ -4584,6 +4666,9 @@ await test('76. Modo Speed Mental (Zetamac / MatSpeed) infinito ou quantidade li
   assert.equal(qMulti.steps.length, 3, 'Preserva as 3 etapas encadeadas');
   assert.equal(qMulti.steps[0].answer, '20 m/s');
   assert.equal(qMulti.steps[2].answer, '200 m');
+  const qMultiLater = materializeMentalQuestion(multiCard, 4, 5);
+  assert.equal(qMultiLater.front, multiCard.front, 'Cartão nativo com etapas também mantém o problema original');
+  assert.equal(qMultiLater.steps.length, 3, 'Etapas nativas continuam intactas nas rodadas seguintes');
   assert.equal(
     parseProgressiveResolution(multiCard.back).isMultiStep,
     true,
@@ -4849,9 +4934,10 @@ await test('77. Speed Mental sem dígitos (prosa, LaTeX, sem distractors) e rend
         }}
         onExit=${() => {}} />`,
     );
-    assert.ok(msProseText.includes('Speed Mental'), 'Renderiza cabeçalho do Speed Mental com cartão em prosa');
+  assert.ok(msProseText.includes('Speed Mental'), 'Renderiza cabeçalho do Speed Mental com cartão em prosa');
+  assert.ok(msProseText.includes('Confirmar'), 'Renderiza o botão Confirmar para validar a resposta');
 
-    const arenaText = mountAndVerify(
+  const arenaText = mountAndVerify(
       jsx`<${AG.ArenaView}
         decks=${boot.decks}
         folderMeta=${boot.folderMeta}
@@ -4885,6 +4971,1385 @@ await test('77. Speed Mental sem dígitos (prosa, LaTeX, sem distractors) e rend
   } finally {
     globalThis.document = prevDoc;
   }
+});
+
+await test('78. Revisões e undo são idempotentes e não confiam em snapshot forjado', async () => {
+  const post = async (pathname, body) => {
+    const response = await globalThis.fetch(pathname, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify(body),
+    });
+    return { status: response.status, data: await response.json() };
+  };
+  const createdDeck = await post('/api/decks', { title: 'Teste::Idempotência de revisão' });
+  assert.equal(createdDeck.status, 200, JSON.stringify(createdDeck.data));
+  const deckId = createdDeck.data.deck.id;
+  const createCard = async (front) => {
+    const created = await post('/api/cards', { deck_id: deckId, front, back: 'Resposta' });
+    assert.equal(created.status, 200, JSON.stringify(created.data));
+    return created.data.cards[0];
+  };
+  const cardA = await createCard('Cartão A da idempotência');
+  const cardB = await createCard('Cartão B da idempotência');
+
+  // A data anterior fica distinta do dia da revisão para provar sua restauração.
+  const mutableState = await loadStateAsync();
+  mutableState.profile.last_study_date = '2000-01-01';
+  await saveStateAsync(mutableState);
+  const beforeReview = structuredClone(await loadStateAsync());
+  const reviewId = `review-idempotency-${Date.now()}-${Math.random().toString(36).slice(2)}`;
+  const reviewBody = { cardId: cardA.id, reviewId, manualRating: 4, correct: true };
+  const first = await post('/api/review', reviewBody);
+  assert.equal(first.status, 200, JSON.stringify(first.data));
+  assert.ok(first.data.prevSnapshot?.revUid);
+  const afterFirst = structuredClone(await loadStateAsync());
+
+  const replay = await post('/api/review', reviewBody);
+  assert.equal(replay.status, 200, JSON.stringify(replay.data));
+  assert.equal(replay.data.prevSnapshot.revUid, first.data.prevSnapshot.revUid);
+  assert.equal((await loadStateAsync()).profile.xp_total, afterFirst.profile.xp_total);
+  assert.equal((await loadStateAsync()).revlog.length, afterFirst.revlog.length);
+
+  const collision = await post('/api/review', { ...reviewBody, cardId: cardB.id });
+  assert.equal(collision.status, 409, JSON.stringify(collision.data));
+  assert.equal((await loadStateAsync()).revlog.length, afterFirst.revlog.length);
+
+  const crossCardUndo = await post('/api/review/undo', {
+    cardId: cardB.id,
+    prevSnapshot: first.data.prevSnapshot,
+  });
+  assert.equal(crossCardUndo.status, 400, JSON.stringify(crossCardUndo.data));
+
+  const forgedSnapshot = {
+    ...first.data.prevSnapshot,
+    previousProfile: {
+      ...first.data.prevSnapshot.previousProfile,
+      xp_total: 999999,
+      last_study_date: '2099-01-01',
+    },
+  };
+  const undo = await post('/api/review/undo', { cardId: cardA.id, prevSnapshot: forgedSnapshot });
+  assert.equal(undo.status, 200, JSON.stringify(undo.data));
+  const afterUndo = structuredClone(await loadStateAsync());
+  assert.equal(afterUndo.profile.xp_total, beforeReview.profile.xp_total);
+  assert.equal(afterUndo.profile.last_study_date, '2000-01-01');
+  assert.notEqual(afterUndo.profile.xp_total, 999999);
+  assert.notEqual(afterUndo.profile.last_study_date, '2099-01-01');
+
+  const secondUndo = await post('/api/review/undo', { cardId: cardA.id, prevSnapshot: forgedSnapshot });
+  assert.equal(secondUndo.status, 409, JSON.stringify(secondUndo.data));
+  assert.equal((await loadStateAsync()).profile.xp_total, afterUndo.profile.xp_total);
+  assert.equal((await loadStateAsync()).revlog.length, afterUndo.revlog.length);
+});
+
+await test('79. Relay aceita fragmentos fora de ordem e rejeita replay/colisão de pacote', async () => {
+  const {
+    buildMqttPublishPacket,
+    createRealtimeSyncSession,
+    deriveAccountRelayContext,
+    getRelayPacketTopics,
+    packStateIntoEncryptedChunks,
+    setRelayPairingSecret,
+  } = await import('../js/services/realtime-relay.js');
+  const uid = 'relay-race-test';
+  const pairing = 'b'.repeat(64);
+  setRelayPairingSecret(uid, pairing);
+  const previousWebSocket = globalThis.WebSocket;
+  const sockets = [];
+  class FakeWebSocket {
+    constructor() {
+      this.readyState = 0;
+      sockets.push(this);
+      queueMicrotask(() => {
+        if (this.readyState !== 0) return;
+        this.readyState = 1;
+        this.onopen?.();
+      });
+    }
+    send(bytes) {
+      const data = bytes instanceof Uint8Array ? bytes : new Uint8Array(bytes);
+      const type = data[0] >>> 4;
+      if (type === 1) {
+        let offset = 1;
+        while (data[offset] & 0x80) offset += 1;
+        offset += 1;
+        const protocolLength = (data[offset] << 8) | data[offset + 1];
+        offset += 2 + protocolLength + 4;
+        const clientLength = (data[offset] << 8) | data[offset + 1];
+        this.clientId = new TextDecoder().decode(
+          data.subarray(offset + 2, offset + 2 + clientLength),
+        );
+        const connack = new Uint8Array([0x20, 0x02, 0, 0]);
+        queueMicrotask(() => this.onmessage?.({ data: connack.slice().buffer }));
+        return;
+      }
+      if (type === 3) {
+        for (const peer of sockets) {
+          if (peer === this || peer.readyState !== 1) continue;
+          queueMicrotask(() => peer.onmessage?.({ data: data.slice().buffer }));
+        }
+      }
+    }
+    close() {
+      this.readyState = 3;
+      this.onclose?.();
+    }
+  }
+  globalThis.WebSocket = FakeWebSocket;
+  const wait = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
+  const waitFor = async (predicate, label) => {
+    const end = Date.now() + 4000;
+    while (Date.now() < end) {
+      if (predicate()) return;
+      await wait(10);
+    }
+    throw new Error(`timeout: ${label}`);
+  };
+  const emptyState = () => ({ decks: [], cards: [], materials: [], revlog: [] });
+  const received = [];
+  const receiver = createRealtimeSyncSession({
+    uid,
+    email: 'race@example.com',
+    deviceId: 'device-a',
+    getLocalState: emptyState,
+    onRemoteState: async (state, meta) => { received.push({ state, meta }); },
+  });
+  const senderSession = createRealtimeSyncSession({
+    uid,
+    email: 'race@example.com',
+    deviceId: 'device-b',
+    getLocalState: emptyState,
+    onRemoteState: async () => {},
+  });
+  let senderSocket;
+  const sendPacked = (ctx, packed, chunksFirst = false) => {
+    const topics = getRelayPacketTopics(ctx.baseTopic, packed.deviceId);
+    const sendMeta = () => senderSocket.send(
+      buildMqttPublishPacket(topics.meta, packed.encryptedMeta, true),
+    );
+    const sendChunk = (index) => senderSocket.send(
+      buildMqttPublishPacket(topics.chunk(index), packed.encryptedChunks[index], true),
+    );
+    if (chunksFirst) {
+      for (let i = packed.encryptedChunks.length - 1; i >= 0; i -= 1) sendChunk(i);
+      sendMeta();
+    } else {
+      sendMeta();
+      for (let i = packed.encryptedChunks.length - 1; i >= 0; i -= 1) sendChunk(i);
+    }
+  };
+  try {
+    await waitFor(() => receiver.isConnected() && senderSession.isConnected(), 'conexão');
+    senderSocket = sockets.find((socket) => socket.clientId?.includes('device-b') && socket.readyState === 1);
+    assert.ok(senderSocket, 'socket do aparelho de origem identificado');
+    const ctx = await deriveAccountRelayContext(uid, 'race@example.com', pairing);
+    let seed = 0x12345678;
+    const payload = Array.from({ length: 12000 }, () => {
+      seed = (seed * 1664525 + 1013904223) >>> 0;
+      return seed.toString(36);
+    }).join('|');
+    const first = await packStateIntoEncryptedChunks(
+      ctx.aesKey,
+      { ...emptyState(), marker: 'first', payload },
+      100,
+      'device-b',
+    );
+    assert.ok(first.totalChunks > 1, 'o teste precisa de múltiplos fragmentos');
+    sendPacked(ctx, first, true);
+    await waitFor(() => received.length === 1, 'fragmentos fora de ordem');
+    assert.equal(received[0].state.marker, 'first');
+
+    sendPacked(ctx, first);
+    await wait(120);
+    assert.equal(received.length, 1, 'replay não reaplica o pacote');
+
+    const second = await packStateIntoEncryptedChunks(
+      ctx.aesKey,
+      { ...emptyState(), marker: 'second' },
+      100,
+      'device-b',
+    );
+    assert.notEqual(second.packetId, first.packetId);
+    sendPacked(ctx, second);
+    await wait(120);
+    assert.equal(received.length, 1, 'mesma revisão com packetId diferente não substitui pacote aplicado');
+  } finally {
+    receiver.destroy();
+    senderSession.destroy();
+    for (const socket of sockets) socket.readyState = 3;
+    globalThis.WebSocket = previousWebSocket;
+  }
+});
+
+await test('80. Contadores numéricos legados e restaurações da lixeira não reutilizam IDs', async () => {
+  const { ensureStableSyncIds } = await import('../js/core/state-merge.js');
+  const { restoreDeckFromTrash, restoreMaterialFromTrash } = await import('../js/core/trash-bin.js');
+  const legacy = {
+    decks: [{ id: 10, uid: 'deck-legacy-10', slug: 'deck-legacy-10-slug', title: 'Legado' }],
+    cards: [{ id: 20, deck_id: 10, uid: 'card-legacy-20', front: 'P', back: 'R' }],
+    materials: [{ id: 30, uid: 'mat-legacy-30', title: 'M', folder: '', kind: 'markdown' }],
+    revlog: [{ id: 40, card_id: 20, card_uid: 'card-legacy-20', rev_uid: 'rev-legacy-40', reviewed_at_ms: 1 }],
+    nextDeckId: 1,
+    nextCardId: 1,
+    nextMaterialId: 1,
+    nextRevlogId: 1,
+  };
+  ensureStableSyncIds(legacy);
+  assert.equal(legacy.nextDeckId, 11);
+  assert.equal(legacy.nextCardId, 21);
+  assert.equal(legacy.nextMaterialId, 31);
+  assert.equal(legacy.nextRevlogId, 41);
+
+  const now = Date.now();
+  const restoredState = {
+    decks: [{ id: 5, uid: 'existing-deck', slug: 'existing-deck-slug', title: 'Existente' }],
+    cards: [{ id: 5, deck_id: 5, uid: 'existing-card', front: 'Existente', back: 'R' }],
+    materials: [{ id: 7, uid: 'existing-material', title: 'Existente', folder: '', kind: 'markdown' }],
+    trash: {
+      decks: [{
+        trash_id: 'trash-deck-test',
+        deleted_at_ms: now,
+        deck: { id: 5, title: 'Restaurado' },
+        cards: [{ id: 5, front: 'Restaurado', back: 'R' }],
+      }],
+      cards: [],
+      materials: [{
+        trash_material_id: 'trash-material-test',
+        deleted_at_ms: now,
+        id: 7,
+        title: 'Material restaurado',
+        folder: '',
+        kind: 'markdown',
+      }],
+    },
+  };
+  const restoredDeck = restoreDeckFromTrash(restoredState, 'trash-deck-test', now);
+  assert.equal(restoredDeck.deck.id, 6);
+  assert.equal(restoredDeck.restoredCardsCount, 1);
+  assert.equal(restoredState.cards.at(-1).id, 6);
+  assert.equal(restoredState.nextDeckId, 7);
+  assert.equal(restoredState.nextCardId, 7);
+  const restoredMaterial = restoreMaterialFromTrash(restoredState, 'trash-material-test', now);
+  assert.equal(restoredMaterial.material.id, 8);
+  assert.equal(restoredState.nextMaterialId, 9);
+  assert.equal(new Set(restoredState.cards.map((card) => card.id)).size, restoredState.cards.length);
+  assert.ok(restoredState.cards.every((card) => Number.isSafeInteger(card.id)));
+});
+
+await test('81. APKG rejeita excesso de cartões e pula mídia grande antes da extração', async () => {
+  const { getSqlEngine } = await import('../js/apkg/apkg-utils.js');
+  const { importApkgInBrowser } = await import('../js/apkg/apkg-import.js');
+  const SQL = await getSqlEngine();
+  const makeDatabase = (count) => {
+    const db = new SQL.Database();
+    db.run(`
+      CREATE TABLE col (crt REAL, models TEXT, decks TEXT);
+      CREATE TABLE decks (id INTEGER, name TEXT);
+      CREATE TABLE notes (id INTEGER PRIMARY KEY, mid INTEGER, flds TEXT, tags TEXT);
+      CREATE TABLE cards (
+        id INTEGER PRIMARY KEY, nid INTEGER, did INTEGER, ord INTEGER, type INTEGER,
+        queue INTEGER, due INTEGER, flags INTEGER, ivl INTEGER, factor INTEGER,
+        reps INTEGER, lapses INTEGER, data TEXT
+      );
+      INSERT INTO col VALUES (1, '{}', '{}');
+      INSERT INTO decks VALUES (1, 'Limite');
+      INSERT INTO notes VALUES (1, 1, 'Pergunta\x1fResposta', '');
+      WITH RECURSIVE cnt(x) AS (
+        SELECT 1 UNION ALL SELECT x + 1 FROM cnt WHERE x < ${count}
+      ) INSERT INTO cards
+      SELECT x, 1, 1, 0, 0, 0, 0, 0, 0, 2500, 0, 0, '{}' FROM cnt;
+    `);
+    const bytes = db.export();
+    db.close();
+    return bytes;
+  };
+
+  const rowZip = new globalThis.JSZip();
+  rowZip.file('collection.anki2', makeDatabase(15001));
+  const rowBuffer = await rowZip.generateAsync({ type: 'arraybuffer' });
+  await assert.rejects(
+    () => importApkgInBrowser(rowBuffer),
+    /15\.001|limite seguro/i,
+    'Acima do limite, a importação é rejeitada em vez de truncar silenciosamente',
+  );
+
+  const mediaZip = new globalThis.JSZip();
+  mediaZip.file('collection.anki2', makeDatabase(1));
+  mediaZip.file('media', JSON.stringify({ 0: 'large.bin' }));
+  mediaZip.file('0', new Uint8Array(15 * 1024 * 1024 + 1));
+  const mediaBuffer = await mediaZip.generateAsync({ type: 'arraybuffer', compression: 'DEFLATE' });
+  const originalLoad = globalThis.JSZip.loadAsync;
+  let largeExtracted = false;
+  globalThis.JSZip.loadAsync = async (...args) => {
+    const loaded = await originalLoad(...args);
+    const large = loaded.file('0');
+    if (large) {
+      const originalAsync = large.async.bind(large);
+      large.async = (...asyncArgs) => {
+        largeExtracted = true;
+        return originalAsync(...asyncArgs);
+      };
+    }
+    return loaded;
+  };
+  try {
+    const result = await importApkgInBrowser(mediaBuffer);
+    assert.equal(largeExtracted, false, 'entrada grande não deve ser extraída');
+    assert.ok(result.stats.skippedLargeMediaCount >= 1);
+  } finally {
+    globalThis.JSZip.loadAsync = originalLoad;
+  }
+
+  // Sem tamanho declarado, o banco não pode passar por extração "ciega".
+  const unknownDbZip = new globalThis.JSZip();
+  unknownDbZip.file('collection.anki2', makeDatabase(1));
+  const unknownDbBuffer = await unknownDbZip.generateAsync({ type: 'arraybuffer' });
+  const originalUnknownDbLoad = globalThis.JSZip.loadAsync;
+  let unknownDbExtracted = false;
+  globalThis.JSZip.loadAsync = async (...args) => {
+    const loaded = await originalUnknownDbLoad(...args);
+    const chosen = loaded.file('collection.anki2');
+    chosen._data.uncompressedSize = undefined;
+    const originalAsync = chosen.async.bind(chosen);
+    chosen.async = (...asyncArgs) => {
+      unknownDbExtracted = true;
+      return originalAsync(...asyncArgs);
+    };
+    return loaded;
+  };
+  try {
+    await assert.rejects(
+      () => importApkgInBrowser(unknownDbBuffer),
+      /tamanho declarado|limite/i,
+      'Banco sem metadados confiáveis é rejeitado antes de async()',
+    );
+    assert.equal(unknownDbExtracted, false);
+  } finally {
+    globalThis.JSZip.loadAsync = originalUnknownDbLoad;
+  }
+
+  // Mídia sem metadados também é descartada, em vez de ser descompactada.
+  const unknownMediaZip = new globalThis.JSZip();
+  unknownMediaZip.file('collection.anki2', makeDatabase(1));
+  unknownMediaZip.file('media', JSON.stringify({ 0: 'unknown.bin' }));
+  unknownMediaZip.file('0', new Uint8Array([1, 2, 3]));
+  const unknownMediaBuffer = await unknownMediaZip.generateAsync({ type: 'arraybuffer' });
+  const originalUnknownMediaLoad = globalThis.JSZip.loadAsync;
+  let unknownMediaExtracted = false;
+  globalThis.JSZip.loadAsync = async (...args) => {
+    const loaded = await originalUnknownMediaLoad(...args);
+    const media = loaded.file('0');
+    media._data.uncompressedSize = undefined;
+    const originalAsync = media.async.bind(media);
+    media.async = (...asyncArgs) => {
+      unknownMediaExtracted = true;
+      return originalAsync(...asyncArgs);
+    };
+    return loaded;
+  };
+  try {
+    const result = await importApkgInBrowser(unknownMediaBuffer);
+    assert.equal(unknownMediaExtracted, false, 'Mídia sem tamanho declarado não é extraída');
+    assert.ok(result.stats.skippedLargeMediaCount >= 1);
+  } finally {
+    globalThis.JSZip.loadAsync = originalUnknownMediaLoad;
+  }
+});
+
+await test('82. FSRS, datas civis e Férias rejeitam entradas inválidas sem mutar o estado', async () => {
+  const {
+    autoGradePerformance,
+    calculateRetrievability,
+    getLocalDateKey,
+    scheduleCard,
+  } = await import('../js/core/fsrs.js');
+  const { parseLocalIsoDateMs } = await import('../js/core/exam-planner.js');
+  const { pauseStudyQueue, resumeStudyQueue } = await import('../js/core/vacation-mode.js');
+  const now = Date.now();
+
+  for (const rating of [NaN, undefined, 'abc', 0, 5, 2.5]) {
+    assert.throws(() => scheduleCard({ state: 'new' }, rating, now), RangeError);
+  }
+  for (const accuracy of ['abc', NaN, Infinity, -1, 2]) {
+    assert.throws(
+      () => autoGradePerformance({ correct: true, accuracy, responseTimeMs: 1000 }),
+      RangeError,
+    );
+  }
+  const malformedCard = {
+    state: 'review', stability: 2, difficulty: 5, last_review_ms: 'abc', reps: 2,
+  };
+  assert.throws(() => scheduleCard(malformedCard, 3, now), RangeError);
+  assert.throws(() => calculateRetrievability(malformedCard, now), RangeError);
+  assert.throws(() => getLocalDateKey(NaN), RangeError);
+  const legacyTimestamp = scheduleCard(
+    { ...malformedCard, last_review_ms: '0' },
+    3,
+    now,
+  );
+  assert.ok(Number.isFinite(legacyTimestamp.due_ms));
+  assert.ok(Number.isFinite(legacyTimestamp.interval_days));
+
+  assert.equal(parseLocalIsoDateMs('2026-02-31'), null);
+  assert.equal(parseLocalIsoDateMs('2023-02-29'), null);
+  assert.ok(Number.isFinite(parseLocalIsoDateMs('2024-02-29')));
+
+  const invalidVacation = { profile: { streak_days: 2 }, cards: [] };
+  assert.throws(() => pauseStudyQueue(invalidVacation, 'abc', now), RangeError);
+  assert.equal(invalidVacation.vacation, undefined);
+  pauseStudyQueue(invalidVacation, 2, now);
+  assert.equal(invalidVacation.vacation.active, true);
+  assert.ok(Number.isFinite(invalidVacation.vacation.untilMs));
+  invalidVacation.vacation.startedAtMs = 'abc';
+  assert.throws(() => resumeStudyQueue(invalidVacation, now + 1000), RangeError);
+
+  const boot = await (await fetch('/api/bootstrap')).json();
+  const card = boot.decks.flatMap((deck) => deck.cards || [])[0] ||
+    (await (await fetch(`/api/decks/${boot.decks[0].id}/cards`)).json()).cards[0];
+  assert.ok(card, 'A suíte precisa de um cartão para validar a API de revisão');
+  const before = JSON.stringify(await loadStateAsync());
+  for (const extra of [{ manualRating: 'abc' }, { accuracy: 'abc' }]) {
+    const response = await fetch('/api/review', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ cardId: card.id, rating: 3, ...extra }),
+    });
+    assert.equal(response.status, 400);
+    assert.equal(JSON.stringify(await loadStateAsync()), before, 'Requisição inválida não pode mutar o estado');
+  }
+});
+
+await test('83. Mesclagem usa UID, preserva itens distintos e quarantine órfãos sem perda silenciosa', async () => {
+  const { mergeAccountStatesBidirectional } = await import('../js/core/state-merge.js');
+  const emptyState = () => ({
+    profile: {},
+    decks: [],
+    cards: [],
+    materials: [],
+    revlog: [],
+    materialFolders: [],
+    trash: { decks: [], cards: [], materials: [] },
+  });
+  const local = emptyState();
+  local.decks.push(
+    { id: 1, uid: 'deck-local-a', slug: 'mesmo-slug', title: 'Mesmo', updated_at_ms: 1 },
+    { id: 2, uid: 'deck-local-b', slug: 'outro-slug', title: 'Mesmo', updated_at_ms: 1 },
+  );
+  local.materials.push(
+    { id: 1, uid: 'mat-local-a', folder: 'Pasta', title: 'Material', kind: 'markdown', updated_at_ms: 1 },
+  );
+  const remote = emptyState();
+  remote.decks.push({
+    id: 99,
+    uid: 'deck-remote-c',
+    slug: 'mesmo-slug',
+    title: 'Mesmo',
+    updated_at_ms: 2,
+    legacyUid: 'legacy-deck:Mesmo:0',
+  });
+  remote.materials.push(
+    { id: 99, uid: 'mat-remote-b', folder: 'Pasta', title: 'Material', kind: 'markdown', updated_at_ms: 2 },
+  );
+  remote.cards.push({
+    id: 99,
+    uid: 'card-orphan-remote',
+    deck_id: 999999,
+    front: 'Não pode ser descartado',
+    back: 'Quarentena',
+  });
+
+  mergeAccountStatesBidirectional(local, remote);
+  assert.equal(local.decks.length, 3, 'Título/slug/alias legado não pode fundir UIDs distintos');
+  assert.ok(local.decks.some((deck) => deck.uid === 'deck-remote-c'));
+  assert.equal(new Set(local.decks.map((deck) => deck.slug)).size, 3, 'Slugs finais são únicos');
+  assert.equal(local.materials.length, 2, 'Materiais com mesmo título/UID distinto são preservados');
+  assert.equal(local.quarantinedCards.length, 1, 'Cartão sem baralho vai para quarentena');
+  assert.equal(local.quarantinedCards[0].uid, 'card-orphan-remote');
+});
+
+await test('84. Rotas mutantes rejeitam referências/token inválidos sem alterar o estado', async () => {
+  const boot = await (await globalThis.fetch('/api/bootstrap')).json();
+  const deck = boot.decks[0];
+  const cards = (await (await globalThis.fetch(`/api/decks/${deck.id}/cards`)).json()).cards;
+  const card = cards[0];
+  assert.ok(card, 'A suíte precisa de um cartão existente');
+
+  const expectUnchanged = async (request, expectedStatus) => {
+    const before = await loadStateAsync();
+    const response = await globalThis.fetch(request.url, request.init);
+    assert.equal(response.status, expectedStatus, await response.clone().text());
+    assert.deepEqual(await loadStateAsync(), before, 'Requisição rejeitada não pode mutar o estado');
+  };
+
+  await expectUnchanged({
+    url: '/api/cards/999999999/taught',
+    init: { method: 'POST' },
+  }, 404);
+  await expectUnchanged({
+    url: `/api/cards/${card.id}`,
+    init: {
+      method: 'PUT',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ deck_id: 999999999 }),
+    },
+  }, 404);
+  await expectUnchanged({
+    url: '/api/cards/batch',
+    init: {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ cardIds: [card.id], action: 'move', targetDeckId: 999999999 }),
+    },
+  }, 404);
+  await expectUnchanged({
+    url: '/api/occlusion-cards',
+    init: {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ deckId: 999999999, cards: [{ front: 'P', back: 'R' }] }),
+    },
+  }, 404);
+  await expectUnchanged({
+    url: '/api/profile',
+    init: {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', 'X-Farolingo-Api-Token': 'invalid' },
+      body: '{}',
+    },
+  }, 403);
+
+  const beforeProfile = (await loadStateAsync()).profile;
+  const profileResponse = await globalThis.fetch('/api/profile', {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({
+      name: 'Preferências válidas',
+      xp_total: 777777,
+      xp_today: 54321,
+      streak_days: 99,
+      last_study_date: '2099-01-01',
+      isAdmin: true,
+    }),
+  });
+  assert.equal(profileResponse.status, 200);
+  const afterProfile = (await loadStateAsync()).profile;
+  for (const key of ['xp_total', 'xp_today', 'streak_days', 'last_study_date']) {
+    assert.equal(afterProfile[key], beforeProfile[key], `${key} não pode ser atribuído pelo cliente`);
+  }
+  assert.notEqual(afterProfile.isAdmin, true, 'Papel administrativo não é aceito pelo perfil local');
+});
+
+await test('85. Backup completo e JSON preservam estado, referências e capitalização', async () => {
+  const { createFullStateBackup, parseFullStateBackup } = await import('../js/core/backup.js');
+  const { exportHierarchicalDecksJson, parseHierarchicalDecksJson } = await import(
+    '../js/core/json-deck-importer.js'
+  );
+  const state = {
+    profile: { xp_total: 12, streak_days: 2 },
+    decks: [{ id: 1, uid: 'deck-backup', slug: 'deck-backup', title: 'Foo' }],
+    cards: [{ id: 1, uid: 'card-backup', deck_id: 1, front: 'P', back: 'R' }],
+    revlog: [{ id: 1, rev_uid: 'rev-backup', card_id: 1, card_uid: 'card-backup', rating: 3 }],
+    materials: [{ id: 1, uid: 'mat-backup', title: 'M', folder: '', kind: 'markdown' }],
+    trash: { decks: [], cards: [], materials: [] },
+  };
+  const backup = createFullStateBackup(state, 1700000000000);
+  assert.equal(backup.format, 'farolingo-backup-v1');
+  assert.deepEqual(parseFullStateBackup(backup), state, 'Round-trip completo preserva o estado');
+  const invalid = structuredClone(state);
+  invalid.cards[0].deck_id = 999999;
+  assert.throws(
+    () => parseFullStateBackup({ format: 'farolingo-backup-v1', state: invalid }),
+    /referências|inválid/i,
+    'Backup com referência órfã é rejeitado',
+  );
+
+  const hierarchy = exportHierarchicalDecksJson(
+    [
+      { id: 1, uid: 'deck-foo-upper', title: 'Foo' },
+      { id: 2, uid: 'deck-foo-lower', title: 'foo' },
+    ],
+    [
+      { id: 1, uid: 'card-upper', deck_id: 1, front: 'first', back: 'um' },
+      { id: 2, uid: 'card-lower', deck_id: 2, front: 'second', back: 'dois' },
+    ],
+  );
+  const parsed = parseHierarchicalDecksJson(hierarchy);
+  assert.equal(parsed.ok, true);
+  assert.equal(parsed.totalDecks, 2, 'Foo e foo não são fundidos');
+  assert.equal(parsed.totalCards, 2, 'Nenhum cartão é perdido por capitalização');
+  assert.deepEqual(new Set(parsed.decks.map((deck) => deck.path)), new Set(['Foo', 'foo']));
+
+  const exportedResponse = await globalThis.fetch('/api/backup/export');
+  assert.equal(exportedResponse.status, 200);
+  const exported = await exportedResponse.json();
+  const importedResponse = await globalThis.fetch('/api/backup/import', {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({ mode: 'merge', snapshot: exported }),
+  });
+  assert.equal(importedResponse.status, 200, await importedResponse.clone().text());
+});
+
+await test('86. Sandbox acepta somente iframe exato, origem opaca, canal e envelope válido', async () => {
+  const { isTrustedSandboxMessage } = await import('../js/utils/sandbox-message.js');
+  const frame = { name: 'expected-frame' };
+  const otherFrame = { name: 'other-frame' };
+  const message = {
+    version: 1,
+    channelId: 'channel-random-256-bit',
+    type: 'FAROLINGO_COMPLETE',
+    payload: { correct: true },
+  };
+  const event = (patch = {}) => ({
+    source: frame,
+    origin: 'null',
+    data: message,
+    ...patch,
+  });
+  const options = { channelId: message.channelId, inlineWindow: frame };
+  assert.equal(isTrustedSandboxMessage(event(), options), true);
+  assert.equal(isTrustedSandboxMessage(event({ source: null }), options), false);
+  assert.equal(isTrustedSandboxMessage(event({ source: otherFrame }), options), false);
+  assert.equal(isTrustedSandboxMessage(event({ origin: 'https://evil.example' }), options), false);
+  assert.equal(isTrustedSandboxMessage(event({ data: { ...message, channelId: 'guessed' } }), options), false);
+  assert.equal(isTrustedSandboxMessage(event({ data: { ...message, version: 2 } }), options), false);
+  assert.equal(isTrustedSandboxMessage(event({ data: [] }), options), false);
+  assert.equal(isTrustedSandboxMessage(event({ data: { ...message, type: 'UNKNOWN' } }), options), false);
+
+  const runnerSrc = fs.readFileSync(path.join(ROOT, 'js/components/html-sandbox-runner.js'), 'utf8');
+  const playerSrc = fs.readFileSync(path.join(ROOT, 'js/views/guided-session-player.js'), 'utf8');
+  assert.ok(runnerSrc.includes('isTrustedSandboxMessage(event'), 'Runner usa a validação pura testada');
+  assert.ok(playerSrc.includes("payload.source !== 'user'") && playerSrc.includes('payload.automatic !== false'), 'Somente gesto manual pode alterar revisão');
+});
+
+await test('87. CSP remove script inline/blob do documento e preserva OAuth same-origin', async () => {
+  const indexSrc = fs.readFileSync(path.join(ROOT, 'index.html'), 'utf8');
+  const csp = indexSrc.match(/http-equiv="Content-Security-Policy"\s+content="([^"]+)"/)?.[1] || '';
+  assert.ok(csp.includes("default-src 'self'"));
+  assert.ok(csp.includes("script-src 'self'"));
+  const scriptDirective = csp.match(/script-src ([^;]+)/)?.[1] || '';
+  assert.ok(!scriptDirective.includes('unsafe-inline') && !scriptDirective.includes('blob:'));
+  const frameDirective = csp.match(/frame-src ([^;]+)/)?.[1] || '';
+  assert.ok(!frameDirective.includes('blob:') && !frameDirective.includes('data:'));
+  assert.ok(csp.includes("object-src 'none'") && csp.includes("base-uri 'none'"));
+
+  const { SANDBOX_CSP_META } = await import('../js/utils/html-sanitizer.js');
+  assert.ok(SANDBOX_CSP_META.includes("worker-src 'none'"));
+  assert.ok(SANDBOX_CSP_META.includes("frame-src 'none'"));
+  assert.ok(SANDBOX_CSP_META.includes("connect-src 'none'"));
+
+  const bridgeSrc = fs.readFileSync(path.join(ROOT, 'js/google-auth-bridge.js'), 'utf8');
+  assert.ok(bridgeSrc.includes('fetch(`/__farolingo_oauth_bridge?sid='), 'OAuth usa a ponte relativa same-origin');
+  assert.ok(bridgeSrc.includes('signInWithPopup'), 'Fluxo Google popup é preservado');
+  assert.ok(!bridgeSrc.includes('userJson}'), 'Credenciais não são colocadas na URL do Intent');
+});
+
+await test('88. Importação preserva UIDs, caminhos exatos e rejeita referências sem mutação', async () => {
+  const { exportHierarchicalDecksJson, parseHierarchicalDecksJson } = await import(
+    '../js/core/json-deck-importer.js'
+  );
+  const { commitParsedHierarchicalDecks } = await import('../js/api/routes/17-json-decks.js');
+
+  const exported = exportHierarchicalDecksJson(
+    [
+      { id: 101, uid: 'identity-same-a', title: 'Identity::Same' },
+      { id: 102, uid: 'identity-same-b', title: 'Identity::Same' },
+      { id: 103, uid: 'identity-foo-upper', title: 'Identity::Foo' },
+      { id: 104, uid: 'identity-foo-lower', title: 'Identity::foo' },
+    ],
+    [
+      { id: 101, uid: 'identity-card-a', deck_id: 101, front: 'mesma', back: 'A' },
+      { id: 102, uid: 'identity-card-b', deck_id: 102, front: 'mesma', back: 'B' },
+      { id: 103, uid: 'identity-card-upper', deck_id: 103, front: 'maiúscula', back: 'F' },
+      { id: 104, uid: 'identity-card-lower', deck_id: 104, front: 'minúscula', back: 'f' },
+    ],
+  );
+  const parsed = parseHierarchicalDecksJson(exported, { validateReferences: true });
+  assert.equal(parsed.ok, true);
+  assert.equal(parsed.totalDecks, 4, 'Mesmo caminho com UIDs distintos gera quatro baralhos');
+  assert.equal(parsed.totalCards, 4, 'Cartões com a mesma frente não são fundidos');
+  assert.deepEqual(
+    new Set(parsed.decks.map((deck) => deck.path)),
+    new Set(['Identity::Same', 'Identity::Foo', 'Identity::foo']),
+    'Foo e foo permanecem diferentes',
+  );
+  for (const [deckUid, cardUid, front] of [
+    ['identity-same-a', 'identity-card-a', 'mesma'],
+    ['identity-same-b', 'identity-card-b', 'mesma'],
+    ['identity-foo-upper', 'identity-card-upper', 'maiúscula'],
+    ['identity-foo-lower', 'identity-card-lower', 'minúscula'],
+  ]) {
+    const deck = parsed.decks.find((item) => item.uid === deckUid);
+    assert.ok(deck, `Baralho ${deckUid} foi preservado`);
+    assert.equal(deck.cards.length, 1);
+    assert.equal(deck.cards[0].uid, cardUid);
+    assert.equal(deck.cards[0].front, front);
+  }
+
+  const cloze = parseHierarchicalDecksJson(
+    {
+      decks: [
+        {
+          uid: 'cloze-deck',
+          title: 'Identity::Cloze',
+          cards: [
+            { uid: 'cloze-note', front: '{{c1::A}} e {{c2::B}}', back: 'A e B' },
+          ],
+        },
+      ],
+    },
+    { validateReferences: true },
+  );
+  const clozeState = { nextDeckId: 1, nextCardId: 1, decks: [], cards: [] };
+  commitParsedHierarchicalDecks(clozeState, cloze, { nowMs: 1000 });
+  assert.equal(clozeState.cards.length, 2, 'Cloze múltipla gera dois cartões');
+  assert.equal(new Set(clozeState.cards.map((card) => card.uid)).size, 2, 'Irmãos não reutilizam UID');
+  assert.equal(new Set(clozeState.cards.map((card) => card.note_id)).size, 1, 'Irmãos compartilham a nota');
+
+  const duplicate = parseHierarchicalDecksJson(
+    { decks: [{ title: 'Duplicate', cards: [{ uid: 'duplicate-card', front: 'a', back: 'a' }, { uid: 'duplicate-card', front: 'b', back: 'b' }] }] },
+    { validateReferences: true },
+  );
+  const duplicateState = { nextDeckId: 1, nextCardId: 1, decks: [], cards: [] };
+  const duplicateBefore = structuredClone(duplicateState);
+  assert.throws(
+    () => commitParsedHierarchicalDecks(duplicateState, duplicate, { nowMs: 1000 }),
+    /UID de cartão duplicado/,
+  );
+  assert.deepEqual(duplicateState, duplicateBefore, 'Colisão de UID não muda o estado');
+
+  const invalidDocument = {
+    decks: [{ id: 'known', uid: 'known-deck', title: 'Invalid::Deck' }],
+    cards: [{ deck_id: 'missing', front: 'inválido', back: 'inválido' }],
+  };
+  assert.equal(parseHierarchicalDecksJson(invalidDocument, { validateReferences: true }).ok, false);
+  const beforeRejectedRequest = JSON.stringify(await loadStateAsync());
+  const rejected = await globalThis.fetch('/api/import/json-decks', {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({ rawJson: invalidDocument }),
+  });
+  assert.equal(rejected.status, 400, await rejected.clone().text());
+  assert.equal(JSON.stringify(await loadStateAsync()), beforeRejectedRequest, 'Referência inválida não mutuou o estado');
+
+  const routeDocument = {
+    decks: [
+      { uid: 'route-deck-a', title: 'RouteIdentity::Same', cards: [{ cardUid: 'route-card-a', front: 'mesma', back: 'A' }] },
+      { uid: 'route-deck-b', title: 'RouteIdentity::Same', cards: [{ card_uid: 'route-card-b', front: 'mesma', back: 'B' }] },
+    ],
+  };
+  const imported = await globalThis.fetch('/api/import/json-decks', {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({ rawJson: routeDocument }),
+  });
+  assert.equal(imported.status, 200, await imported.clone().text());
+  let current = await loadStateAsync();
+  const routeDecks = current.decks.filter((deck) => ['route-deck-a', 'route-deck-b'].includes(deck.uid));
+  const routeCards = current.cards.filter((card) => ['route-card-a', 'route-card-b'].includes(card.uid));
+  assert.equal(routeDecks.length, 2, 'Rota criou dois baralhos com o mesmo caminho');
+  assert.equal(routeCards.length, 2, 'Rota preservou aliases de UID dos cartões');
+  const deckByUid = new Map(routeDecks.map((deck) => [deck.uid, deck]));
+  assert.equal(routeCards.find((card) => card.uid === 'route-card-a').deck_id, deckByUid.get('route-deck-a').id);
+  assert.equal(routeCards.find((card) => card.uid === 'route-card-b').deck_id, deckByUid.get('route-deck-b').id);
+
+  const reimported = await globalThis.fetch('/api/import/json-decks', {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({ rawJson: routeDocument }),
+  });
+  assert.equal(reimported.status, 200, await reimported.clone().text());
+  current = await loadStateAsync();
+  assert.equal(current.decks.filter((deck) => ['route-deck-a', 'route-deck-b'].includes(deck.uid)).length, 2);
+  assert.equal(current.cards.filter((card) => ['route-card-a', 'route-card-b'].includes(card.uid)).length, 2, 'Reimportação não duplica itens');
+
+  const caseDecks = {};
+  for (const title of ['RouteCase::Foo', 'RouteCase::foo']) {
+    const response = await globalThis.fetch('/api/decks', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ title }),
+    });
+    assert.equal(response.status, 200, await response.clone().text());
+    const data = await response.json();
+    caseDecks[title] = data.deck;
+  }
+  for (const title of ['RouteCase::Foo', 'RouteCase::foo']) {
+    const response = await globalThis.fetch('/api/cards', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ new_deck_title: title, front: `frente ${title}`, back: 'resposta' }),
+    });
+    assert.equal(response.status, 200, await response.clone().text());
+    const data = await response.json();
+    assert.equal(data.deckId, caseDecks[title].id, `${title} usa o deck de capitalização exata`);
+  }
+  assert.notEqual(caseDecks['RouteCase::Foo'].id, caseDecks['RouteCase::foo'].id);
+
+  const beforeAmbiguousRoute = JSON.stringify(await loadStateAsync());
+  const ambiguousRoute = await globalThis.fetch('/api/cards', {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({ new_deck_title: 'RouteIdentity::Same', front: 'ambíguo', back: 'não escolher' }),
+  });
+  assert.equal(ambiguousRoute.status, 409, await ambiguousRoute.clone().text());
+  assert.equal(JSON.stringify(await loadStateAsync()), beforeAmbiguousRoute, 'Caminho ambíguo não escolhe o primeiro deck');
+
+  const beforeInvalidNewDeck = JSON.stringify(await loadStateAsync());
+  const invalidNewDeck = await globalThis.fetch('/api/cards', {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({ new_deck_title: 'RouteCase::Invalid', front: '', back: 'sem frente' }),
+  });
+  assert.equal(invalidNewDeck.status, 400, await invalidNewDeck.clone().text());
+  assert.equal(JSON.stringify(await loadStateAsync()), beforeInvalidNewDeck, 'Validação ocorre antes de criar baralho');
+});
+
+await test('89. Sincronização e backup preservam órfãos, conflitos e capitalização sem duplicar quarentena', async () => {
+  const { mergeAccountStatesBidirectional } = await import('../js/core/state-merge.js');
+  const { validateStateIntegrity } = await import('../js/core/state-integrity.js');
+  const { createFullStateBackup, parseFullStateBackup } = await import('../js/core/backup.js');
+  const emptyState = () => ({
+    profile: {},
+    decks: [],
+    cards: [],
+    revlog: [],
+    materials: [],
+    materialFolders: [],
+    trash: { decks: [], cards: [], materials: [] },
+  });
+  const local = emptyState();
+  local.decks.push(
+    { id: 1, uid: 'local-upper', slug: 'shared-alias', title: 'Foo', updated_at_ms: 1 },
+    { id: 2, uid: 'local-lower', slug: 'local-lower', title: 'foo', updated_at_ms: 1 },
+  );
+  local.cards.push(
+    { id: 1, uid: 'local-card-upper', deck_id: 1, front: 'local upper', back: 'A', updated_at_ms: 1 },
+    { id: 2, uid: 'local-card-lower', deck_id: 2, front: 'local lower', back: 'B', updated_at_ms: 1 },
+  );
+  local.revlog.push({ rev_uid: 'local-revision', card_id: 1, card_uid: 'local-card-upper', reviewed_at_ms: 1, rating: 3 });
+
+  const remote = emptyState();
+  remote.decks.push(
+    { id: 10, uid: 'remote-upper', slug: 'shared-alias', title: 'Foo', updated_at_ms: 2 },
+    { id: 11, uid: 'remote-lower', slug: 'remote-lower', title: 'foo', updated_at_ms: 2 },
+  );
+  remote.cards.push(
+    { id: 10, uid: 'remote-card-upper', deck_id: 10, front: 'remote upper', back: 'C', updated_at_ms: 2 },
+    { id: 11, uid: 'remote-card-lower', deck_id: 11, front: 'remote lower', back: 'D', updated_at_ms: 2 },
+    { id: 12, uid: 'remote-orphan', deck_id: 999999, front: 'órfão', back: 'preservar', updated_at_ms: 2 },
+  );
+  remote.revlog.push({ rev_uid: 'remote-conflict', card_id: 10, card_uid: 'remote-card-lower', reviewed_at_ms: 2, rating: 3 });
+
+  mergeAccountStatesBidirectional(local, remote);
+  assert.equal(local.decks.length, 4, 'Aliases de título/slug não fundem UIDs diferentes');
+  assert.equal(new Set(local.decks.map((deck) => deck.uid)).size, 4);
+  assert.equal(local.decks.filter((deck) => deck.title === 'Foo').length, 2);
+  assert.equal(local.decks.filter((deck) => deck.title === 'foo').length, 2);
+  assert.equal(local.cards.filter((card) => card.uid === 'remote-orphan').length, 0);
+  assert.equal(local.quarantinedCards.filter((card) => card.uid === 'remote-orphan').length, 1);
+  assert.equal(local.quarantinedRevlog.filter((entry) => entry.rev_uid === 'remote-conflict').length, 1);
+  assert.deepEqual(validateStateIntegrity(local), [], 'Coleção ativa não retém referências inválidas');
+
+  const countsAfterFirstMerge = [local.decks.length, local.cards.length, local.quarantinedCards.length, local.quarantinedRevlog.length];
+  mergeAccountStatesBidirectional(local, remote);
+  assert.deepEqual(
+    [local.decks.length, local.cards.length, local.quarantinedCards.length, local.quarantinedRevlog.length],
+    countsAfterFirstMerge,
+    'Mesclar o mesmo estado remoto é idempotente',
+  );
+
+  const backupState = {
+    profile: { xp_total: 1 },
+    decks: [
+      { id: 1, uid: 'backup-upper', title: 'Foo' },
+      { id: 2, uid: 'backup-lower', title: 'foo' },
+    ],
+    cards: [
+      { id: 1, uid: 'backup-card-upper', deck_id: 1, front: 'P', back: 'R' },
+      { id: 2, uid: 'backup-card-lower', deck_id: 2, front: 'p', back: 'r' },
+    ],
+    revlog: [{ id: 1, rev_uid: 'backup-revision', card_id: 1, card_uid: 'backup-card-upper', rating: 3 }],
+    materials: [],
+    trash: { decks: [], cards: [], materials: [] },
+  };
+  const backup = createFullStateBackup(backupState, 1700000000000);
+  assert.deepEqual(parseFullStateBackup(backup), backupState, 'Backup mantém Foo/foo e referências');
+  const invalidBackup = structuredClone(backupState);
+  invalidBackup.revlog.push({ rev_uid: 'invalid-revision', card_id: 1, card_uid: 'missing-card', rating: 3 });
+  assert.throws(
+    () => parseFullStateBackup({ format: 'farolingo-backup-v1', state: invalidBackup }),
+    /referências|inválid/i,
+  );
+  const beforeInvalidBackup = JSON.stringify(await loadStateAsync());
+  const rejectedBackup = await globalThis.fetch('/api/backup/import', {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({ mode: 'replace', snapshot: { format: 'farolingo-backup-v1', state: invalidBackup } }),
+  });
+  assert.equal(rejectedBackup.status, 400, await rejectedBackup.clone().text());
+  assert.equal(JSON.stringify(await loadStateAsync()), beforeInvalidBackup, 'Backup inválido não mutuou o estado');
+});
+
+await test('90. Speed Mental reformula conceitos de toda a seleção e aceita metas maiores que o pool', async () => {
+  const {
+    evaluateMentalSpeedAnswer,
+    extractMentalConcepts,
+    isMentalSpeedCandidate,
+    materializeMentalQuestion,
+    prepareMentalSpeedPool,
+  } = await import('../js/core/mental-speed-engine.js');
+
+  const sourceCards = [
+    {
+      id: 9101,
+      title: 'Propriedade Comutativa',
+      front: 'O que garante a propriedade comutativa da adição?',
+      back: 'A ordem das parcelas não altera a soma.',
+      distractors: ['Agrupar inverte o sinal', 'Somar zero dobra', 'Depende dos parênteses'],
+    },
+    {
+      id: 9102,
+      title: 'Mitocôndria',
+      front: 'Qual organela produz ATP na respiração aeróbica?',
+      back: 'Mitocôndria.<br>• Usa oxigênio para produzir ATP.',
+      distractors: ['Cloroplasto', 'Lisossomo', 'Complexo de Golgi'],
+    },
+    {
+      id: 9103,
+      title: 'Porcentagem de cabeça',
+      front: 'Quanto é 15% de 80?',
+      back: '12',
+      is_mental_speed: true,
+      mental_answer: '12',
+      quiz_answer: '12',
+    },
+    { id: 9104, title: 'Suspenso', front: 'Não usar', back: 'Não usar', suspended: true },
+    { id: 9105, title: 'Interativo', front: 'Não usar', card_type: 'html_interactive' },
+    { id: 9106, title: 'Somente título, sem conteúdo' },
+    { id: 9108, title: 'Frente sem resposta', front: 'Pergunta sem resposta?' },
+    { id: 9109, back: 'Resposta sem pergunta' },
+  ];
+
+  const concepts = extractMentalConcepts(sourceCards);
+  assert.equal(concepts.length, 3, 'Todos os cartões elegíveis viram conceitos-base');
+  const pool = prepareMentalSpeedPool(sourceCards, 'random');
+  assert.deepEqual(
+    new Set(pool.map((card) => card.id)),
+    new Set([9101, 9102, 9103]),
+    'A ordenação não descarta conceitos da seleção',
+  );
+
+  const textual = concepts.find((card) => card.id === 9101);
+  const first = materializeMentalQuestion(textual, 0, 1, concepts);
+  const second = materializeMentalQuestion(textual, 1, 2, concepts);
+  assert.notEqual(first.front, textual.front, 'Não reproduz o enunciado literal do cartão');
+  assert.notEqual(first.front, second.front, 'Repetições mudam a formulação da questão');
+  assert.equal(first.isConceptual, true);
+  assert.equal(first.shortAnswer, second.shortAnswer, 'Reformular não inventar outro gabarito');
+  const textualCycle = Array.from({ length: 8 }, (_, index) =>
+    materializeMentalQuestion(textual, index, index + 1, concepts),
+  );
+  assert.equal(
+    new Set(textualCycle.map((question) => question.front)).size,
+    8,
+    'Ciclos posteriores não repetem literalmente a mesma reformulação',
+  );
+
+  const numericCard = {
+    id: 9107,
+    title: 'Porcentagem',
+    front: 'Quanto é 15% de 80?',
+    back: '12',
+    mental_answer: '12',
+    quiz_answer: '12',
+  };
+  const numericQuestions = Array.from({ length: 6 }, (_, index) =>
+    materializeMentalQuestion(numericCard, index, index + 1, []),
+  );
+  assert.ok(numericQuestions.every((question) => question.front !== numericCard.front));
+  assert.notEqual(numericQuestions[0].shortAnswer, '12');
+  assert.equal(new Set(numericQuestions.map((question) => question.front)).size, 6);
+  assert.ok(numericQuestions.every((question) => question.front.includes('%')));
+  const longNumericCycle = Array.from({ length: 30 }, (_, index) =>
+    materializeMentalQuestion(numericCard, index, index + 1, []),
+  );
+  assert.equal(
+    new Set(longNumericCycle.map((question) => question.front)).size,
+    longNumericCycle.length,
+    'Novas voltas numéricas não repetem literalmente a questão',
+  );
+  for (const [id, front, answer] of [
+    [9120, '3 × 4 = ?', '12'],
+    [9121, '12 ÷ 3 = ?', '4'],
+  ]) {
+    const card = { id, front, back: answer, mental_answer: answer, is_mental_speed: true };
+    const cycle = Array.from({ length: 20 }, (_, index) =>
+      materializeMentalQuestion(card, index, index + 1, []),
+    );
+    assert.equal(new Set(cycle.map((question) => question.front)).size, cycle.length);
+  }
+
+  const nativeCurrencyCard = {
+    id: 9116,
+    title: 'Desconto em moeda',
+    front: 'Quanto é o desconto de 20% em R$ 150?',
+    back: 'R$ 120',
+    mental_answer: 'R$ 120',
+    is_mental_speed: true,
+  };
+  const nativeCurrencyOriginal = materializeMentalQuestion(nativeCurrencyCard, 0, 1, []);
+  assert.equal(nativeCurrencyOriginal.front, nativeCurrencyCard.front);
+  assert.equal(nativeCurrencyOriginal.shortAnswer, 'R$ 120');
+  const nativeCurrencyMutation = materializeMentalQuestion(nativeCurrencyCard, 1, 2, []);
+  assert.ok(nativeCurrencyMutation.badgeMode.includes('Valores dinâmicos'));
+  assert.ok(nativeCurrencyMutation.front.includes('R$'));
+  assert.equal(nativeCurrencyMutation.shortAnswer, 'R$ 126');
+  assert.ok(nativeCurrencyMutation.fullBack.includes('sobre R$ 140'));
+  const nativeVariantCard = {
+    id: 9122,
+    front: 'Quanto é 15% de 80?',
+    back: '12',
+    mental_answer: '12',
+    is_mental_speed: true,
+    variants: [
+      { front: 'Quanto é 25% de 160?', back: '40', mental_answer: '40', quiz_answer: '40' },
+    ],
+  };
+  const nativeVariantCycle = Array.from({ length: 40 }, (_, index) =>
+    materializeMentalQuestion(nativeVariantCard, index, index + 1, []),
+  );
+  assert.equal(nativeVariantCycle[1].front, nativeVariantCard.variants[0].front, 'A variante salva é preservada na primeira passagem');
+  assert.equal(
+    new Set(nativeVariantCycle.map((question) => question.front)).size,
+    nativeVariantCycle.length,
+    'Mutações não colidem com variantes nativas já salvas',
+  );
+
+  const nativeDollarCard = {
+    ...nativeCurrencyCard,
+    front: 'Quanto é o desconto de 20% em US$ 150?',
+    back: 'US$ 120',
+    mental_answer: 'US$ 120',
+  };
+  const nativeDollarMutation = materializeMentalQuestion(nativeDollarCard, 1, 2, []);
+  assert.equal(nativeDollarMutation.shortAnswer, 'US$ 126', 'A mutação preserva a moeda US$');
+  assert.ok(nativeDollarMutation.fullBack.includes('sobre US$ 140'), 'A explicação preserva US$');
+  assert.equal(
+    evaluateMentalSpeedAnswer('120', {
+      shortAnswer: 'R$ 120',
+      quizAnswer: 'R$ 120',
+      fullBack: 'R$ 120',
+    }).correct,
+    true,
+    'A normalização de moeda não impede a validação numérica',
+  );
+
+  const unsupportedNumericCard = {
+    id: 9110,
+    title: 'Adição de cabeça',
+    front: 'Calcule o resultado de 7 + 5?',
+    back: '12',
+    mental_answer: '12',
+  };
+  const unsupportedNumericQuestion = materializeMentalQuestion(unsupportedNumericCard, 0, 1, []);
+  assert.equal(unsupportedNumericQuestion.shortAnswer, '12');
+  assert.ok(unsupportedNumericQuestion.front.includes('7 + 5'));
+  assert.ok(!unsupportedNumericQuestion.front.includes(unsupportedNumericCard.front));
+  assert.ok(!unsupportedNumericQuestion.front.includes('de é'));
+
+  const leakyNumericCard = {
+    id: 9123,
+    title: 'Cálculo',
+    front: 'Calcule 7 + 5, resultado 12?',
+    back: '12',
+    mental_answer: '12',
+  };
+  const leakyNumericCycle = Array.from({ length: 12 }, (_, index) =>
+    materializeMentalQuestion(leakyNumericCard, index, index + 1, []),
+  );
+  assert.ok(
+    leakyNumericCycle.every((question) => !question.front.includes('12')),
+    'Nenhuma reformulação nova expõe o gabarito no enunciado',
+  );
+  assert.equal(
+    new Set(leakyNumericCycle.map((question) => question.front)).size,
+    leakyNumericCycle.length,
+    'O fallback de segurança também varia entre os ciclos',
+  );
+
+  const commonWithVariant = {
+    ...numericCard,
+    id: 9111,
+    variants: [
+      {
+        front: 'Quanto é 25% de 160?',
+        mental_answer: '40',
+        quiz_answer: '40',
+        back: '40',
+      },
+    ],
+  };
+  const preservedVariant = materializeMentalQuestion(commonWithVariant, 1, 2, []);
+  assert.equal(preservedVariant.front, commonWithVariant.variants[0].front);
+  assert.equal(preservedVariant.shortAnswer, '40');
+
+  const commonStepCard = {
+    id: 9112,
+    title: 'Resolução em etapas',
+    front: 'Quanto é 15% de 80?',
+    back: '12',
+    mental_steps: [
+      { prompt: 'Etapa 1: qual é 10% de 80?', answer: '8' },
+      { prompt: 'Etapa 2: qual é o resultado?', answer: '12' },
+    ],
+  };
+  const commonStepQuestion = materializeMentalQuestion(commonStepCard, 0, 1, []);
+  assert.equal(commonStepQuestion.isMultiStep, true);
+  assert.equal(commonStepQuestion.steps.length, 2);
+  assert.equal(commonStepQuestion.shortAnswer, '12');
+  assert.equal(commonStepQuestion.front, commonStepCard.front, 'O problema principal de etapas explícitas não é reformulado');
+  assert.equal(commonStepQuestion.badgeMode.includes('Valores dinâmicos'), false);
+  assert.deepEqual(
+    commonStepQuestion.steps.map((step) => [step.prompt, step.answer]),
+    commonStepCard.mental_steps.map((step) => [step.prompt, step.answer]),
+    'Etapas explícitas são preservadas sem mutação numérica',
+  );
+
+  const headerStepCard = {
+    id: 9117,
+    front: 'Resolva',
+    back: 'Resolução:<br>1) 10% de 80 = 8<br>2) resultado = 12',
+    mental_steps: JSON.stringify([
+      { prompt: 'Etapa 1', answer: '8' },
+      { prompt: 'Etapa 2', answer: '12' },
+    ]),
+  };
+  const headerStepQuestion = materializeMentalQuestion(headerStepCard, 0, 1, []);
+  assert.equal(headerStepQuestion.shortAnswer, '12', 'A última etapa explícita prevalece sobre o cabeçalho do verso');
+  assert.equal(headerStepQuestion.steps.length, 2, 'Etapas em JSON também são preservadas sem hidratação');
+  assert.ok(!headerStepQuestion.front.includes('Resolva = ?'), 'Enunciado verbal não vira cálculo malformado');
+
+  const clozeHeaderCard = {
+    id: 9118,
+    front: 'Complete',
+    back: 'Capital do Brasil',
+    cloze_sentence: '{{c1::Brasília}} é a capital?',
+    cloze_target: 'Brasília',
+  };
+  assert.equal(
+    materializeMentalQuestion(clozeHeaderCard, 0, 1, []).shortAnswer,
+    'Brasília',
+    'O target explícito de cloze prevalece sobre uma primeira linha ambígua',
+  );
+  const clozeCycle = Array.from({ length: 8 }, (_, index) =>
+    materializeMentalQuestion(clozeHeaderCard, index, index + 1, []),
+  );
+  assert.equal(
+    new Set(clozeCycle.map((question) => question.front)).size,
+    clozeCycle.length,
+    'Lacunas rápidas e reformulações não repetem o mesmo texto nos ciclos',
+  );
+
+  const titleWithAnswer = { id: 9113, title: 'Capital', mental_answer: 'Brasília' };
+  const titleQuestion = materializeMentalQuestion(titleWithAnswer, 0, 1, []);
+  assert.ok(titleQuestion.front, 'Título + resposta gera uma pergunta válida mesmo sem front');
+  assert.equal(titleQuestion.shortAnswer, 'Brasília');
+
+  const answerOnBothSides = {
+    id: 9115,
+    title: 'Organela',
+    front: 'A mitocôndria produz ATP?',
+    back: 'Mitocôndria.<br>• Usa oxigênio para produzir ATP.',
+  };
+  const safeCloze = materializeMentalQuestion(answerOnBothSides, 1, 2, []);
+  assert.ok(
+    !safeCloze.front.toLocaleLowerCase('pt-BR').includes('mitocôndria'),
+    'A lacuna não entrega a resposta quando ela aparece nos dois lados',
+  );
+
+  const zeroCard = { id: 9114, title: 'Zero', front: 'Qual é o resultado de zero?', back: 0, mental_answer: 0 };
+  assert.equal(isMentalSpeedCandidate(zeroCard), true);
+  assert.equal(materializeMentalQuestion(zeroCard, 0, 1, []).shortAnswer, '0');
+
+  const questions = Array.from({ length: 40 }, (_, index) => {
+    const concept = pool[index % pool.length];
+    return materializeMentalQuestion(
+      concept,
+      Math.floor(index / pool.length),
+      index + 1,
+      pool,
+    );
+  });
+  assert.equal(questions.length, 40, 'A geração continua além do número de cartões');
+  assert.ok(new Set(questions.map((question) => question.front)).size >= 8);
+  assert.ok(questions.every((question) => question.front && question.shortAnswer));
+  assert.ok(questions.every((question) => question.options.some((option) => option.isCorrect)));
+  assert.deepEqual(
+    new Set(questions.slice(0, pool.length).map((question) => question.cardId)),
+    new Set(pool.map((card) => card.id)),
+    'O primeiro ciclo percorre os conceitos de todos os cartões',
+  );
+
+  const state = await loadStateAsync();
+  const deck = state.decks.find((candidate) =>
+    state.cards.some(
+      (card) =>
+        card.deck_id === candidate.id && isMentalSpeedCandidate(card),
+    ),
+  );
+  assert.ok(deck, 'Há um baralho elegível para o teste da API');
+  const largeSession = await (
+    await globalThis.fetch(`/api/session?deckId=${deck.id}&mode=mental_speed&limit=7000`)
+  ).json();
+  assert.equal(largeSession.targetCount, 7000, 'Não limita a meta ao antigo teto de 5000');
+  assert.ok(largeSession.conceptCount > 0);
+  assert.equal(largeSession.conceptCount, largeSession.mentalCards.length, 'A contagem da interface corresponde aos conceitos elegíveis');
+});
+
+await test('91. Exclusão pela interface remove material/pasta, persiste e preserva pastas parecidas', async () => {
+  const { buildMaterialsFolderTree } = await import('../js/core/materials-tree.js');
+  const similarNames = ['01. Matemática', 'Mat', 'Matemática', '02. Física', 'Física'];
+  const similarTree = buildMaterialsFolderTree([], similarNames);
+  assert.deepEqual(
+    similarTree.rootFolders.map((folder) => folder.fullPath).sort(),
+    [...similarNames].sort(),
+    'Nomes parecidos são caminhos distintos, não duplicatas automáticas',
+  );
+
+  // Espelha somente os nomes visíveis nas capturas. A quantidade de
+  // subpastas aparece na tela, mas seus nomes não; não inventamos caminhos.
+  const screenshotFolders = [
+    '01. Matemática',
+    '02. Física',
+    'Física',
+    'Mat',
+    'Matemática',
+  ];
+  const screenshotMaterials = [
+    ...Array.from({ length: 25 }, (_, index) => ({
+      id: index + 1,
+      folder: '01. Matemática',
+    })),
+    ...Array.from({ length: 8 }, (_, index) => ({
+      id: index + 101,
+      folder: '02. Física',
+    })),
+  ];
+  const screenshotTree = buildMaterialsFolderTree(screenshotMaterials, screenshotFolders);
+  const screenshotRoots = new Map(
+    screenshotTree.rootFolders.map((folder) => [folder.name, folder]),
+  );
+  assert.deepEqual(
+    new Set(screenshotRoots.keys()),
+    new Set(['01. Matemática', '02. Física', 'Física', 'Mat', 'Matemática']),
+  );
+  assert.equal(screenshotRoots.get('01. Matemática').totalItemsCount, 25);
+  assert.equal(screenshotRoots.get('02. Física').totalItemsCount, 8);
+  assert.equal(screenshotRoots.get('Física').totalItemsCount, 0);
+  assert.equal(screenshotRoots.get('Mat').totalItemsCount, 0);
+  assert.equal(screenshotRoots.get('Matemática').totalItemsCount, 0);
+
+  // Regresse o estado compartilhado que fazia o primeiro clique de um arquivo
+  // abrir o modal de exclusão de pasta. O mesmo resolvedor é usado pelo handler.
+  const { getMaterialDeleteAction } = await import('../js/core/trash-bin.js');
+  const materialsSource = fs.readFileSync(path.join(ROOT, 'js/views/materials-view.js'), 'utf8');
+  assert.ok(materialsSource.includes('getMaterialDeleteAction(confirmDeleteItem, item)'));
+  assert.ok(!materialsSource.includes('confirmDeleteFolder !== `item:${item.id}`'));
+  assert.ok(materialsSource.includes('fetch(deleteAction.url, { method: \'DELETE\' })'));
+
+  const suffix = `${Date.now()}-${Math.floor(Math.random() * 100000)}`;
+  const folder = `Regressão UI ${suffix}::Excluir`;
+  const siblingFolder = `Regressão UI ${suffix}::Preservar`;
+  for (const pathName of [folder, siblingFolder]) {
+    const response = await globalThis.fetch('/api/materials/folders/create', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ folder: pathName }),
+    });
+    assert.equal(response.status, 200);
+  }
+
+  const createdResponse = await globalThis.fetch('/api/materials', {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({
+      items: [
+        { title: `Apagar individual ${suffix}`, folder, kind: 'html', content: '<p>individual</p>' },
+        { title: `Apagar pasta ${suffix}`, folder, kind: 'html', content: '<p>pasta</p>' },
+        { title: `Preservar ${suffix}`, folder: siblingFolder, kind: 'html', content: '<p>preservar</p>' },
+      ],
+    }),
+  });
+  assert.equal(createdResponse.status, 200);
+  const created = (await createdResponse.json()).created;
+  const [individual, inFolder, preserved] = created;
+
+  let deleteConfirmation = '';
+  const confirmationAction = getMaterialDeleteAction(deleteConfirmation, individual);
+  assert.equal(confirmationAction.type, 'confirm', 'O primeiro clique só pede confirmação');
+  deleteConfirmation = confirmationAction.itemId;
+  const deleteAction = getMaterialDeleteAction(deleteConfirmation, individual);
+  assert.equal(deleteAction.type, 'delete', 'O segundo clique produz a exclusão individual');
+  assert.equal(deleteAction.url, `/api/materials/${individual.id}`);
+
+  const deleteResponse = await globalThis.fetch(deleteAction.url, { method: 'DELETE' });
+  assert.equal(deleteResponse.status, 200);
+  assert.equal((await deleteResponse.json()).movedToTrash, true);
+  let list = await (await globalThis.fetch('/api/materials')).json();
+  assert.ok(!list.materials.some((material) => material.id === individual.id));
+  assert.ok(list.materials.some((material) => material.id === inFolder.id));
+  let trash = await (await globalThis.fetch('/api/trash')).json();
+  assert.ok(trash.materials.some((material) => material.title === individual.title));
+
+  // Força uma nova leitura do cofre, não apenas o cache em memória.
+  await setStorageUser('automated-test-user');
+  list = await (await globalThis.fetch('/api/materials')).json();
+  assert.ok(!list.materials.some((material) => material.id === individual.id), 'Exclusão individual persiste após recarregar');
+
+  const deleteFolderResponse = await globalThis.fetch('/api/materials/folders/delete', {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({ prefix: folder }),
+  });
+  assert.equal(deleteFolderResponse.status, 200);
+  assert.equal((await deleteFolderResponse.json()).deletedMaterialsCount, 1);
+
+  await setStorageUser('automated-test-user');
+  list = await (await globalThis.fetch('/api/materials')).json();
+  trash = await (await globalThis.fetch('/api/trash')).json();
+  assert.ok(!list.folders.includes(folder), 'Pasta não ressuscita após salvar/recarregar');
+  assert.ok(list.folders.includes(siblingFolder), 'Pasta parecida é preservada');
+  assert.ok(list.materials.some((material) => material.id === preserved.id));
+  assert.ok(!list.materials.some((material) => material.id === inFolder.id));
+  assert.ok(trash.materials.some((material) => material.title === inFolder.title));
+
+  const persisted = await loadStateAsync();
+  assert.ok(!persisted.materialFolders.includes(folder));
+  assert.ok(Number(persisted.deletedMaterialFolders?.[folder] || 0) > 0);
+
+  const invalidFolderResponse = await globalThis.fetch('/api/materials/folders/delete', {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({ prefix: `item:${preserved.id}` }),
+  });
+  assert.equal(invalidFolderResponse.status, 404, 'Não aceita confirmação de arquivo como pasta');
+  list = await (await globalThis.fetch('/api/materials')).json();
+  assert.ok(list.materials.some((material) => material.id === preserved.id));
+
+  const trashedInFolder = trash.materials.find((material) => material.title === inFolder.title);
+  assert.ok(trashedInFolder);
+  const restoreResponse = await globalThis.fetch('/api/trash/restore-material', {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({ trashMaterialId: trashedInFolder.trash_material_id }),
+  });
+  assert.equal(restoreResponse.status, 200);
+  list = await (await globalThis.fetch('/api/materials')).json();
+  assert.ok(list.folders.includes(folder), 'Restaurar recria a pasta original no estado');
+  assert.ok(list.materials.some((material) => material.id === inFolder.id));
+  assert.ok((await loadStateAsync()).materialFolders.includes(folder));
 });
 
 const elapsedMs = Math.round(performance.now() - t0);

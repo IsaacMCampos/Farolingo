@@ -1,5 +1,6 @@
 import { registerOnAG } from '../env.js';
-import { jsonResponse, loadStateAsync } from './storage.js';
+import { jsonResponse, loadStateAsync, saveStateAsync } from './storage.js';
+import { validateStateIntegrity } from '../core/state-integrity.js';
 
 /** Rotas registradas pelos arquivos em js/api/routes, avaliadas na ordem de registro. */
 const routes = [];
@@ -92,10 +93,11 @@ async function handleApiRequest(urlObj, options = {}) {
     throw abortErr;
   }
 
-  // Se um token explícito for enviado, deve coincidir com o token efêmero desta sessão
+  // Toda operação local exige o token efêmero. O fetch do aplicativo o injeta
+  // automaticamente; requisições sem ele não podem mutar o estado.
   const providedToken = extractHeaderValue(options.headers, 'X-Farolingo-Api-Token');
-  if (providedToken && providedToken !== SESSION_API_TOKEN) {
-    return jsonResponse({ error: 'Token de sessão inválido.' }, 403);
+  if (providedToken !== SESSION_API_TOKEN) {
+    return jsonResponse({ error: 'Token de sessão ausente ou inválido.' }, 403);
   }
 
   const method = String(options.method || 'GET').toUpperCase();
@@ -135,9 +137,42 @@ async function handleApiRequest(urlObj, options = {}) {
     state: await loadStateAsync(),
   };
 
+  const snapshotBeforeRoute = (() => {
+    try {
+      return structuredClone(context.state);
+    } catch {
+      return JSON.parse(JSON.stringify(context.state));
+    }
+  })();
+  const rollbackRoute = async () => {
+    try {
+      await saveStateAsync(snapshotBeforeRoute, {
+        fromRemoteSync: true,
+        skipIntegrityCheck: true,
+      });
+    } catch {}
+  };
+
   try {
-    return await route.handle(context);
+    const response = await route.handle(context);
+    const integrityErrors = validateStateIntegrity(context.state);
+    if (integrityErrors.length > 0) {
+      await rollbackRoute();
+      return jsonResponse(
+        { error: `Integridade referencial inválida: ${integrityErrors[0]}`, details: integrityErrors },
+        400,
+      );
+    }
+    if (response?.status >= 400) await rollbackRoute();
+    return response;
   } catch (err) {
+    await rollbackRoute();
+    if (err?.code === 'STATE_INTEGRITY_ERROR' || err?.name === 'RangeError') {
+      return jsonResponse(
+        { error: err.message, details: err.details || [] },
+        400,
+      );
+    }
     return jsonResponse(
       { error: err?.message || 'Erro interno ao processar operação local.' },
       500,
@@ -168,7 +203,11 @@ function setupLocalApi() {
       return originalFetch(input, init);
     }
 
-    return handleApiRequest(parsedUrl, options);
+    const headers = new Headers(options?.headers || {});
+    if (!headers.has('X-Farolingo-Api-Token')) {
+      headers.set('X-Farolingo-Api-Token', SESSION_API_TOKEN);
+    }
+    return handleApiRequest(parsedUrl, { ...options, headers });
   };
 }
 

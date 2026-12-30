@@ -25,6 +25,7 @@ import {
   ensureStableSyncIds,
   mergeAccountStatesBidirectional,
 } from '../core/state-merge.js';
+import { quarantineOrphanCards, validateStateIntegrity } from '../core/state-integrity.js';
 import { pushToast, recordDiagnostic } from '../services/diagnostics.js';
 
 export const LOCAL_MUTATED_EVENT = 'farolingo:local-mutated';
@@ -53,6 +54,9 @@ let storageBroadcastChannel = null;
 try {
   if (typeof BroadcastChannel !== 'undefined') {
     storageBroadcastChannel = new BroadcastChannel('farolingo_state_sync_v1');
+    // No Node, um BroadcastChannel ativo mantém o event loop aberto. No navegador
+    // ele continua ativo normalmente para sincronizar abas.
+    if (typeof storageBroadcastChannel.unref === 'function') storageBroadcastChannel.unref();
     storageBroadcastChannel.onmessage = (ev) => {
       const msg = ev?.data;
       if (!msg || msg.tabId === TAB_INSTANCE_ID || !userKey || msg.userKey !== userKey) return;
@@ -466,6 +470,7 @@ export function migrateStateSchema(state, nowMs = Date.now()) {
   const prevVersion = Number(state.schemaVersion || 1);
 
   ensureStableSyncIds(state, nowMs);
+  quarantineOrphanCards(state);
 
   if (!state.trash || typeof state.trash !== 'object') {
     state.trash = { decks: [], cards: [], materials: [] };
@@ -517,6 +522,15 @@ async function loadStateAsync() {
 }
 
 async function saveStateAsync(state, options = {}) {
+  if (!options.skipIntegrityCheck) {
+    const integrityErrors = validateStateIntegrity(state);
+    if (integrityErrors.length > 0) {
+      const err = new Error(`Integridade referencial inválida: ${integrityErrors[0]}`);
+      err.code = 'STATE_INTEGRITY_ERROR';
+      err.details = integrityErrors;
+      throw err;
+    }
+  }
   migrateStateSchema(state);
   if (!options.fromRemoteSync) {
     state.lastModifiedMs = Date.now();
