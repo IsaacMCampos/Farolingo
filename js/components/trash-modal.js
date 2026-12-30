@@ -163,7 +163,7 @@ export function TrashModal({ onClose, onRestored }) {
                 }
               </div>
               <p className="text-xs text-slate-500">
-                Restaure baralhos ou cartões excluídos com 1 clique (guardados por 60 dias).
+                Restaure baralhos, cartões ou materiais excluídos com 1 clique (guardados por 60 dias).
               </p>
             </div>
           </div>

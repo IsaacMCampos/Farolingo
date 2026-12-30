@@ -1975,6 +1975,32 @@ await test('43. Pacotes nativos Linux (.deb e portátil .tar.gz x86_64) íntegro
   assert.ok(debContents.includes('./usr/bin/farolingo'), 'Binário nativo /usr/bin/farolingo presente no .deb');
   assert.ok(debContents.includes('farolingo.desktop'), 'Atalho de menu .desktop presente no .deb');
 
+  // Recompilar o bundle web não basta: os dois pacotes devem embuter os handlers
+  // atuais de exclusão e a instrução da Lixeira, não apenas os artefatos antigos.
+  const portableBinary = execFileSync('tar', ['-xOf', tarPath, 'Farolingo-Linux/farolingo'], {
+    maxBuffer: 16 * 1024 * 1024,
+  });
+  const debArchive = execFileSync('dpkg-deb', ['--fsys-tarfile', debPath], {
+    maxBuffer: 16 * 1024 * 1024,
+  });
+  const debBinary = execFileSync('tar', ['-xOf', '-', './usr/bin/farolingo'], {
+    input: debArchive,
+    maxBuffer: 16 * 1024 * 1024,
+  });
+  assert.ok(debBinary.equals(portableBinary), '.deb e .tar.gz devem conter o mesmo binário recompilado');
+  for (const [packageName, binary] of [['.deb', debBinary], ['.tar.gz', portableBinary]]) {
+    for (const marker of [
+      'getMaterialDeleteAction',
+      'confirmDeleteItem',
+      'Restaure baralhos, cartões ou materiais',
+    ]) {
+      assert.ok(
+        binary.includes(Buffer.from(marker)),
+        `${packageName} deve embuter o conteúdo atual: ${marker}`,
+      );
+    }
+  }
+
   const linuxSrc = fs.readFileSync(path.join(ROOT, 'desktop/linux/farolingo_linux.c'), 'utf8');
   assert.ok(linuxSrc.includes('http://localhost:%d/'), 'Linux Desktop usa http://localhost (autorizado no Firebase Auth)');
   assert.ok(!linuxSrc.includes('http://127.0.0.1:%d/'), 'Linux Desktop nunca navega para 127.0.0.1 que dispara auth/unauthorized-domain');
