@@ -142,7 +142,14 @@ btn.addEventListener('click', async () => {
         // a preferência para os próximos.
         preferManualPopup = true;
         statusMsg.textContent = 'Abrindo seletor de contas do Google (método alternativo)...';
-        ({ user } = await signInWithGoogleManualPopup({ sdk, auth, firebaseConfig }));
+        try {
+          ({ user } = await signInWithGoogleManualPopup({ sdk, auth, firebaseConfig }));
+        } catch (manualErr) {
+          const detail =
+            manualErr?.friendlyMessage || manualErr?.message || manualErr?.code || 'erro desconhecido';
+          manualErr.friendlyMessage = `O login do Google falhou nos dois métodos (SDK: ${sdkErr.code}; alternativo: ${detail}). Feche bloqueadores/VPN para este endereço ou entre com e-mail e senha.`;
+          throw manualErr;
+        }
       }
     }
     if (user) {

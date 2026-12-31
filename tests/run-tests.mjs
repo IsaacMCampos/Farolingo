@@ -6575,6 +6575,9 @@ await test('94. Login Google sem gapi: parser do authEvent, popup manual do hand
   assert.ok(bridgeSrcNow.includes('signInWithGoogleManualPopup'), 'Ponte OAuth usa o fluxo manual');
   assert.ok(bridgeSrcNow.includes('gapiBlocked'), 'Ponte detecta bloqueio do gapi na abertura');
   assert.ok(bridgeSrcNow.includes('MANUAL_FALLBACK_CODES'), 'Ponte cai para o manual em internal-error do SDK');
+  assert.ok(bridgeSrcNow.includes('falhou nos dois métodos'), 'Erro final da ponte nomeia as duas etapas que falharam');
+  const bridgeHtmlNow = fs.readFileSync(path.join(ROOT, 'google-auth-bridge.html'), 'utf8');
+  assert.ok(bridgeHtmlNow.includes('Ponte OAuth v2'), 'Página da ponte tem marca visível da versão nova');
   const authSrcNow = fs.readFileSync(path.join(ROOT, 'js/services/auth.js'), 'utf8');
   assert.ok(authSrcNow.includes('googlePreferManualPopup'), 'App lembra a preferência pelo método manual');
 
