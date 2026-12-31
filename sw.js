@@ -4,9 +4,10 @@
  * Arquivo: sw.js
  * ============================================================================
  *
- * Estratégia Network-First com fallback completo para Cache:
- *   - Com internet ou servidor local (`localhost`): busca sempre a versão mais
- *     recente dos arquivos e atualiza o cache em segundo plano.
+ * Estratégia de precache versionado com fallback de rede:
+ *   - Uma nova instalação do worker refaz o precache, incluindo a CSP
+ *     atualizada de index.html e google-auth-bridge.html para o login Google.
+ *   - Para recursos fora do precache, a rede é tentada primeiro.
  *   - Sem internet: entrega imediatamente 100% dos módulos ES, CSS, ícones e
  *     motores locais (KaTeX, SQL.js, PDF.js) sem nunca devolver `text/html`
  *     no lugar de `.js`/`.wasm`/imagens.

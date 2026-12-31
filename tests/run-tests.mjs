@@ -5623,16 +5623,21 @@ await test('86. Sandbox acepta somente iframe exato, origem opaca, canal e envel
   assert.ok(playerSrc.includes("payload.source !== 'user'") && playerSrc.includes('payload.automatic !== false'), 'Somente gesto manual pode alterar revisão');
 });
 
-await test('87. CSP remove script inline/blob do documento e preserva OAuth same-origin', async () => {
-  const indexSrc = fs.readFileSync(path.join(ROOT, 'index.html'), 'utf8');
-  const csp = indexSrc.match(/http-equiv="Content-Security-Policy"\s+content="([^"]+)"/)?.[1] || '';
-  assert.ok(csp.includes("default-src 'self'"));
-  assert.ok(csp.includes("script-src 'self'"));
-  const scriptDirective = csp.match(/script-src ([^;]+)/)?.[1] || '';
-  assert.ok(!scriptDirective.includes('unsafe-inline') && !scriptDirective.includes('blob:'));
-  const frameDirective = csp.match(/frame-src ([^;]+)/)?.[1] || '';
-  assert.ok(!frameDirective.includes('blob:') && !frameDirective.includes('data:'));
-  assert.ok(csp.includes("object-src 'none'") && csp.includes("base-uri 'none'"));
+await test('87. CSP permite o loader do Google sem reabrir scripts inline/blob e preserva OAuth same-origin', async () => {
+  const firebaseSrc = fs.readFileSync(path.join(ROOT, 'js/vendor/firebase.js'), 'utf8');
+  const gapiScriptUrl = firebaseSrc.match(/gapiScript:\s*"([^"]+)"/)?.[1];
+  assert.ok(gapiScriptUrl, 'O SDK Firebase carrega um script externo para habilitar o popup');
+  const gapiOrigin = new URL(gapiScriptUrl).origin;
+  for (const page of ['index.html', 'google-auth-bridge.html']) {
+    const html = fs.readFileSync(path.join(ROOT, page), 'utf8');
+    const csp = html.match(/http-equiv="Content-Security-Policy"\s+content="([^"]+)"/)?.[1] || '';
+    assert.ok(csp.includes("default-src 'self'"));
+    const scriptSources = csp.match(/script-src ([^;]+)/)?.[1].trim().split(/\s+/);
+    assert.deepEqual(scriptSources, ["'self'", gapiOrigin], `${page} permite só scripts locais e o host exigido pelo Firebase`);
+    const frameDirective = csp.match(/frame-src ([^;]+)/)?.[1] || '';
+    assert.ok(!frameDirective.includes('blob:') && !frameDirective.includes('data:'));
+    assert.ok(csp.includes("object-src 'none'") && csp.includes("base-uri 'none'"));
+  }
 
   const { SANDBOX_CSP_META } = await import('../js/utils/html-sanitizer.js');
   assert.ok(SANDBOX_CSP_META.includes("worker-src 'none'"));
