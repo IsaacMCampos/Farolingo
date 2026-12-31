@@ -647,21 +647,17 @@ export const authService = {
       return new Promise(() => {});
     }
     if (isDesktopLocalhost()) {
+      // Login DENTRO da janela do app: navega a própria página para a ponte
+      // OAuth no modo redirect — nada de abrir o navegador externo
+      // (Firefox/Chrome). A ponte autentica, persiste a sessão nesta
+      // origem/perfil e volta para '/'; o estado desta página não precisa
+      // sobreviver à navegação.
       const sid = generateCryptographicOAuthSid();
-      let openedExternal = false;
       try {
-        const openRes = await fetch(
-          `/__farolingo_open_external_oauth?sid=${encodeURIComponent(sid)}`,
-          { method: 'POST' },
-        );
-        if (openRes.ok) {
-          const openJson = await openRes.json().catch(() => null);
-          openedExternal = Boolean(openJson?.opened);
-        }
+        sessionStorage.setItem('farolingo_oauth_redirect_pending', sid);
       } catch {}
-      if (openedExternal) {
-        return waitForLocalOAuthBridge(sid);
-      }
+      window.location.href = `/google-auth-bridge.html?sid=${encodeURIComponent(sid)}&platform=desktop&mode=redirect`;
+      return new Promise(() => {});
     }
     const provider = new sdk.GoogleAuthProvider();
     if (typeof provider.setCustomParameters === 'function') {

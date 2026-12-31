@@ -6519,7 +6519,7 @@ await test('93. Login nunca trava: timeouts reais, IndexedDB bloqueado cai para 
 
   // 4) Service worker força precache novo na web ao mudar assets
   const swSrc = fs.readFileSync(path.join(ROOT, 'sw.js'), 'utf8');
-  assert.ok(swSrc.includes('-atomic-v4'), 'Conjunto precacheado da web é renovado (atomic-v4)');
+  assert.ok(swSrc.includes('-atomic-v5'), 'Conjunto precacheado da web é renovado (atomic-v5)');
 });
 
 await test('94. Login Google sem gapi: parser do authEvent, popup manual do handler e troca via signInWithIdp', async () => {
@@ -6577,13 +6577,54 @@ await test('94. Login Google sem gapi: parser do authEvent, popup manual do hand
   assert.ok(bridgeSrcNow.includes('MANUAL_FALLBACK_CODES'), 'Ponte cai para o manual em internal-error do SDK');
   assert.ok(bridgeSrcNow.includes('falhou nos dois métodos'), 'Erro final da ponte nomeia as duas etapas que falharam');
   const bridgeHtmlNow = fs.readFileSync(path.join(ROOT, 'google-auth-bridge.html'), 'utf8');
-  assert.ok(bridgeHtmlNow.includes('Ponte OAuth v2'), 'Página da ponte tem marca visível da versão nova');
+  assert.ok(bridgeHtmlNow.includes('Ponte OAuth v3'), 'Página da ponte tem marca visível da versão nova');
   const authSrcNow = fs.readFileSync(path.join(ROOT, 'js/services/auth.js'), 'utf8');
   assert.ok(authSrcNow.includes('googlePreferManualPopup'), 'App lembra a preferência pelo método manual');
 
   // Novo módulo entra no precache offline (paridade do verify-integrity).
   const swSrcNow = fs.readFileSync(path.join(ROOT, 'sw.js'), 'utf8');
   assert.ok(swSrcNow.includes("'./js/services/google-manual-popup.js'"), 'Módulo novo precacheado para uso offline');
+});
+
+await test('95. Login Google interno no desktop: redirect na própria janela, sem navegador externo', async () => {
+  // URL do handler para o modo redirect (mesmos parâmetros do SDK)
+  const { startGoogleRedirect, mountRelayIframe, completeAuthEventForUser, waitForAuthEvent } =
+    await import('../js/services/google-manual-popup.js');
+  assert.equal(typeof mountRelayIframe, 'function');
+  assert.equal(typeof completeAuthEventForUser, 'function');
+  assert.equal(typeof waitForAuthEvent, 'function');
+  const redirectUrl =
+    'http://localhost:45731/google-auth-bridge.html?sid=sid-abc&platform=desktop&mode=redirect&resume=1';
+  const handlerUrl = startGoogleRedirect({
+    firebaseConfig: { apiKey: 'TESTKEY', authDomain: 'farolingo.firebaseapp.com' },
+    redirectUrl,
+  });
+  const parsed = new URL(handlerUrl);
+  assert.equal(parsed.origin + parsed.pathname, 'https://farolingo.firebaseapp.com/__/auth/handler');
+  assert.equal(parsed.searchParams.get('authType'), 'signInViaRedirect');
+  assert.equal(parsed.searchParams.get('providerId'), 'google.com');
+  assert.equal(parsed.searchParams.get('redirectUrl'), redirectUrl);
+  assert.equal(parsed.searchParams.get('apiKey'), 'TESTKEY');
+  assert.match(parsed.searchParams.get('eventId') || '', /^\d{10}$/);
+  assert.equal(parsed.searchParams.get('customParameters'), '{"prompt":"select_account"}');
+
+  // App principal: no desktop, navega a própria janela para a ponte interna
+  // (nada de abrir o navegador externo via /__farolingo_open_external_oauth).
+  const authSrc95 = fs.readFileSync(path.join(ROOT, 'js/services/auth.js'), 'utf8');
+  assert.ok(authSrc95.includes('mode=redirect'), 'App usa a ponte em modo redirect interno');
+  assert.ok(authSrc95.includes('platform=desktop'), 'Ponte interna identificada como desktop');
+  assert.ok(!authSrc95.includes('open_external_oauth'), 'App não abre mais navegador externo no desktop');
+
+  // Ponte: modo redirect sai para o handler e, na volta (resume), consome o
+  // evento pelo iframe-relé e retorna para o app ('/') com a sessão salva.
+  const bridgeNow = fs.readFileSync(path.join(ROOT, 'js/google-auth-bridge.js'), 'utf8');
+  assert.ok(bridgeNow.includes('isInternalRedirectMode'), 'Ponte reconhece o modo interno');
+  assert.ok(bridgeNow.includes("params.get('resume')"), 'Ponte distingue ida e volta do redirect');
+  assert.ok(bridgeNow.includes('startGoogleRedirect'), 'Ponte monta a URL do handler redirect');
+  assert.ok(bridgeNow.includes('mountRelayIframe'), 'Ponte cria o iframe-relé na volta');
+  assert.ok(bridgeNow.includes('completeAuthEventForUser'), 'Ponte troca o evento por sessão completa');
+  assert.ok(bridgeNow.includes("window.location.href = '/'"), 'Ponte retorna para dentro do app');
+  assert.ok(bridgeNow.includes('farolingo_persisted_user_v1'), 'Ponte persiste a sessão para a volta');
 });
 
 const elapsedMs = Math.round(performance.now() - t0);

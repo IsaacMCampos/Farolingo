@@ -87,7 +87,7 @@ function randomEventId() {
   return id;
 }
 
-function waitForAuthEvent({ popup, handlerOrigin }) {
+export function waitForAuthEvent({ popup = null, handlerOrigin, timeoutMs = MANUAL_TIMEOUT_MS }) {
   return new Promise((resolve, reject) => {
     let settled = false;
     const finish = (fn, value) => {
@@ -114,17 +114,19 @@ function waitForAuthEvent({ popup, handlerOrigin }) {
         );
       }
     };
-    const pollTimer = setInterval(() => {
-      if (popup.closed) {
-        finish(
-          reject,
-          makeError(
-            'auth/popup-closed-by-user',
-            'A janela do Google foi fechada antes de concluir.',
-          ),
-        );
-      }
-    }, 500);
+    const pollTimer = popup
+      ? setInterval(() => {
+          if (popup.closed) {
+            finish(
+              reject,
+              makeError(
+                'auth/popup-closed-by-user',
+                'A janela do Google foi fechada antes de concluir.',
+              ),
+            );
+          }
+        }, 500)
+      : null;
     const timeoutTimer = setTimeout(() => {
       finish(
         reject,
@@ -133,7 +135,7 @@ function waitForAuthEvent({ popup, handlerOrigin }) {
           'O login com Google demorou demais para responder. Tente novamente.',
         ),
       );
-    }, MANUAL_TIMEOUT_MS);
+    }, timeoutMs);
     window.addEventListener('message', onMessage);
   });
 }
@@ -207,6 +209,64 @@ function buildUserJson(idp) {
 }
 
 /**
+ * Cria o iframe-relé do authDomain (mesma URL que o SDK monta para o
+ * gapi.iframes criar) com um `<iframe>` comum. É ele que o handler em
+ * popup/redirect encontra no opener e usa para guardar/devolver o evento.
+ */
+export function mountRelayIframe(firebaseConfig) {
+  const relayFrame = document.createElement('iframe');
+  relayFrame.src = `https://${firebaseConfig.authDomain}/__/auth/iframe?apiKey=${encodeURIComponent(firebaseConfig.apiKey)}&appName=${encodeURIComponent('[DEFAULT]')}&v=${SDK_VERSION}`;
+  relayFrame.style.cssText =
+    'position:absolute;top:-100px;width:1px;height:1px;visibility:hidden';
+  relayFrame.setAttribute('aria-hidden', 'true');
+  relayFrame.setAttribute('tabindex', '-1');
+  document.body.appendChild(relayFrame);
+  return relayFrame;
+}
+
+/**
+ * Monta a URL do handler para o fluxo por REDIRECIONAMENTO (sem popup):
+ * a própria janela navega até o Google e volta para `redirectUrl` com o
+ * evento guardado no authDomain — consumido pelo iframe-relé na volta.
+ * Mesmos parâmetros que o SDK usa no signInWithRedirect.
+ */
+export function startGoogleRedirect({ firebaseConfig, redirectUrl }) {
+  const handlerParams = new URLSearchParams({
+    apiKey: firebaseConfig.apiKey,
+    appName: '[DEFAULT]',
+    authType: 'signInViaRedirect',
+    redirectUrl,
+    v: SDK_VERSION,
+    eventId: randomEventId(),
+    providerId: 'google.com',
+    customParameters: JSON.stringify({ prompt: 'select_account' }),
+    scopes: 'profile',
+  });
+  return `https://${firebaseConfig.authDomain}/__/auth/handler?${handlerParams.toString()}`;
+}
+
+/** Troca o authEvent por uma sessão completa do Firebase (REST + restore). */
+export async function completeAuthEventForUser({ sdk, auth, firebaseConfig, authEvent }) {
+  const idp = await exchangeIdpToken({ firebaseConfig, authEvent });
+  const userJson = buildUserJson(idp);
+  let user = null;
+  try {
+    const cred = await sdk.restoreUserFromJSON(auth, userJson);
+    user = cred?.user || null;
+  } catch {}
+  if (!user) {
+    user = {
+      uid: userJson.uid,
+      email: userJson.email,
+      displayName: userJson.displayName,
+      providerData: userJson.providerData,
+      toJSON: () => userJson,
+    };
+  }
+  return { user, userJson };
+}
+
+/**
  * Abre o seletor de contas do Google sem gapi e devolve um usuário do SDK
  * (restaurado via restoreUserFromJSON) ou um objeto equivalente com toJSON.
  */
@@ -216,13 +276,7 @@ export async function signInWithGoogleManualPopup({ sdk, auth, firebaseConfig })
   const eventId = randomEventId();
 
   // 1) Iframe-relé: mesma URL que o SDK monta para o gapi.iframes criar.
-  const relayFrame = document.createElement('iframe');
-  relayFrame.src = `${handlerOrigin}/__/auth/iframe?apiKey=${encodeURIComponent(firebaseConfig.apiKey)}&appName=${encodeURIComponent('[DEFAULT]')}&v=${SDK_VERSION}`;
-  relayFrame.style.cssText =
-    'position:absolute;top:-100px;width:1px;height:1px;visibility:hidden';
-  relayFrame.setAttribute('aria-hidden', 'true');
-  relayFrame.setAttribute('tabindex', '-1');
-  document.body.appendChild(relayFrame);
+  const relayFrame = mountRelayIframe(firebaseConfig);
 
   // 2) Popup do handler: mesmos parâmetros que o SDK usa no signInWithPopup.
   const handlerParams = new URLSearchParams({
@@ -251,23 +305,7 @@ export async function signInWithGoogleManualPopup({ sdk, auth, firebaseConfig })
 
   try {
     const authEvent = await waitForAuthEvent({ popup, handlerOrigin });
-    const idp = await exchangeIdpToken({ firebaseConfig, authEvent });
-    const userJson = buildUserJson(idp);
-    let user = null;
-    try {
-      const cred = await sdk.restoreUserFromJSON(auth, userJson);
-      user = cred?.user || null;
-    } catch {}
-    if (!user) {
-      user = {
-        uid: userJson.uid,
-        email: userJson.email,
-        displayName: userJson.displayName,
-        providerData: userJson.providerData,
-        toJSON: () => userJson,
-      };
-    }
-    return { user, userJson };
+    return await completeAuthEventForUser({ sdk, auth, firebaseConfig, authEvent });
   } finally {
     try {
       popup.close();

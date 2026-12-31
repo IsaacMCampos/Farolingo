@@ -15416,7 +15416,7 @@ if (window.Farolingo) {
     for (let i = 0; i < 10; i += 1) id += String(Math.floor(Math.random() * 10));
     return id;
   }
-  function waitForAuthEvent({ popup, handlerOrigin }) {
+  function waitForAuthEvent({ popup = null, handlerOrigin, timeoutMs = MANUAL_TIMEOUT_MS }) {
     return new Promise((resolve2, reject) => {
       let settled = false;
       const finish = (fn, value) => {
@@ -15443,7 +15443,7 @@ if (window.Farolingo) {
           );
         }
       };
-      const pollTimer = setInterval(() => {
+      const pollTimer = popup ? setInterval(() => {
         if (popup.closed) {
           finish(
             reject,
@@ -15453,7 +15453,7 @@ if (window.Farolingo) {
             )
           );
         }
-      }, 500);
+      }, 500) : null;
       const timeoutTimer = setTimeout(() => {
         finish(
           reject,
@@ -15462,7 +15462,7 @@ if (window.Farolingo) {
             "O login com Google demorou demais para responder. Tente novamente."
           )
         );
-      }, MANUAL_TIMEOUT_MS);
+      }, timeoutMs);
       window.addEventListener("message", onMessage);
     });
   }
@@ -15529,16 +15529,40 @@ if (window.Farolingo) {
       lastLoginAt: String(now)
     };
   }
-  async function signInWithGoogleManualPopup({ sdk: sdk2, auth: auth2, firebaseConfig: firebaseConfig2 }) {
-    const authDomain = firebaseConfig2.authDomain;
-    const handlerOrigin = `https://${authDomain}`;
-    const eventId = randomEventId();
+  function mountRelayIframe(firebaseConfig2) {
     const relayFrame = document.createElement("iframe");
-    relayFrame.src = `${handlerOrigin}/__/auth/iframe?apiKey=${encodeURIComponent(firebaseConfig2.apiKey)}&appName=${encodeURIComponent("[DEFAULT]")}&v=${SDK_VERSION}`;
+    relayFrame.src = `https://${firebaseConfig2.authDomain}/__/auth/iframe?apiKey=${encodeURIComponent(firebaseConfig2.apiKey)}&appName=${encodeURIComponent("[DEFAULT]")}&v=${SDK_VERSION}`;
     relayFrame.style.cssText = "position:absolute;top:-100px;width:1px;height:1px;visibility:hidden";
     relayFrame.setAttribute("aria-hidden", "true");
     relayFrame.setAttribute("tabindex", "-1");
     document.body.appendChild(relayFrame);
+    return relayFrame;
+  }
+  async function completeAuthEventForUser({ sdk: sdk2, auth: auth2, firebaseConfig: firebaseConfig2, authEvent }) {
+    const idp = await exchangeIdpToken({ firebaseConfig: firebaseConfig2, authEvent });
+    const userJson = buildUserJson(idp);
+    let user = null;
+    try {
+      const cred = await sdk2.restoreUserFromJSON(auth2, userJson);
+      user = cred?.user || null;
+    } catch {
+    }
+    if (!user) {
+      user = {
+        uid: userJson.uid,
+        email: userJson.email,
+        displayName: userJson.displayName,
+        providerData: userJson.providerData,
+        toJSON: () => userJson
+      };
+    }
+    return { user, userJson };
+  }
+  async function signInWithGoogleManualPopup({ sdk: sdk2, auth: auth2, firebaseConfig: firebaseConfig2 }) {
+    const authDomain = firebaseConfig2.authDomain;
+    const handlerOrigin = `https://${authDomain}`;
+    const eventId = randomEventId();
+    const relayFrame = mountRelayIframe(firebaseConfig2);
     const handlerParams = new URLSearchParams({
       apiKey: firebaseConfig2.apiKey,
       appName: "[DEFAULT]",
@@ -15564,24 +15588,7 @@ if (window.Farolingo) {
     }
     try {
       const authEvent = await waitForAuthEvent({ popup, handlerOrigin });
-      const idp = await exchangeIdpToken({ firebaseConfig: firebaseConfig2, authEvent });
-      const userJson = buildUserJson(idp);
-      let user = null;
-      try {
-        const cred = await sdk2.restoreUserFromJSON(auth2, userJson);
-        user = cred?.user || null;
-      } catch {
-      }
-      if (!user) {
-        user = {
-          uid: userJson.uid,
-          email: userJson.email,
-          displayName: userJson.displayName,
-          providerData: userJson.providerData,
-          toJSON: () => userJson
-        };
-      }
-      return { user, userJson };
+      return await completeAuthEventForUser({ sdk: sdk2, auth: auth2, firebaseConfig: firebaseConfig2, authEvent });
     } finally {
       try {
         popup.close();
@@ -16088,21 +16095,13 @@ if (window.Farolingo) {
       }
       if (isDesktopLocalhost()) {
         const sid = generateCryptographicOAuthSid();
-        let openedExternal = false;
         try {
-          const openRes = await fetch(
-            `/__farolingo_open_external_oauth?sid=${encodeURIComponent(sid)}`,
-            { method: "POST" }
-          );
-          if (openRes.ok) {
-            const openJson = await openRes.json().catch(() => null);
-            openedExternal = Boolean(openJson?.opened);
-          }
+          sessionStorage.setItem("farolingo_oauth_redirect_pending", sid);
         } catch {
         }
-        if (openedExternal) {
-          return waitForLocalOAuthBridge(sid);
-        }
+        window.location.href = `/google-auth-bridge.html?sid=${encodeURIComponent(sid)}&platform=desktop&mode=redirect`;
+        return new Promise(() => {
+        });
       }
       const provider = new sdk.GoogleAuthProvider();
       if (typeof provider.setCustomParameters === "function") {
