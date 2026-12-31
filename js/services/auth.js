@@ -23,6 +23,7 @@ import {
 } from '../api/storage.js';
 import { pushToast, recordDiagnostic } from './diagnostics.js';
 import { firebaseConfig } from './firebase-config.js';
+import { signInWithGoogleManualPopup } from './google-manual-popup.js';
 
 const SAVED_AUTH_KEY = 'farolingo_persisted_user_v1';
 const LOCAL_GUEST_KEY = 'farolingo_local_device_user_v1';
@@ -460,6 +461,17 @@ async function persistAfterLogin(credPromise, { credentialTimeoutMs = CREDENTIAL
 
 let pendingAndroidOAuthResolver = null;
 
+// Se o popup do SDK falhar no carregamento do gapi/iframe (bloqueadores,
+// VPN), lembramos para usar direto o fluxo manual sem gapi nos próximos cliques.
+let googlePreferManualPopup = false;
+const GOOGLE_MANUAL_FALLBACK_CODES = new Set([
+  'auth/internal-error',
+  'auth/web-storage-unsupported',
+  'auth/network-request-failed',
+  'auth/operation-not-supported-in-this-environment',
+  'auth/invalid-auth-event',
+]);
+
 async function applyAndroidBridgeOAuthPayload(rawPayload) {
   const parsed = typeof rawPayload === 'string' ? JSON.parse(rawPayload) : rawPayload;
   if (!parsed?.userJson || !sdk?.restoreUserFromJSON) return null;
@@ -657,7 +669,22 @@ export const authService = {
     }
     // Sem timeout na credencial: o usuário pode levar tempo escolhendo a
     // conta na janela do Google; o teto vale só para rede/persistência.
-    return persistAfterLogin(sdk.signInWithPopup(auth, provider), { credentialTimeoutMs: 0 });
+    if (googlePreferManualPopup) {
+      const { user } = await signInWithGoogleManualPopup({ sdk, auth, firebaseConfig });
+      return persistAfterLogin(Promise.resolve({ user }), { credentialTimeoutMs: 0 });
+    }
+    try {
+      return await persistAfterLogin(sdk.signInWithPopup(auth, provider), {
+        credentialTimeoutMs: 0,
+      });
+    } catch (sdkErr) {
+      // gapi/iframe do SDK bloqueados pelo navegador (muito comum com
+      // bloqueadores de script e VPN): cai para o fluxo manual sem gapi.
+      if (!GOOGLE_MANUAL_FALLBACK_CODES.has(sdkErr?.code)) throw sdkErr;
+      googlePreferManualPopup = true;
+      const { user } = await signInWithGoogleManualPopup({ sdk, auth, firebaseConfig });
+      return persistAfterLogin(Promise.resolve({ user }), { credentialTimeoutMs: 0 });
+    }
   },
 
   signInLocalDevice() {

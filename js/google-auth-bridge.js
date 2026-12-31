@@ -1,4 +1,5 @@
 import { firebaseConfig } from './services/firebase-config.js';
+import { signInWithGoogleManualPopup } from './services/google-manual-popup.js';
 
 const params = new URLSearchParams(window.location.search);
 const sid = params.get('sid') || '';
@@ -28,6 +29,44 @@ if (!validPlatforms.has(platform) || !validSid) {
 const sdk = window.FirebaseSDK;
 const app = sdk.initializeApp(firebaseConfig);
 const auth = sdk.getAuth(app);
+
+// O signInWithPopup do SDK carrega https://apis.google.com/js/api.js (gapi).
+// Em navegadores com bloqueadores de script/VPN esse carregamento falha e o
+// SDK rejeita com auth/internal-error. Detectamos o bloqueio já no
+// carregamento desta página e, nesse caso, usamos o fluxo manual (sem gapi).
+let gapiBlocked = false;
+let preferManualPopup = false;
+const gapiProbe = new Promise((resolve) => {
+  let settled = false;
+  const done = (loaded) => {
+    if (!settled) {
+      settled = true;
+      resolve(loaded);
+    }
+  };
+  try {
+    const probe = document.createElement('script');
+    probe.src = 'https://apis.google.com/js/api.js';
+    probe.onload = () => done(true);
+    probe.onerror = () => {
+      gapiBlocked = true;
+      done(false);
+    };
+    document.head.appendChild(probe);
+    setTimeout(() => done(false), 8000);
+  } catch {
+    done(false);
+  }
+});
+void gapiProbe;
+
+const MANUAL_FALLBACK_CODES = new Set([
+  'auth/internal-error',
+  'auth/web-storage-unsupported',
+  'auth/network-request-failed',
+  'auth/operation-not-supported-in-this-environment',
+  'auth/invalid-auth-event',
+]);
 
 async function completeAndReturnToApp(user) {
   if (!validSid || !validPlatforms.has(platform)) return;
@@ -82,13 +121,32 @@ btn.addEventListener('click', async () => {
   if (!validSid || !validPlatforms.has(platform)) return;
   errorBox.style.display = 'none';
   btn.disabled = true;
-  statusMsg.textContent = 'Abrindo seletor de contas do Google...';
+  const useManualFirst = preferManualPopup || gapiBlocked;
+  statusMsg.textContent = useManualFirst
+    ? 'Abrindo seletor de contas do Google (método alternativo)...'
+    : 'Abrindo seletor de contas do Google...';
   try {
-    const provider = new sdk.GoogleAuthProvider();
-    provider.setCustomParameters({ prompt: 'select_account' });
-    const cred = await sdk.signInWithPopup(auth, provider);
-    if (cred && cred.user) {
-      await completeAndReturnToApp(cred.user);
+    let user = null;
+    if (useManualFirst) {
+      ({ user } = await signInWithGoogleManualPopup({ sdk, auth, firebaseConfig }));
+    } else {
+      try {
+        const provider = new sdk.GoogleAuthProvider();
+        provider.setCustomParameters({ prompt: 'select_account' });
+        const cred = await sdk.signInWithPopup(auth, provider);
+        user = cred?.user || null;
+      } catch (sdkErr) {
+        if (!MANUAL_FALLBACK_CODES.has(sdkErr?.code)) throw sdkErr;
+        // O SDK falhou antes de abrir o Google (ex.: gapi bloqueado pelo
+        // navegador). Tenta o método alternativo já neste clique e lembra
+        // a preferência para os próximos.
+        preferManualPopup = true;
+        statusMsg.textContent = 'Abrindo seletor de contas do Google (método alternativo)...';
+        ({ user } = await signInWithGoogleManualPopup({ sdk, auth, firebaseConfig }));
+      }
+    }
+    if (user) {
+      await completeAndReturnToApp(user);
     } else {
       btn.disabled = false;
       statusMsg.textContent = '';
@@ -107,9 +165,12 @@ btn.addEventListener('click', async () => {
       'auth/unauthorized-domain':
         'Este endereço não está autorizado no Firebase. Abra o aplicativo instalado ou entre com E-mail e senha.',
       'auth/internal-error':
-        'O navegador não conseguiu carregar o seletor do Google (apis.google.com). Verifique a conexão, desative bloqueadores de script ou tente outro navegador.',
+        'O navegador não conseguiu carregar o seletor do Google. Desative bloqueadores de script/VPN para este endereço, tente outro navegador ou entre com E-mail e senha.',
+      'auth/login-timeout':
+        'O login com Google demorou demais para responder. Tente novamente.',
     };
-    errorBox.textContent = friendly[code] || `Não foi possível concluir o login agora (${code}).`;
+    errorBox.textContent =
+      err?.friendlyMessage || friendly[code] || `Não foi possível concluir o login agora (${code}).`;
     errorBox.style.display = 'block';
   }
 });

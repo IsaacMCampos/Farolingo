@@ -100,6 +100,7 @@ const PRECACHE_URLS = [
   './js/services/cloud-sync.js',
   './js/services/diagnostics.js',
   './js/services/firebase-config.js',
+  './js/services/google-manual-popup.js',
   './js/services/realtime-relay.js',
   './js/services/theme.js',
   './js/utils/answer-matching.js',
@@ -164,11 +165,11 @@ function hashPrecacheManifest(urls) {
   return (hash >>> 0).toString(36);
 }
 
-// O sufixo `-atomic-v3` faz parte da versão do conjunto precacheado: ao mudar
+// O sufixo `-atomic-v4` faz parte da versão do conjunto precacheado: ao mudar
 // qualquer asset de PRECACHE_URLS, incremente-o para a web baixar o conjunto novo
 // em vez de continuar servindo o cache antigo (os binários nativos rodam em
 // localhost, onde o SW é removido propositalmente — ver js/utils/pwa.js).
-const ACTIVE_CACHE_NAME = `${CACHE_NAME}-${hashPrecacheManifest(PRECACHE_URLS)}-atomic-v3`;
+const ACTIVE_CACHE_NAME = `${CACHE_NAME}-${hashPrecacheManifest(PRECACHE_URLS)}-atomic-v4`;
 // A instalação usa um cache pendente; somente após sucesso ele se torna atual.
 let currentCacheName = ACTIVE_CACHE_NAME;
 

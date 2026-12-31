@@ -15367,6 +15367,230 @@ if (window.Farolingo) {
   };
   registerOnAG({ firebaseConfig });
 
+  // js/services/google-manual-popup.js
+  var SDK_VERSION = "13.4.0";
+  var MANUAL_TIMEOUT_MS = 18e4;
+  function makeError(code, friendlyMessage) {
+    const err = new Error(friendlyMessage);
+    err.code = code;
+    err.friendlyMessage = friendlyMessage;
+    return err;
+  }
+  function extractAuthEventFromPayload(data, depth = 0) {
+    if (depth > 8 || data === null || data === void 0) return null;
+    if (typeof data === "string") {
+      const trimmed = data.trim();
+      if (trimmed.startsWith("{") || trimmed.startsWith("[")) {
+        try {
+          return extractAuthEventFromPayload(JSON.parse(trimmed), depth + 1);
+        } catch {
+          return null;
+        }
+      }
+      return null;
+    }
+    if (Array.isArray(data)) {
+      for (const item of data) {
+        const hit = extractAuthEventFromPayload(item, depth + 1);
+        if (hit) return hit;
+      }
+      return null;
+    }
+    if (typeof data === "object") {
+      if (typeof data.postBody === "string" && data.postBody.length > 0) {
+        return { authEvent: data };
+      }
+      const nestedError = data.error && typeof data.error === "object" && typeof data.error.code === "string" ? data.error : null;
+      if (nestedError && nestedError.code) {
+        return { error: nestedError };
+      }
+      for (const value of Object.values(data)) {
+        const hit = extractAuthEventFromPayload(value, depth + 1);
+        if (hit) return hit;
+      }
+    }
+    return null;
+  }
+  function randomEventId() {
+    let id = "";
+    for (let i = 0; i < 10; i += 1) id += String(Math.floor(Math.random() * 10));
+    return id;
+  }
+  function waitForAuthEvent({ popup, handlerOrigin }) {
+    return new Promise((resolve2, reject) => {
+      let settled = false;
+      const finish = (fn, value) => {
+        if (settled) return;
+        settled = true;
+        window.removeEventListener("message", onMessage);
+        clearInterval(pollTimer);
+        clearTimeout(timeoutTimer);
+        fn(value);
+      };
+      const onMessage = (event) => {
+        if (event.origin !== handlerOrigin) return;
+        const hit = extractAuthEventFromPayload(event.data);
+        if (!hit) return;
+        if (hit.authEvent) {
+          finish(resolve2, hit.authEvent);
+        } else if (hit.error) {
+          finish(
+            reject,
+            makeError(
+              hit.error.code || "auth/internal-error",
+              `O Google devolveu um erro (${hit.error.code || "erro desconhecido"}). Tente novamente.`
+            )
+          );
+        }
+      };
+      const pollTimer = setInterval(() => {
+        if (popup.closed) {
+          finish(
+            reject,
+            makeError(
+              "auth/popup-closed-by-user",
+              "A janela do Google foi fechada antes de concluir."
+            )
+          );
+        }
+      }, 500);
+      const timeoutTimer = setTimeout(() => {
+        finish(
+          reject,
+          makeError(
+            "auth/login-timeout",
+            "O login com Google demorou demais para responder. Tente novamente."
+          )
+        );
+      }, MANUAL_TIMEOUT_MS);
+      window.addEventListener("message", onMessage);
+    });
+  }
+  async function exchangeIdpToken({ firebaseConfig: firebaseConfig2, authEvent }) {
+    const body = {
+      requestUri: authEvent.urlResponse || authEvent.requestUri || "",
+      sessionId: authEvent.sessionId || "",
+      postBody: authEvent.postBody,
+      returnSecureToken: true,
+      returnIdpCredential: true
+    };
+    if (authEvent.tenantId) body.tenantId = authEvent.tenantId;
+    let res;
+    try {
+      res = await fetch(
+        `https://identitytoolkit.googleapis.com/v1/accounts:signInWithIdp?key=${firebaseConfig2.apiKey}`,
+        {
+          method: "POST",
+          headers: { "Content-Type": "application/json", "X-Firebase-Locale": "pt-BR" },
+          body: JSON.stringify(body)
+        }
+      );
+    } catch {
+      throw makeError(
+        "auth/network-request-failed",
+        "Sem conexão com o Firebase para concluir o login Google. Verifique sua internet e tente novamente."
+      );
+    }
+    const json = await res.json().catch(() => null);
+    if (!res.ok || !json?.idToken || !json?.localId) {
+      const detail = json?.error?.message || `HTTP ${res.status}`;
+      throw makeError(
+        "auth/idp-exchange-failed",
+        `A troca do token do Google falhou (${detail}). Tente novamente.`
+      );
+    }
+    return json;
+  }
+  function buildUserJson(idp) {
+    const now = Date.now();
+    const providerInfo = Array.isArray(idp.providerUserInfo) ? idp.providerUserInfo.find((p) => p?.providerId === "google.com") : null;
+    return {
+      uid: idp.localId,
+      email: idp.email || "",
+      displayName: idp.displayName || "",
+      emailVerified: Boolean(idp.emailVerified),
+      isAnonymous: false,
+      photoURL: idp.photoUrl || "",
+      providerData: [
+        {
+          providerId: "google.com",
+          uid: providerInfo?.federatedId || idp.localId,
+          displayName: idp.displayName || "",
+          email: idp.email || "",
+          photoURL: idp.photoUrl || ""
+        }
+      ],
+      stsTokenManager: {
+        refreshToken: idp.refreshToken || "",
+        accessToken: idp.idToken,
+        expirationTime: now + Number(idp.expiresIn || 3600) * 1e3
+      },
+      createdAt: String(now),
+      lastLoginAt: String(now)
+    };
+  }
+  async function signInWithGoogleManualPopup({ sdk: sdk2, auth: auth2, firebaseConfig: firebaseConfig2 }) {
+    const authDomain = firebaseConfig2.authDomain;
+    const handlerOrigin = `https://${authDomain}`;
+    const eventId = randomEventId();
+    const relayFrame = document.createElement("iframe");
+    relayFrame.src = `${handlerOrigin}/__/auth/iframe?apiKey=${encodeURIComponent(firebaseConfig2.apiKey)}&appName=${encodeURIComponent("[DEFAULT]")}&v=${SDK_VERSION}`;
+    relayFrame.style.cssText = "position:absolute;top:-100px;width:1px;height:1px;visibility:hidden";
+    relayFrame.setAttribute("aria-hidden", "true");
+    relayFrame.setAttribute("tabindex", "-1");
+    document.body.appendChild(relayFrame);
+    const handlerParams = new URLSearchParams({
+      apiKey: firebaseConfig2.apiKey,
+      appName: "[DEFAULT]",
+      authType: "signInWithPopup",
+      redirectUrl: window.location.href,
+      v: SDK_VERSION,
+      eventId,
+      providerId: "google.com",
+      customParameters: JSON.stringify({ prompt: "select_account" }),
+      scopes: "profile"
+    });
+    const popup = window.open(
+      `${handlerOrigin}/__/auth/handler?${handlerParams.toString()}`,
+      "farolingo-google-auth",
+      "popup=yes,width=500,height=620"
+    );
+    if (!popup) {
+      relayFrame.remove();
+      throw makeError(
+        "auth/popup-blocked",
+        "O navegador bloqueou a janela do Google. Permita pop-ups para este endereço e tente novamente."
+      );
+    }
+    try {
+      const authEvent = await waitForAuthEvent({ popup, handlerOrigin });
+      const idp = await exchangeIdpToken({ firebaseConfig: firebaseConfig2, authEvent });
+      const userJson = buildUserJson(idp);
+      let user = null;
+      try {
+        const cred = await sdk2.restoreUserFromJSON(auth2, userJson);
+        user = cred?.user || null;
+      } catch {
+      }
+      if (!user) {
+        user = {
+          uid: userJson.uid,
+          email: userJson.email,
+          displayName: userJson.displayName,
+          providerData: userJson.providerData,
+          toJSON: () => userJson
+        };
+      }
+      return { user, userJson };
+    } finally {
+      try {
+        popup.close();
+      } catch {
+      }
+      relayFrame.remove();
+    }
+  }
+
   // js/services/auth.js
   var SAVED_AUTH_KEY = "farolingo_persisted_user_v1";
   var LOCAL_GUEST_KEY = "farolingo_local_device_user_v1";
@@ -15655,9 +15879,9 @@ if (window.Farolingo) {
   };
   var CREDENTIAL_TIMEOUT_MS = 25e3;
   var MERGE_TIMEOUT_MS = 6e3;
-  function withTimeout(promise, timeoutMs, makeError) {
+  function withTimeout(promise, timeoutMs, makeError2) {
     return new Promise((resolve2, reject) => {
-      const timer = setTimeout(() => reject(makeError()), timeoutMs);
+      const timer = setTimeout(() => reject(makeError2()), timeoutMs);
       Promise.resolve(promise).then(
         (value) => {
           clearTimeout(timer);
@@ -15705,6 +15929,14 @@ if (window.Farolingo) {
     return cred;
   }
   var pendingAndroidOAuthResolver = null;
+  var googlePreferManualPopup = false;
+  var GOOGLE_MANUAL_FALLBACK_CODES = /* @__PURE__ */ new Set([
+    "auth/internal-error",
+    "auth/web-storage-unsupported",
+    "auth/network-request-failed",
+    "auth/operation-not-supported-in-this-environment",
+    "auth/invalid-auth-event"
+  ]);
   async function applyAndroidBridgeOAuthPayload(rawPayload) {
     const parsed = typeof rawPayload === "string" ? JSON.parse(rawPayload) : rawPayload;
     if (!parsed?.userJson || !sdk?.restoreUserFromJSON) return null;
@@ -15876,7 +16108,20 @@ if (window.Farolingo) {
       if (typeof provider.setCustomParameters === "function") {
         provider.setCustomParameters({ prompt: "select_account" });
       }
-      return persistAfterLogin(sdk.signInWithPopup(auth, provider), { credentialTimeoutMs: 0 });
+      if (googlePreferManualPopup) {
+        const { user } = await signInWithGoogleManualPopup({ sdk, auth, firebaseConfig });
+        return persistAfterLogin(Promise.resolve({ user }), { credentialTimeoutMs: 0 });
+      }
+      try {
+        return await persistAfterLogin(sdk.signInWithPopup(auth, provider), {
+          credentialTimeoutMs: 0
+        });
+      } catch (sdkErr) {
+        if (!GOOGLE_MANUAL_FALLBACK_CODES.has(sdkErr?.code)) throw sdkErr;
+        googlePreferManualPopup = true;
+        const { user } = await signInWithGoogleManualPopup({ sdk, auth, firebaseConfig });
+        return persistAfterLogin(Promise.resolve({ user }), { credentialTimeoutMs: 0 });
+      }
     },
     signInLocalDevice() {
       cachedUser = null;

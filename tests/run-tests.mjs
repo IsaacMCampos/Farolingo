@@ -6519,7 +6519,68 @@ await test('93. Login nunca trava: timeouts reais, IndexedDB bloqueado cai para 
 
   // 4) Service worker força precache novo na web ao mudar assets
   const swSrc = fs.readFileSync(path.join(ROOT, 'sw.js'), 'utf8');
-  assert.ok(swSrc.includes('-atomic-v3'), 'Conjunto precacheado da web é renovado (atomic-v3)');
+  assert.ok(swSrc.includes('-atomic-v4'), 'Conjunto precacheado da web é renovado (atomic-v4)');
+});
+
+await test('94. Login Google sem gapi: parser do authEvent, popup manual do handler e troca via signInWithIdp', async () => {
+  const { extractAuthEventFromPayload } = await import('../js/services/google-manual-popup.js');
+  const authEvent = { postBody: 'id_token=abc&providerId=google.com', urlResponse: 'https://farolingo.firebaseapp.com/__/auth/handler?x=1', sessionId: 'sess-1' };
+
+  // Formatos reais de entrega: popup direto, wrapper, RPC do iframe-relé,
+  // arrays aninhados e JSON em texto.
+  assert.deepEqual(extractAuthEventFromPayload(authEvent)?.authEvent, authEvent);
+  assert.deepEqual(extractAuthEventFromPayload({ authEvent })?.authEvent, authEvent);
+  assert.deepEqual(
+    extractAuthEventFromPayload({ method: 'authEvent', args: [{ authEvent }] })?.authEvent,
+    authEvent,
+  );
+  assert.deepEqual(extractAuthEventFromPayload([[authEvent]])?.authEvent, authEvent);
+  assert.deepEqual(extractAuthEventFromPayload(JSON.stringify({ authEvent }))?.authEvent, authEvent);
+  assert.deepEqual(extractAuthEventFromPayload(JSON.stringify(authEvent))?.authEvent, authEvent);
+
+  // Ruído de RPC (ack/ping) não é confundido com resultado de login.
+  assert.equal(extractAuthEventFromPayload({ status: 'ACK' }), null);
+  assert.equal(extractAuthEventFromPayload({ id: 3, method: 'ping', args: [] }), null);
+  assert.equal(extractAuthEventFromPayload(null), null);
+
+  // Erro devolvido pelo handler vira erro explicado, não login pendurado.
+  const errHit = extractAuthEventFromPayload({
+    type: 'signInViaPopup',
+    eventId: '1234567890',
+    error: { code: 'auth/popup-closed-by-user', message: 'closed' },
+  });
+  assert.equal(errHit?.error?.code, 'auth/popup-closed-by-user');
+
+  // O serviço reproduz o protocolo do SDK sem carregar o gapi.
+  const manualSrc = fs.readFileSync(path.join(ROOT, 'js/services/google-manual-popup.js'), 'utf8');
+  assert.ok(manualSrc.includes('/__/auth/iframe?'), 'Cria o iframe-relé na mesma URL do SDK');
+  assert.ok(manualSrc.includes('/__/auth/handler?'), 'Abre o handler do Firebase em popup');
+  assert.ok(manualSrc.includes('authType: \'signInWithPopup\''), 'Mesmo authType do SDK');
+  assert.ok(manualSrc.includes("providerId: 'google.com'"), 'Provider Google explícito');
+  assert.ok(manualSrc.includes('accounts:signInWithIdp'), 'Troca o token via REST do Firebase');
+  assert.ok(manualSrc.includes('returnIdpCredential: true'), 'Mesmo corpo do SDK (returnIdpCredential)');
+  assert.ok(manualSrc.includes('restoreUserFromJSON'), 'Restaura o usuário no SDK após a troca');
+  assert.ok(!manualSrc.includes("createElement('script')"), 'Fluxo manual não carrega script algum (sem gapi)');
+
+  // Popup aberto sincronicamente (dentro do gesto), antes de esperar o evento.
+  const mainSlice = manualSrc.slice(manualSrc.indexOf('export async function signInWithGoogleManualPopup'));
+  assert.ok(
+    mainSlice.indexOf('window.open(') < mainSlice.indexOf('await waitForAuthEvent'),
+    'window.open acontece antes de qualquer await no fluxo manual',
+  );
+  assert.ok(mainSlice.indexOf('document.body.appendChild(relayFrame)') < mainSlice.indexOf('window.open('), 'Iframe-relé criado antes do popup');
+
+  // Ponte OAuth e app principal usam o método alternativo como fallback.
+  const bridgeSrcNow = fs.readFileSync(path.join(ROOT, 'js/google-auth-bridge.js'), 'utf8');
+  assert.ok(bridgeSrcNow.includes('signInWithGoogleManualPopup'), 'Ponte OAuth usa o fluxo manual');
+  assert.ok(bridgeSrcNow.includes('gapiBlocked'), 'Ponte detecta bloqueio do gapi na abertura');
+  assert.ok(bridgeSrcNow.includes('MANUAL_FALLBACK_CODES'), 'Ponte cai para o manual em internal-error do SDK');
+  const authSrcNow = fs.readFileSync(path.join(ROOT, 'js/services/auth.js'), 'utf8');
+  assert.ok(authSrcNow.includes('googlePreferManualPopup'), 'App lembra a preferência pelo método manual');
+
+  // Novo módulo entra no precache offline (paridade do verify-integrity).
+  const swSrcNow = fs.readFileSync(path.join(ROOT, 'sw.js'), 'utf8');
+  assert.ok(swSrcNow.includes("'./js/services/google-manual-popup.js'"), 'Módulo novo precacheado para uso offline');
 });
 
 const elapsedMs = Math.round(performance.now() - t0);
