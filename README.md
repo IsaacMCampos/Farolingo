@@ -8,17 +8,17 @@ Plataforma multiplataforma de estudo ativo, repetição espaçada (**FSRS**) e p
 
 ### Linux — download rápido
 
-[**Baixar Farolingo-Linux.deb**](https://github.com/IsaacMCampos/Farolingo/raw/36dad2570a0b21d5d1287514aaeda8455713b86c/Farolingo-Linux.deb)<br>
-[*Baixar versão portátil (.tar.gz)*](https://github.com/IsaacMCampos/Farolingo/raw/36dad2570a0b21d5d1287514aaeda8455713b86c/Farolingo-Linux-x86_64.tar.gz)
+[**Baixar Farolingo-Linux.deb**](https://github.com/IsaacMCampos/Farolingo/raw/8e9a89cd6476217dbd201194b67c574f472c66e9/Farolingo-Linux.deb)<br>
+[*Baixar versão portátil (.tar.gz)*](https://github.com/IsaacMCampos/Farolingo/raw/8e9a89cd6476217dbd201194b67c574f472c66e9/Farolingo-Linux-x86_64.tar.gz)
 
 | Plataforma | Botão de download |
 | :--- | :--- |
-| **Windows Desktop** | [**Baixar Farolingo-Desktop.exe**](https://github.com/IsaacMCampos/Farolingo/raw/36dad2570a0b21d5d1287514aaeda8455713b86c/Farolingo-Desktop.exe) |
-| **Linux (Debian / Ubuntu)** | [**Baixar Farolingo-Linux.deb**](https://github.com/IsaacMCampos/Farolingo/raw/36dad2570a0b21d5d1287514aaeda8455713b86c/Farolingo-Linux.deb) |
-| **Linux (Portátil x86_64)** | [**Baixar Farolingo-Linux-x86_64.tar.gz**](https://github.com/IsaacMCampos/Farolingo/raw/36dad2570a0b21d5d1287514aaeda8455713b86c/Farolingo-Linux-x86_64.tar.gz) |
-| **Android** | [**Baixar Farolingo-Android.apk**](https://github.com/IsaacMCampos/Farolingo/raw/36dad2570a0b21d5d1287514aaeda8455713b86c/Farolingo-Android.apk) — *artefato público anterior; recompilação pendente* |
+| **Windows Desktop** | [**Baixar Farolingo-Desktop.exe**](https://github.com/IsaacMCampos/Farolingo/raw/36dad2570a0b21d5d1287514aaeda8455713b86c/Farolingo-Desktop.exe) — *artefato anterior, sem a correção do login Google* |
+| **Linux (Debian / Ubuntu)** | [**Baixar Farolingo-Linux.deb**](https://github.com/IsaacMCampos/Farolingo/raw/8e9a89cd6476217dbd201194b67c574f472c66e9/Farolingo-Linux.deb) |
+| **Linux (Portátil x86_64)** | [**Baixar Farolingo-Linux-x86_64.tar.gz**](https://github.com/IsaacMCampos/Farolingo/raw/8e9a89cd6476217dbd201194b67c574f472c66e9/Farolingo-Linux-x86_64.tar.gz) |
+| **Android** | [**Baixar Farolingo-Android.apk**](https://github.com/IsaacMCampos/Farolingo/raw/36dad2570a0b21d5d1287514aaeda8455713b86c/Farolingo-Android.apk) — *artefato anterior, sem a correção do login Google* |
 
-Todos os links baixam diretamente os artefatos versionados no commit com a correção. Os builds temporários de desenvolvimento não são publicados.
+Os dois pacotes Linux incluem a correção do login com Google. Os binários de Windows e Android ainda não foram recompilados com essa correção.
 
 ---
 
