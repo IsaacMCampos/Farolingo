@@ -5644,6 +5644,240 @@ ${explainHtml}
     proposeCardSplit
   });
 
+  // js/utils/latex-render.js
+  var NAKED_LATEX_CMDS = "Delta|Gamma|Lambda|Omega|Phi|Pi|Psi|Sigma|Theta|Upsilon|Xi|alpha|beta|gamma|delta|epsilon|varepsilon|zeta|eta|theta|vartheta|iota|kappa|lambda|mu|nu|xi|pi|rho|sigma|tau|upsilon|phi|varphi|chi|psi|omega|frac|dfrac|tfrac|sqrt|sum|prod|int|oint|lim|infty|partial|nabla|pm|mp|times|div|cdot|ast|star|circ|bullet|degree|leq|le|geq|ge|neq|ne|approx|equiv|cong|sim|propto|rightarrow|leftarrow|leftrightarrow|Rightarrow|Leftarrow|Leftrightarrow|implies|iff|impliedby|to|mapsto|overrightarrow|overleftarrow|vec|hat|widehat|bar|overline|underline|tilde|widetilde|dot|ddot|text|mathrm|mathbf|mathit|mathsf|mathcal|mathbb|ce|sin|cos|tan|cot|sec|csc|ln|log|exp|binom|forall|exists|in|notin|subset|subseteq|cup|cap|emptyset|therefore|because|angle|perp|parallel|triangle";
+  var NAKED_CMD_REGEX = new RegExp(
+    `(\\\\(?:${NAKED_LATEX_CMDS})(?![A-Za-z])(?:\\s*\\{(?:[^{}]|\\{[^{}]*\\})*\\})*(?:\\s*[_^]\\s*(?:\\{(?:[^{}]|\\{[^{}]*\\})*\\}|[A-Za-z0-9+\\-]+))*(?:\\s*(?:=|!=|<=|>=|<|>|\\\\(?:neq|leq|geq|approx|equiv|to|rightarrow))\\s*(?:\\\\(?:${NAKED_LATEX_CMDS})(?:\\s*\\{(?:[^{}]|\\{[^{}]*\\})*\\})*|[+\\-]?[A-Za-z0-9]+(?:[_^](?:\\{[^{}]+\\}|[A-Za-z0-9]+))?))*)`,
+    "g"
+  );
+  var RICH_HTML_WITHOUT_BR_REGEX = /<\/?(?:b|strong|i|em|u|s|p|div|span|ul|ol|li|dl|dt|dd|table|thead|tbody|tfoot|tr|th|td|code|pre|blockquote|mark|small|sub|sup|hr|h[1-6]|details|summary|img|svg|ruby|rt|rp|kbd|section|article|header|footer|figure|figcaption)\b[^>]*>/i;
+  function hasInteractiveHtmlControls(str = "") {
+    const s = String(str ?? "");
+    return /<(?:button|input|select|textarea|canvas|script|iframe)\b|data-correct\s*=|data-answer\s*=/i.test(
+      s
+    );
+  }
+  function sanitizeSafeHtml(rawHtml = "") {
+    return sanitizeRichHtml(rawHtml);
+  }
+  var katexRenderCache = /* @__PURE__ */ new Map();
+  var MAX_KATEX_CACHE = 800;
+  function renderKatexCached(cleanedExpr, displayMode) {
+    const key = `${displayMode ? "D" : "I"}:${cleanedExpr}`;
+    const cached = katexRenderCache.get(key);
+    if (cached !== void 0) return cached;
+    const html = katex.renderToString(cleanedExpr, {
+      displayMode,
+      throwOnError: false,
+      strict: "ignore",
+      output: "htmlAndMathml"
+    });
+    if (katexRenderCache.size >= MAX_KATEX_CACHE) {
+      const oldestKey = katexRenderCache.keys().next().value;
+      if (oldestKey !== void 0) katexRenderCache.delete(oldestKey);
+    }
+    katexRenderCache.set(key, html);
+    return html;
+  }
+  function cleanLatexExpr(expr = "") {
+    let out = String(expr || "").replace(/&gt;/gi, ">").replace(/&lt;/gi, "<").replace(/&amp;/gi, "&").replace(/&nbsp;/gi, " ").replace(/&quot;/gi, '"').replace(/&#39;/g, "'").replace(/\\\\([%$&#])/g, "\\$1").trim();
+    if (!out.includes("\n")) {
+      out = out.replace(/(?<=[\d}\s])(?<!\\)%/g, "\\%");
+    }
+    return out;
+  }
+  function unescapePlainTextLatex(str = "") {
+    if (!str || !str.includes("\\")) return str;
+    return String(str).replace(/\\([%$&#])/g, "$1");
+  }
+  function escapeBareCurrenciesOutsideMath(str = "") {
+    if (!str || !str.includes("$")) return str;
+    let out = "";
+    let i = 0;
+    let inInline = false;
+    let inDisplay = false;
+    while (i < str.length) {
+      const ch = str[i];
+      if (ch === "\\" && i + 1 < str.length) {
+        const next = str[i + 1];
+        if (next === "[" && !inInline && !inDisplay) inDisplay = true;
+        else if (next === "]" && inDisplay) inDisplay = false;
+        else if (next === "(" && !inInline && !inDisplay) inInline = true;
+        else if (next === ")" && inInline) inInline = false;
+        out += str.slice(i, i + 2);
+        i += 2;
+        continue;
+      }
+      if (ch === "\n") {
+        inInline = false;
+        out += ch;
+        i++;
+        continue;
+      }
+      if (!inInline && !inDisplay) {
+        const prevChar = i > 0 ? str[i - 1] : "";
+        if (!/[A-Za-z0-9\\]/.test(prevChar)) {
+          const currMatch = /^(R|US|U|C|A|Cr|Cz)\$(?=\s*\d)/.exec(str.slice(i));
+          if (currMatch) {
+            out += `${currMatch[1]}\\$`;
+            i += currMatch[0].length;
+            continue;
+          }
+        }
+      }
+      if (ch === "$" && str[i + 1] === "$") {
+        inDisplay = !inDisplay;
+        out += "$$";
+        i += 2;
+        continue;
+      }
+      if (ch === "$" && !inDisplay) {
+        inInline = !inInline;
+        out += "$";
+        i++;
+        continue;
+      }
+      out += ch;
+      i++;
+    }
+    return out;
+  }
+  function isFalsePositiveCurrencySpan(cleanedExpr = "") {
+    if (!cleanedExpr) return true;
+    if (/[\\^_=+\-*/<>{}]/.test(cleanedExpr)) return false;
+    return /^\s*\d[\d.,]*\s+[A-Za-zÀ-ÿ]{1,20}(?:\s+[A-Za-zÀ-ÿ0-9ºª.,]+)*\s*$/.test(cleanedExpr);
+  }
+  function normalizeAndWrapMath(input = "") {
+    const unwrapped = unwrapAllClozeText(String(input ?? ""));
+    if (!unwrapped) return "";
+    const repaired = escapeBareCurrenciesOutsideMath(unwrapped);
+    const placeholders = [];
+    const maskToken = (match) => {
+      const idx = placeholders.length;
+      placeholders.push(match);
+      return `MATH${idx}`;
+    };
+    let masked = repaired.replace(
+      /((?<!\\)\$\$(?:\\.|[^$\\])+?\$\$|\\\[[\s\S]+?\\\]|\\\([\s\S]+?\\\)|\\\$\s*\d[\d.,]*|(?<!\\)\$(?!\$)(?:\\.|[^$\\\n])+?\$)/g,
+      maskToken
+    );
+    if (/(?<!\\)\$/.test(masked)) {
+      masked = masked.replace(
+        /(?<!\\)\$\s*([^$\n.;!?]+?(?:\\[A-Za-z]+|[_^=])[A-Za-z0-9\\{}^_+\-*/=<> ]*)/g,
+        (_, body) => maskToken(`$${body.trim()}$`)
+      );
+    }
+    masked = masked.replace(NAKED_CMD_REGEX, (m) => maskToken(`$${m.trim()}$`));
+    masked = masked.replace(
+      /(?<![A-Za-z0-9_\\])([A-Za-z]{1,2}(?:_(?:\{[^{}]+\}|[A-Za-z0-9]{1,3})|\^(?:\{[^{}]+\}|[A-Za-z0-9+\-]{1,3}))+|\d+\^(?:\{[^{}]+\}|[+\-]?\d+))(?![A-Za-z0-9_])/g,
+      (m) => maskToken(`$${m}$`)
+    );
+    return masked.replace(/\uE000MATH(\d+)\uE001/g, (_, idx) => placeholders[Number(idx)]);
+  }
+  var DELIMITED_MATH_REGEX = /((?<!\\)\$\$(?:\\.|[^$\\])+?\$\$|\\\[[\s\S]+?\\\]|\\\([\s\S]+?\\\)|(?<!\\)\$(?!\$)(?:\\.|[^$\\\n])+?\$)/g;
+  function renderLatexInTextChunk(textChunk = "", delimitedOnly = false) {
+    if (!textChunk) return "";
+    const normalized = delimitedOnly ? escapeBareCurrenciesOutsideMath(repairCorruptedLatexControlChars(textChunk)) : normalizeAndWrapMath(textChunk);
+    if (!normalized.includes("$") && !normalized.includes("\\(") && !normalized.includes("\\[") && !normalized.includes("\\")) {
+      return normalized;
+    }
+    let out = "";
+    let lastIdx = 0;
+    for (const m of normalized.matchAll(DELIMITED_MATH_REGEX)) {
+      const start = m.index ?? 0;
+      if (start > lastIdx) {
+        out += unescapePlainTextLatex(normalized.slice(lastIdx, start));
+      }
+      const token = m[0];
+      let expr = token;
+      let displayMode = false;
+      if (token.startsWith("$$") && token.endsWith("$$")) {
+        expr = token.slice(2, -2);
+        displayMode = true;
+      } else if (token.startsWith("\\[") && token.endsWith("\\]")) {
+        expr = token.slice(2, -2);
+        displayMode = true;
+      } else if (token.startsWith("\\(") && token.endsWith("\\)")) {
+        expr = token.slice(2, -2);
+      } else if (token.startsWith("$") && token.endsWith("$")) {
+        expr = token.slice(1, -1);
+      }
+      const cleaned = cleanLatexExpr(expr);
+      if (!cleaned || isFalsePositiveCurrencySpan(cleaned)) {
+        out += unescapePlainTextLatex(token);
+      } else {
+        try {
+          out += renderKatexCached(cleaned, displayMode);
+        } catch {
+          out += unescapePlainTextLatex(token);
+        }
+      }
+      lastIdx = start + token.length;
+    }
+    if (lastIdx < normalized.length) {
+      out += unescapePlainTextLatex(normalized.slice(lastIdx));
+    }
+    return out;
+  }
+  function renderLatexInsideHtml(htmlString = "", { allowSandboxScripts = false } = {}) {
+    const raw = repairCorruptedLatexControlChars(String(htmlString ?? ""));
+    if (!raw) return "";
+    const strippedRaw = allowSandboxScripts ? raw : raw.replace(/<script\b[^>]*>[\s\S]*?<\/script>/gi, "");
+    const savedBlocks = [];
+    const blockMasked = strippedRaw.replace(/<(script|style|svg|pre)\b[^>]*>[\s\S]*?<\/\1>/gi, (m, tagName) => {
+      const lowerTag = String(tagName || "").toLowerCase();
+      let blockContent = m;
+      if (!allowSandboxScripts) {
+        if (lowerTag === "script") return "";
+        if (lowerTag === "svg") blockContent = sanitizeSvgMarkup(m);
+        else if (lowerTag === "style") {
+          const innerCss = m.replace(/^<style\b[^>]*>/i, "").replace(/<\/style>\s*$/i, "");
+          const cleanCss = sanitizeThemeCss(innerCss).trim();
+          blockContent = cleanCss ? `<style>${cleanCss}</style>` : "";
+        } else {
+          blockContent = sanitizeRichHtml(m);
+        }
+      }
+      const idx = savedBlocks.length;
+      savedBlocks.push(blockContent);
+      return `HTMLBLOCK${idx}`;
+    });
+    const brNormalized = blockMasked.replace(/<br\s*\/?>\s*\n/gi, "<br />");
+    const tagSplitRegex = /(<!--[\s\S]*?-->|<\/?[a-zA-Z][^>]*>)/g;
+    const parts = brNormalized.split(tagSplitRegex);
+    let blockContainerDepth = 0;
+    const processed = parts.map((part, idx) => {
+      if (idx % 2 === 1) {
+        if (/^<(?:table|thead|tbody|tr|ul|ol)\b/i.test(part)) blockContainerDepth++;
+        else if (/^<\/(?:table|thead|tbody|tr|ul|ol)\b/i.test(part)) {
+          blockContainerDepth = Math.max(0, blockContainerDepth - 1);
+        }
+        return part;
+      }
+      if (!part) return part;
+      return part.split(/(\uE002HTMLBLOCK\d+\uE003)/g).map((sub, sIdx) => {
+        if (sIdx % 2 === 1) return sub;
+        const withLatex = sub.includes("$") || sub.includes("\\") || sub.includes("_") || sub.includes("^") || sub.includes("{{c") ? renderLatexInTextChunk(sub) : sub;
+        return blockContainerDepth === 0 ? withLatex.replace(/\n/g, "<br />") : withLatex;
+      }).join("");
+    }).join("");
+    const restored = processed.replace(/\uE002HTMLBLOCK(\d+)\uE003/g, (_, idx) => savedBlocks[Number(idx)]);
+    return allowSandboxScripts ? restored : sanitizeRichHtml(restored);
+  }
+  function renderMaterialHtmlMath(html = "") {
+    const source = String(html || "");
+    if (!/[\\$]/.test(source)) return source;
+    const markup = /<!--[\s\S]*?(?:-->|$)|<![^>]*>|<(head|script|style|template|noscript|iframe|textarea|title|svg|math|pre|code)(?=[\s/>])(?:[^<>"']|"[^"]*"|'[^']*')*>(?:[\s\S]*?(?:<\/\1\s*>|$))|<\/?[a-z][\w:-]*(?=[\s/>])(?:[^<>"']|"[^"]*"|'[^']*')*>/gi;
+    let result = "";
+    let offset = 0;
+    for (const match of source.matchAll(markup)) {
+      result += renderLatexInTextChunk(source.slice(offset, match.index), true) + match[0];
+      offset = match.index + match[0].length;
+    }
+    return result + renderLatexInTextChunk(source.slice(offset), true);
+  }
+  registerOnAG({ DELIMITED_MATH_REGEX, RICH_HTML_WITHOUT_BR_REGEX, cleanLatexExpr, hasInteractiveHtmlControls, isFalsePositiveCurrencySpan, normalizeAndWrapMath, renderLatexInsideHtml, sanitizeSafeHtml, unescapePlainTextLatex });
+
   // js/core/materials-tree.js
   function normalizeMaterialFolderPath(rawPath = "") {
     return String(rawPath || "").replace(/[\\/]+/g, "::").split("::").map((part) => part.trim()).filter(Boolean).join("::");
@@ -5688,7 +5922,9 @@ ${explainHtml}
     return plain.slice(0, 180);
   }
   function buildResponsiveHtmlDocument(rawHtml = "", { fitMobile = true, zoomPct = 100 } = {}) {
-    const src = String(rawHtml || "");
+    const raw = String(rawHtml || "");
+    const src = renderMaterialHtmlMath(raw);
+    const mathStyles = src === raw ? "" : String(globalThis.KATEX_CSS || "").replace(/<\/style/gi, "<\\/style");
     const safeZoom = Math.max(50, Math.min(220, Number(zoomPct || 100)));
     const zoomStyle = safeZoom !== 100 ? `html { zoom: ${(safeZoom / 100).toFixed(2)}; }` : "";
     const sandboxStorageShim = `<script id="farolingo-sandbox-storage-shim">
@@ -5714,6 +5950,7 @@ ${explainHtml}
 <\/script>`;
     const responsiveHelperCss = `
 ${sandboxStorageShim}
+${mathStyles ? `<style id="farolingo-material-math">${mathStyles}</style>` : ""}
 <style id="farolingo-material-helper">
   *, *::before, *::after { box-sizing: border-box; }
   html { min-height: 100%; -webkit-text-size-adjust: 100%; ${zoomStyle} }
@@ -5770,7 +6007,7 @@ ${viewportMeta}`);
       output = output.replace(/<head([^>]*)>/i, '<head$1>\n<meta charset="UTF-8">');
     }
     if (/<\/head>/i.test(output)) {
-      output = output.replace(/<\/head>/i, `${responsiveHelperCss}
+      output = output.replace(/<\/head>/i, () => `${responsiveHelperCss}
 </head>`);
     } else {
       output = `${responsiveHelperCss}
@@ -19361,228 +19598,6 @@ service cloud.firestore {
   }
   registerOnAG({ ImageCropperModal });
 
-  // js/utils/latex-render.js
-  var NAKED_LATEX_CMDS = "Delta|Gamma|Lambda|Omega|Phi|Pi|Psi|Sigma|Theta|Upsilon|Xi|alpha|beta|gamma|delta|epsilon|varepsilon|zeta|eta|theta|vartheta|iota|kappa|lambda|mu|nu|xi|pi|rho|sigma|tau|upsilon|phi|varphi|chi|psi|omega|frac|dfrac|tfrac|sqrt|sum|prod|int|oint|lim|infty|partial|nabla|pm|mp|times|div|cdot|ast|star|circ|bullet|degree|leq|le|geq|ge|neq|ne|approx|equiv|cong|sim|propto|rightarrow|leftarrow|leftrightarrow|Rightarrow|Leftarrow|Leftrightarrow|implies|iff|impliedby|to|mapsto|overrightarrow|overleftarrow|vec|hat|widehat|bar|overline|underline|tilde|widetilde|dot|ddot|text|mathrm|mathbf|mathit|mathsf|mathcal|mathbb|ce|sin|cos|tan|cot|sec|csc|ln|log|exp|binom|forall|exists|in|notin|subset|subseteq|cup|cap|emptyset|therefore|because|angle|perp|parallel|triangle";
-  var NAKED_CMD_REGEX = new RegExp(
-    `(\\\\(?:${NAKED_LATEX_CMDS})(?![A-Za-z])(?:\\s*\\{(?:[^{}]|\\{[^{}]*\\})*\\})*(?:\\s*[_^]\\s*(?:\\{(?:[^{}]|\\{[^{}]*\\})*\\}|[A-Za-z0-9+\\-]+))*(?:\\s*(?:=|!=|<=|>=|<|>|\\\\(?:neq|leq|geq|approx|equiv|to|rightarrow))\\s*(?:\\\\(?:${NAKED_LATEX_CMDS})(?:\\s*\\{(?:[^{}]|\\{[^{}]*\\})*\\})*|[+\\-]?[A-Za-z0-9]+(?:[_^](?:\\{[^{}]+\\}|[A-Za-z0-9]+))?))*)`,
-    "g"
-  );
-  var RICH_HTML_WITHOUT_BR_REGEX = /<\/?(?:b|strong|i|em|u|s|p|div|span|ul|ol|li|dl|dt|dd|table|thead|tbody|tfoot|tr|th|td|code|pre|blockquote|mark|small|sub|sup|hr|h[1-6]|details|summary|img|svg|ruby|rt|rp|kbd|section|article|header|footer|figure|figcaption)\b[^>]*>/i;
-  function hasInteractiveHtmlControls(str = "") {
-    const s = String(str ?? "");
-    return /<(?:button|input|select|textarea|canvas|script|iframe)\b|data-correct\s*=|data-answer\s*=/i.test(
-      s
-    );
-  }
-  function sanitizeSafeHtml(rawHtml = "") {
-    return sanitizeRichHtml(rawHtml);
-  }
-  var katexRenderCache = /* @__PURE__ */ new Map();
-  var MAX_KATEX_CACHE = 800;
-  function renderKatexCached(cleanedExpr, displayMode) {
-    const key = `${displayMode ? "D" : "I"}:${cleanedExpr}`;
-    const cached = katexRenderCache.get(key);
-    if (cached !== void 0) return cached;
-    const html = katex.renderToString(cleanedExpr, {
-      displayMode,
-      throwOnError: false,
-      strict: "ignore",
-      output: "htmlAndMathml"
-    });
-    if (katexRenderCache.size >= MAX_KATEX_CACHE) {
-      const oldestKey = katexRenderCache.keys().next().value;
-      if (oldestKey !== void 0) katexRenderCache.delete(oldestKey);
-    }
-    katexRenderCache.set(key, html);
-    return html;
-  }
-  function cleanLatexExpr(expr = "") {
-    let out = String(expr || "").replace(/&gt;/gi, ">").replace(/&lt;/gi, "<").replace(/&amp;/gi, "&").replace(/&nbsp;/gi, " ").replace(/&quot;/gi, '"').replace(/&#39;/g, "'").replace(/\\\\([%$&#])/g, "\\$1").trim();
-    if (!out.includes("\n")) {
-      out = out.replace(/(?<=[\d}\s])(?<!\\)%/g, "\\%");
-    }
-    return out;
-  }
-  function unescapePlainTextLatex(str = "") {
-    if (!str || !str.includes("\\")) return str;
-    return String(str).replace(/\\([%$&#])/g, "$1");
-  }
-  function escapeBareCurrenciesOutsideMath(str = "") {
-    if (!str || !str.includes("$")) return str;
-    let out = "";
-    let i = 0;
-    let inInline = false;
-    let inDisplay = false;
-    while (i < str.length) {
-      const ch = str[i];
-      if (ch === "\\" && i + 1 < str.length) {
-        const next = str[i + 1];
-        if (next === "[" && !inInline && !inDisplay) inDisplay = true;
-        else if (next === "]" && inDisplay) inDisplay = false;
-        else if (next === "(" && !inInline && !inDisplay) inInline = true;
-        else if (next === ")" && inInline) inInline = false;
-        out += str.slice(i, i + 2);
-        i += 2;
-        continue;
-      }
-      if (ch === "\n") {
-        inInline = false;
-        out += ch;
-        i++;
-        continue;
-      }
-      if (!inInline && !inDisplay) {
-        const prevChar = i > 0 ? str[i - 1] : "";
-        if (!/[A-Za-z0-9\\]/.test(prevChar)) {
-          const currMatch = /^(R|US|U|C|A|Cr|Cz)\$(?=\s*\d)/.exec(str.slice(i));
-          if (currMatch) {
-            out += `${currMatch[1]}\\$`;
-            i += currMatch[0].length;
-            continue;
-          }
-        }
-      }
-      if (ch === "$" && str[i + 1] === "$") {
-        inDisplay = !inDisplay;
-        out += "$$";
-        i += 2;
-        continue;
-      }
-      if (ch === "$" && !inDisplay) {
-        inInline = !inInline;
-        out += "$";
-        i++;
-        continue;
-      }
-      out += ch;
-      i++;
-    }
-    return out;
-  }
-  function isFalsePositiveCurrencySpan(cleanedExpr = "") {
-    if (!cleanedExpr) return true;
-    if (/[\\^_=+\-*/<>{}]/.test(cleanedExpr)) return false;
-    return /^\s*\d[\d.,]*\s+[A-Za-zÀ-ÿ]{1,20}(?:\s+[A-Za-zÀ-ÿ0-9ºª.,]+)*\s*$/.test(cleanedExpr);
-  }
-  function normalizeAndWrapMath(input = "") {
-    const unwrapped = unwrapAllClozeText(String(input ?? ""));
-    if (!unwrapped) return "";
-    const repaired = escapeBareCurrenciesOutsideMath(unwrapped);
-    const placeholders = [];
-    const maskToken = (match) => {
-      const idx = placeholders.length;
-      placeholders.push(match);
-      return `MATH${idx}`;
-    };
-    let masked = repaired.replace(
-      /((?<!\\)\$\$(?:\\.|[^$\\])+?\$\$|\\\[[\s\S]+?\\\]|\\\([\s\S]+?\\\)|\\\$\s*\d[\d.,]*|(?<!\\)\$(?!\$)(?:\\.|[^$\\\n])+?\$)/g,
-      maskToken
-    );
-    if (/(?<!\\)\$/.test(masked)) {
-      masked = masked.replace(
-        /(?<!\\)\$\s*([^$\n.;!?]+?(?:\\[A-Za-z]+|[_^=])[A-Za-z0-9\\{}^_+\-*/=<> ]*)/g,
-        (_, body) => maskToken(`$${body.trim()}$`)
-      );
-    }
-    masked = masked.replace(NAKED_CMD_REGEX, (m) => maskToken(`$${m.trim()}$`));
-    masked = masked.replace(
-      /(?<![A-Za-z0-9_\\])([A-Za-z]{1,2}(?:_(?:\{[^{}]+\}|[A-Za-z0-9]{1,3})|\^(?:\{[^{}]+\}|[A-Za-z0-9+\-]{1,3}))+|\d+\^(?:\{[^{}]+\}|[+\-]?\d+))(?![A-Za-z0-9_])/g,
-      (m) => maskToken(`$${m}$`)
-    );
-    return masked.replace(/\uE000MATH(\d+)\uE001/g, (_, idx) => placeholders[Number(idx)]);
-  }
-  var DELIMITED_MATH_REGEX = /((?<!\\)\$\$(?:\\.|[^$\\])+?\$\$|\\\[[\s\S]+?\\\]|\\\([\s\S]+?\\\)|(?<!\\)\$(?!\$)(?:\\.|[^$\\\n])+?\$)/g;
-  function renderLatexInTextChunk(textChunk = "") {
-    if (!textChunk) return "";
-    const normalized = normalizeAndWrapMath(textChunk);
-    if (!normalized.includes("$") && !normalized.includes("\\(") && !normalized.includes("\\[") && !normalized.includes("\\")) {
-      return normalized;
-    }
-    let out = "";
-    let lastIdx = 0;
-    for (const m of normalized.matchAll(DELIMITED_MATH_REGEX)) {
-      const start = m.index ?? 0;
-      if (start > lastIdx) {
-        out += unescapePlainTextLatex(normalized.slice(lastIdx, start));
-      }
-      const token = m[0];
-      let expr = token;
-      let displayMode = false;
-      if (token.startsWith("$$") && token.endsWith("$$")) {
-        expr = token.slice(2, -2);
-        displayMode = true;
-      } else if (token.startsWith("\\[") && token.endsWith("\\]")) {
-        expr = token.slice(2, -2);
-        displayMode = true;
-      } else if (token.startsWith("\\(") && token.endsWith("\\)")) {
-        expr = token.slice(2, -2);
-      } else if (token.startsWith("$") && token.endsWith("$")) {
-        expr = token.slice(1, -1);
-      }
-      const cleaned = cleanLatexExpr(expr);
-      if (!cleaned || isFalsePositiveCurrencySpan(cleaned)) {
-        out += unescapePlainTextLatex(token);
-      } else {
-        try {
-          out += renderKatexCached(cleaned, displayMode);
-        } catch {
-          out += unescapePlainTextLatex(token);
-        }
-      }
-      lastIdx = start + token.length;
-    }
-    if (lastIdx < normalized.length) {
-      out += unescapePlainTextLatex(normalized.slice(lastIdx));
-    }
-    return out;
-  }
-  function renderLatexInsideHtml(htmlString = "", { allowSandboxScripts = false } = {}) {
-    const raw = repairCorruptedLatexControlChars(String(htmlString ?? ""));
-    if (!raw) return "";
-    const strippedRaw = allowSandboxScripts ? raw : raw.replace(/<script\b[^>]*>[\s\S]*?<\/script>/gi, "");
-    const savedBlocks = [];
-    const blockMasked = strippedRaw.replace(/<(script|style|svg|pre)\b[^>]*>[\s\S]*?<\/\1>/gi, (m, tagName) => {
-      const lowerTag = String(tagName || "").toLowerCase();
-      let blockContent = m;
-      if (!allowSandboxScripts) {
-        if (lowerTag === "script") return "";
-        if (lowerTag === "svg") blockContent = sanitizeSvgMarkup(m);
-        else if (lowerTag === "style") {
-          const innerCss = m.replace(/^<style\b[^>]*>/i, "").replace(/<\/style>\s*$/i, "");
-          const cleanCss = sanitizeThemeCss(innerCss).trim();
-          blockContent = cleanCss ? `<style>${cleanCss}</style>` : "";
-        } else {
-          blockContent = sanitizeRichHtml(m);
-        }
-      }
-      const idx = savedBlocks.length;
-      savedBlocks.push(blockContent);
-      return `HTMLBLOCK${idx}`;
-    });
-    const brNormalized = blockMasked.replace(/<br\s*\/?>\s*\n/gi, "<br />");
-    const tagSplitRegex = /(<!--[\s\S]*?-->|<\/?[a-zA-Z][^>]*>)/g;
-    const parts = brNormalized.split(tagSplitRegex);
-    let blockContainerDepth = 0;
-    const processed = parts.map((part, idx) => {
-      if (idx % 2 === 1) {
-        if (/^<(?:table|thead|tbody|tr|ul|ol)\b/i.test(part)) blockContainerDepth++;
-        else if (/^<\/(?:table|thead|tbody|tr|ul|ol)\b/i.test(part)) {
-          blockContainerDepth = Math.max(0, blockContainerDepth - 1);
-        }
-        return part;
-      }
-      if (!part) return part;
-      return part.split(/(\uE002HTMLBLOCK\d+\uE003)/g).map((sub, sIdx) => {
-        if (sIdx % 2 === 1) return sub;
-        const withLatex = sub.includes("$") || sub.includes("\\") || sub.includes("_") || sub.includes("^") || sub.includes("{{c") ? renderLatexInTextChunk(sub) : sub;
-        return blockContainerDepth === 0 ? withLatex.replace(/\n/g, "<br />") : withLatex;
-      }).join("");
-    }).join("");
-    const restored = processed.replace(/\uE002HTMLBLOCK(\d+)\uE003/g, (_, idx) => savedBlocks[Number(idx)]);
-    return allowSandboxScripts ? restored : sanitizeRichHtml(restored);
-  }
-  registerOnAG({ DELIMITED_MATH_REGEX, RICH_HTML_WITHOUT_BR_REGEX, cleanLatexExpr, hasInteractiveHtmlControls, isFalsePositiveCurrencySpan, normalizeAndWrapMath, renderLatexInsideHtml, sanitizeSafeHtml, unescapePlainTextLatex });
-
   // js/components/rich-math-text.js
   var { useMemo: useMemo2 } = React;
   var INLINE_MD_REGEX = /(\*\*[^*\n]+?\*\*|__[^_\n]+?__|`[^`\n]+`|(?<![A-Za-z0-9*\\])\*([^\s*][^*\n]*?[^\s*])\*(?![A-Za-z0-9*]))/g;
@@ -24891,8 +24906,7 @@ ${zoomedImageUrl && jsx`<${ModalPortal} onClose=${() => setZoomedImageUrl(null)}
         theoreticalCount: list.filter((c) => Boolean(c.is_theoretical || c.is_language)).length,
         mentalBaseCount: list.filter(
           (c) => c.card_type !== "html_interactive" && c.has_mental_content !== false
-        ).length,
-        dedicatedMentalCount: list.filter((c) => Boolean(c.is_mental_speed)).length
+        ).length
       };
     }, [cardSummaries, selectedCategory, selectedDeckIds]);
     function toggleDeck(id) {
@@ -24975,9 +24989,8 @@ ${zoomedImageUrl && jsx`<${ModalPortal} onClose=${() => setZoomedImageUrl(null)}
       {
         mode: "mental_speed",
         title: "Speed Mental (De Cabeça)",
-        desc: matchingStats.dedicatedMentalCount > 0 ? `Combina questões nativas e reformulações dos conceitos de todos os cartões da seleção (${matchingStats.dedicatedMentalCount} nativas + etapas).` : "Gera questões novas a partir dos conceitos de todos os cartões da seleção, sem depender de uma fila literal.",
-        features: ["Conceitos de todos os cartões", "∞ ou quantidade livre"],
-        cta: "Gerar questões",
+        desc: "Resolva um exercício curto por vez, com os conceitos dos baralhos selecionados. Sem perguntas de definição.",
+        cta: "Começar treino rápido",
         icon: Flame,
         accent: "text-amber-700 bg-amber-100",
         disabled: matchingStats.mentalBaseCount === 0
@@ -25067,7 +25080,7 @@ ${zoomedImageUrl && jsx`<${ModalPortal} onClose=${() => setZoomedImageUrl(null)}
     <header className="rounded-2xl bg-white border border-slate-200 px-5 py-4 space-y-0.5">
       <h1 className="text-xl sm:text-2xl font-bold text-slate-900">Praticar</h1>
       <p className="text-xs sm:text-sm text-slate-600">
-        Filtre as pastas, baralhos ou assuntos que deseja treinar e escolha um formato de exercício.
+        Escolha o que treinar e depois selecione um modo.
       </p>
     </header>
 
@@ -25076,7 +25089,7 @@ ${zoomedImageUrl && jsx`<${ModalPortal} onClose=${() => setZoomedImageUrl(null)}
         <div className="flex items-center gap-2">
           <${Filter} className="w-4 h-4 text-indigo-600" />
           <span className="font-bold text-slate-900 text-sm sm:text-base">
-            Opções da prática
+            Conteúdo para praticar
           </span>
         </div>
 
@@ -25091,98 +25104,6 @@ ${zoomedImageUrl && jsx`<${ModalPortal} onClose=${() => setZoomedImageUrl(null)}
               <${RotateCcw8} className="w-3.5 h-3.5" />
               Limpar filtros
             </button>`}
-        </div>
-      </div>
-
-      <div className="flex flex-wrap items-end justify-between gap-4">
-        <div className="space-y-1.5">
-          <div className="flex flex-wrap items-center gap-2">
-            <label className="text-xs font-semibold text-slate-600">
-              Ordem dos cartões
-            </label>
-            <span className="text-[11px] text-slate-400">
-              · ${(ORDER_OPTIONS.find((o) => o.id === orderMode) || ORDER_OPTIONS[0]).sub}
-            </span>
-          </div>
-          <div className="ag-seg-group">
-            ${ORDER_OPTIONS.map((opt) => {
-      const active = orderMode === opt.id;
-      return jsx`<button
-                key=${opt.id}
-                type="button"
-                title=${opt.sub}
-                onClick=${() => setOrderMode(opt.id)}
-                className=${`ag-seg-btn ${active ? "ag-seg-btn-active" : ""}`}>
-                ${opt.label}
-              </button>`;
-    })}
-          </div>
-        </div>
-
-        <div className="space-y-1.5">
-          <label className="block text-xs font-semibold text-slate-600">
-            Quantidade de questões / cartões
-          </label>
-          <div className="flex flex-wrap items-center gap-1.5">
-            <div className="ag-seg-group">
-              ${ROUND_SIZES.map(
-      (num2) => jsx`<button
-                  key=${num2}
-                  type="button"
-                  onClick=${() => {
-        setRoundLimit(num2);
-        setCustomLimitText("");
-      }}
-                  className=${`ag-seg-btn ${roundLimit === num2 && !customLimitText ? "ag-seg-btn-active" : ""}`}>
-                  ${num2}
-                </button>`
-    )}
-              <button
-                type="button"
-                title="Sem limite fixo: continue respondendo infinitamente até clicar em Concluir"
-                onClick=${() => {
-      setRoundLimit("infinite");
-      setCustomLimitText("");
-    }}
-                className=${`ag-seg-btn ${roundLimit === "infinite" ? "ag-seg-btn-active" : ""}`}>
-                ∞ Infinito
-              </button>
-            </div>
-            <input
-              type="text"
-              inputMode="numeric"
-              pattern="[0-9]*"
-              placeholder="Qtd livre"
-              title="Digite qualquer quantidade positiva de questões, sem limite fixo"
-              aria-label="Escolher quantidade personalizada de questões"
-              value=${customLimitText}
-              onChange=${(e) => {
-      const digits = String(e.target.value || "").replace(/\D+/g, "");
-      setCustomLimitText(digits);
-      const n = Number(digits);
-      if (Number.isSafeInteger(n) && n >= 1) {
-        setRoundLimit(n);
-      }
-    }}
-              className="ag-speed-qty-input" />
-          </div>
-        </div>
-
-        <div className="space-y-1.5">
-          <label className="block text-xs font-semibold text-slate-600">
-            Agendamento FSRS
-          </label>
-          <button
-            type="button"
-            onClick=${() => setFreeReviewMode((v) => !v)}
-            title="Quando ativado, você pratica qualquer formato livremente sem alterar intervalos, lapsos ou datas do FSRS."
-            className=${`h-9 px-3 rounded-xl border text-xs font-semibold inline-flex items-center gap-2 cursor-pointer transition-all ${freeReviewMode ? "border-emerald-300 bg-emerald-50 text-emerald-800" : "border-slate-200 bg-slate-50 text-slate-700 hover:bg-slate-100"}`}>
-            <span
-              className=${`w-4 h-4 rounded flex items-center justify-center border ${freeReviewMode ? "bg-emerald-600 border-emerald-600 text-white" : "bg-white border-slate-300"}`}>
-              ${freeReviewMode ? jsx`<${Check8} className="w-3 h-3" />` : null}
-            </span>
-            <span>Treino livre (não altera FSRS)</span>
-          </button>
         </div>
       </div>
 
@@ -25217,8 +25138,9 @@ ${zoomedImageUrl && jsx`<${ModalPortal} onClose=${() => setZoomedImageUrl(null)}
           <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-2">
             <div className="flex flex-wrap items-center gap-2">
               <label className="block text-xs font-semibold text-slate-600">
-                Baralhos e pastas (selecione um ou mais, ou deixe vazio para todos)
+                Baralhos e pastas
               </label>
+              ${selectedDeckIds.length === 0 && jsx`<span className="text-xs text-slate-500">Todos por padrão</span>`}
               ${selectedDeckIds.length > 0 && jsx`<span className="px-2 py-0.5 rounded-full bg-indigo-100 text-indigo-700 text-[11px] font-bold">
                   ${selectedDeckIds.length} ${selectedDeckIds.length === 1 ? "baralho marcado" : "baralhos marcados"}
                 </span>`}
@@ -25357,6 +25279,100 @@ ${zoomedImageUrl && jsx`<${ModalPortal} onClose=${() => setZoomedImageUrl(null)}
       return renderNodes(deckTree);
     })()}
         </div>`}
+      <details className="border-t border-slate-100 pt-3 text-sm">
+        <summary className="cursor-pointer font-semibold text-slate-700">Opções da prática</summary>
+        <div className="flex flex-wrap items-end justify-between gap-4 pt-3">
+          <div className="space-y-1.5">
+            <div className="flex flex-wrap items-center gap-2">
+              <label className="text-xs font-semibold text-slate-600">
+                Ordem dos cartões
+              </label>
+              <span className="text-[11px] text-slate-400">
+                · ${(ORDER_OPTIONS.find((o) => o.id === orderMode) || ORDER_OPTIONS[0]).sub}
+              </span>
+            </div>
+            <div className="ag-seg-group">
+              ${ORDER_OPTIONS.map((opt) => {
+      const active = orderMode === opt.id;
+      return jsx`<button
+                  key=${opt.id}
+                  type="button"
+                  title=${opt.sub}
+                  onClick=${() => setOrderMode(opt.id)}
+                  className=${`ag-seg-btn ${active ? "ag-seg-btn-active" : ""}`}>
+                  ${opt.label}
+                </button>`;
+    })}
+            </div>
+          </div>
+
+          <div className="space-y-1.5">
+            <label className="block text-xs font-semibold text-slate-600">
+              Tamanho da rodada
+            </label>
+            <div className="flex flex-wrap items-center gap-1.5">
+              <div className="ag-seg-group">
+                ${ROUND_SIZES.map(
+      (num2) => jsx`<button
+                    key=${num2}
+                    type="button"
+                    onClick=${() => {
+        setRoundLimit(num2);
+        setCustomLimitText("");
+      }}
+                    className=${`ag-seg-btn ${roundLimit === num2 && !customLimitText ? "ag-seg-btn-active" : ""}`}>
+                    ${num2}
+                  </button>`
+    )}
+                <button
+                  type="button"
+                  title="Sem limite fixo: continue respondendo infinitamente até clicar em Concluir"
+                  onClick=${() => {
+      setRoundLimit("infinite");
+      setCustomLimitText("");
+    }}
+                  className=${`ag-seg-btn ${roundLimit === "infinite" ? "ag-seg-btn-active" : ""}`}>
+                  ∞ Infinito
+                </button>
+              </div>
+              <input
+                type="text"
+                inputMode="numeric"
+                pattern="[0-9]*"
+                placeholder="Qtd livre"
+                title="Digite qualquer quantidade positiva de questões, sem limite fixo"
+                aria-label="Escolher quantidade personalizada de questões"
+                value=${customLimitText}
+                onChange=${(e) => {
+      const digits = String(e.target.value || "").replace(/\D+/g, "");
+      setCustomLimitText(digits);
+      const n = Number(digits);
+      if (Number.isSafeInteger(n) && n >= 1) {
+        setRoundLimit(n);
+      }
+    }}
+                className="ag-speed-qty-input" />
+            </div>
+          </div>
+
+          <div className="space-y-1.5">
+            <label className="block text-xs font-semibold text-slate-600">
+              Agendamento FSRS
+            </label>
+            <button
+              type="button"
+              onClick=${() => setFreeReviewMode((v) => !v)}
+              title="Quando ativado, você pratica qualquer formato livremente sem alterar intervalos, lapsos ou datas do FSRS."
+              className=${`h-9 px-3 rounded-xl border text-xs font-semibold inline-flex items-center gap-2 cursor-pointer transition-all ${freeReviewMode ? "border-emerald-300 bg-emerald-50 text-emerald-800" : "border-slate-200 bg-slate-50 text-slate-700 hover:bg-slate-100"}`}>
+              <span
+                className=${`w-4 h-4 rounded flex items-center justify-center border ${freeReviewMode ? "bg-emerald-600 border-emerald-600 text-white" : "bg-white border-slate-300"}`}>
+                ${freeReviewMode ? jsx`<${Check8} className="w-3 h-3" />` : null}
+              </span>
+              <span>Treino livre (não altera FSRS)</span>
+            </button>
+          </div>
+        </div>
+      </details>
     </section>
 
     <section className="grid grid-cols-1 md:grid-cols-2 lg:grid-cols-3 gap-4">
@@ -25365,26 +25381,21 @@ ${zoomedImageUrl && jsx`<${ModalPortal} onClose=${() => setZoomedImageUrl(null)}
       return jsx`<div
           key=${m.mode}
           className="rounded-2xl bg-white border border-slate-200 p-5 flex flex-col justify-between gap-4 hover:border-indigo-300 transition">
-          <div className="space-y-2.5">
-            <div className=${`w-10 h-10 rounded-xl flex items-center justify-center ${m.accent}`}>
-              <${Icon} className="w-5 h-5" />
+          <div className="flex items-start gap-3">
+            <div className=${`w-9 h-9 shrink-0 rounded-xl flex items-center justify-center ${m.accent}`}>
+              <${Icon} className="w-4 h-4" />
             </div>
-            <h3 className="text-base font-bold text-slate-900">${m.title}</h3>
-            <p className="text-xs sm:text-sm text-slate-600 leading-relaxed">${m.desc}</p>
-            ${m.features && jsx`<div className="flex flex-wrap gap-1.5">
-                ${m.features.map((feature) => jsx`<span
-                  key=${feature}
-                  className="px-2.5 py-1 rounded-lg bg-amber-50 border border-amber-200 text-amber-800 text-xs font-bold">
-                  ${feature}
-                </span>`)}
-              </div>`}
+            <div className="min-w-0">
+              <h3 className="text-base font-bold text-slate-900">${m.title}</h3>
+              <p className="mt-1 text-xs sm:text-sm text-slate-600 leading-relaxed">${m.desc}</p>
+            </div>
           </div>
 
           <button
             type="button"
             disabled=${m.disabled}
             onClick=${() => launchMode(m.mode)}
-            className=${`w-full py-2.5 rounded-xl text-xs sm:text-sm font-bold inline-flex items-center justify-center gap-1.5 cursor-pointer ${m.disabled ? "bg-slate-100 text-slate-400 cursor-not-allowed" : "btn-duo-primary"}`}>
+            className=${`w-full py-2.5 rounded-xl text-xs sm:text-sm font-bold inline-flex items-center justify-center gap-1.5 cursor-pointer ${m.disabled ? "bg-slate-100 text-slate-400 cursor-not-allowed" : m.mode === "mental_speed" ? "btn-duo-primary" : "btn-duo-neutral text-slate-800"}`}>
             ${m.disabled ? "Indisponível neste filtro" : jsx`<${React.Fragment}>
                     <${Play4} className="w-3.5 h-3.5 fill-current" />
                     <span>${m.cta || "Iniciar"}</span>
@@ -25528,11 +25539,12 @@ ${topic}${largeDeckBanner}${reviseModeHeader}${scopeRule}${areaFocusBanner}
  - **ZERO ALTERNATIVAS ABSURDAS/CARICATAS**: é **PROIBIDO** inventar opções ridículas ou fora do tema (*"Doutrina da Roma antiga"*, *"Rejeitava todo debate"*, *"Opiniões idênticas"*). Crie os 3 distratores usando **erros comuns reais daquela questão** (ex.: trocar anteperíodo por período, esquecer de subtrair na geratriz, inverter sinal ou causa/consequência).
 4. EM TODO BARALHO: 1 A 2 QUESTÕES PASSÍVEIS DE FAZER DE CABEÇA POR CONCEITO (ESTILO MATSPEED / ZETAMAC) + DIVISÃO EM ETAPAS QUANDO COMPLEXO:
  - **OBRIGATÓRIO EM TODO BARALHO E EM QUALQUER MATÉRIA**: para **CADA conceito do conteúdo**, gere obrigatoriamente **1 a 2 questões rápidas passíveis de resolver 100% de cabeça** (sem calculadora e sem rascunho pesado), marcando \`"is_question": true\`, \`"is_mental_speed": true\` e preenchendo \`"mental_answer"\` com a resposta curta e direta (ex.: \`"12"\`, \`"121/90"\`, \`"R$ 1.200,00"\`, \`"sp^3"\`, \`"Mitocôndria"\`, \`"Falta de crédito bancário"\`):
+   • **Aplicação, não definição**: marque como Speed Mental só uma tarefa independente, com um enunciado concreto de até 180 caracteres que o aluno resolva em uma operação ou decisão. Não pergunte “o que é”, “qual é a ideia central” nem use lacunas de memorização. Ex.: “Se $f(x)=2x+1$, quanto vale $f(3)$?” Para um caso não numérico, apresente a situação em uma frase antes da pergunta.
    • **Em Exatas, Física e Química**: escolha números redondos, múltiplos limpos e frações que simplificam de cabeça em poucos segundos (estilo *MatSpeed / Zetamac*) e inclua em \`"variants"\` mais **2 variações equivalentes com números redondos diferentes** (cada variante com \`front\`, \`mental_answer\`, \`quiz_answer\`, \`back\` com passo a passo em LaTeX, \`cloze_sentence\` e 3 \`distractors\` coerentes!).
    • **Em Humanas, Biologia, Linguagens e demais áreas**: crie **1 a 2 mini-questões ou situações-problema rápidas por conceito** que o aluno resolva de cabeça em segundos aplicando a ideia central (ex.: diagnóstico rápido de um caso curto, relação direta de causa → consequência, classificação imediata ou contraste entre dois conceitos próximos), com \`"mental_answer"\` curto (1 a 5 palavras) + \`"quiz_answer"\` completo!
  - **CONTEÚDO MUITO COMPLEXO OU RESOLUÇÃO MUITO LONGA → DIVIDA OBRIGATORIAMENTE EM ETAPAS DE CABEÇA (\`"mental_steps"\` + \`---passo---\`)**:
    • Caso o conceito seja muito complexo ou a resolução exija várias contas/raciocínios encadeados longos demais para fazer num único salto mental, **NUNCA jogue tudo num passo gigante**: **divida a questão em 2 a 4 etapas curtas e progressivas**, onde **CADA etapa individual seja simples e passível de resolver de cabeça** usando o resultado da etapa anterior!
-   • Nesses cards complexos, preencha \`"mental_steps"\` com cada etapa (\`[ { "prompt": "Etapa 1: ...", "answer": "...", "distractors": ["...", "...", "..."], "hint": "..." }, { "prompt": "Etapa 2: ...", "answer": "...", "distractors": ["...", "...", "..."] } ]\`) **E** estruture também o \`"back"\` separando os blocos com \`---passo---\` (ex.: \`"1) Primeiro passo: ... ---passo--- 2) Segundo passo: ... ---passo--- Conclusão: ..."\`), funcionando em etapas tanto no **Speed Mental** quanto na revisão normal!
+   • Nesses cards complexos, preencha \`"mental_steps"\` com cada etapa (\`[ { "prompt": "Etapa 1: ...", "answer": "...", "distractors": ["...", "...", "..."], "hint": "..." }, { "prompt": "Etapa 2: ...", "answer": "...", "distractors": ["...", "...", "..."] } ]\`) **E** estruture também o \`"back"\` separando os blocos com \`---passo---\` (ex.: \`"1) Primeiro passo: ... ---passo--- 2) Segundo passo: ... ---passo--- Conclusão: ..."\`), para a revisão normal. Para o **Speed Mental**, crie cartões adicionais com microexercícios independentes em vez de reutilizar esse enunciado longo!
  - **PROIBIDO DAR SPOILER DA QUESTÃO + DESENVOLVIMENTO EM LATEX**: NUNCA mostre um exemplo resolvido num card teórico e logo após crie uma questão com os MESMOS valores! Apresente sempre em \`back\` a conclusão direta seguida do desenvolvimento passo a passo claro em LaTeX (ex.: \`"Simples: R$ 1.200,00 e compostos: R$ 1.210,00<br>1) Simples (juros só sobre o valor inicial): $M = 1000(1 + 0,1 \\\\cdot 2) = 1200$<br>2) Compostos (juros sobre juros a cada mês): $M = 1000(1 + 0,1)^2 = 1210$"\`).
 5. RIQUEZA VISUAL OBRIGATÓRIA EM HUMANAS & BIOLOGIA + ADAPTAÇÃO POR DISCIPLINA:
  - **HUMANAS (História, Geografia, Sociologia, Filosofia) — VISUAIS EM 50% A 70%+ DOS CARDS**:
@@ -26813,11 +26825,11 @@ ${content}`);
           </div>`}
       </section>`}
 
-    ${workflowTab === "ai_bridge" && jsx`<div className="grid grid-cols-1 lg:grid-cols-2 gap-6">
+    ${workflowTab === "ai_bridge" && jsx`<div className="grid grid-cols-1 lg:grid-cols-2 gap-4 items-start">
         <section className="bg-white rounded-2xl border border-slate-200 p-6 space-y-4">
           <div className="flex flex-wrap items-center justify-between gap-2">
             <span className="px-2.5 py-1 rounded-full bg-indigo-100 text-indigo-800 text-xs font-semibold">
-              Passo 1 de 2
+              1 · Preparar instruções
             </span>
             <label className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg bg-slate-100 hover:bg-slate-200 text-slate-700 text-xs font-semibold cursor-pointer">
               <${Upload4} className="w-3.5 h-3.5" />
@@ -26836,7 +26848,7 @@ ${content}`);
               Copiar instruções para a IA
             </h2>
             <p className="text-xs text-slate-600 mt-0.5 leading-relaxed">
-              Crie cartões profundos com linguagem simples, alternativas equilibradas e esquemas visuais — ou revise e aprofunde um baralho que você já tem sem perder o progresso FSRS.
+              Adicione seu conteúdo, copie as instruções e cole na IA de sua preferência.
             </p>
           </div>
 
@@ -26857,7 +26869,7 @@ ${content}`);
     }}
               className=${`px-3 py-2.5 rounded-xl border text-xs font-bold flex items-center justify-center gap-1.5 cursor-pointer transition-all ${promptMode === "revise" ? "bg-indigo-600 text-white border-indigo-600 shadow-sm" : "bg-slate-50 text-slate-700 border-slate-200 hover:bg-slate-100"}`}>
               <${Wand2} className="w-3.5 h-3.5" />
-              Revisar e aprofundar existentes
+              Aprofundar baralho existente
             </button>
           </div>
 
@@ -26884,95 +26896,16 @@ ${content}`);
               </p>
             </div>`}
 
-          <div className="grid grid-cols-1 sm:grid-cols-3 gap-3">
-            <div>
-              <label className="block text-xs font-semibold text-slate-700 mb-1">Área</label>
-              <select
-                value=${subjectArea}
-                onChange=${(e) => {
-      const val = e.target.value;
-      setSubjectArea(val);
-      if (val === "humanas" || val === "biologia") {
-        setIncludeMindMaps(true);
-        setIncludeImagesAndDiagrams(true);
-      } else if (val === "quimica") {
-        setIncludeImagesAndDiagrams(true);
-        setIncludeCodeAndFormulas(true);
-      }
-    }}
-                className="w-full px-3 py-2 rounded-xl border border-slate-300 text-xs sm:text-sm bg-white">
-                <option value="auto">Automática</option>
-                <option value="exatas">Exatas e cálculos</option>
-                <option value="humanas">Humanas e textos</option>
-                <option value="biologia">Biologia e saúde</option>
-                <option value="quimica">Química</option>
-              </select>
-            </div>
-
-            <div>
-              <label className="block text-xs font-semibold text-slate-700 mb-1">
-                Assunto (opcional)
-              </label>
-              <input
-                type="text"
-                value=${subjectName}
-                onChange=${(e) => setSubjectName(e.target.value)}
-                placeholder="Ex.: Cinemática, Citologia..."
-                className="w-full px-3 py-2 rounded-xl border border-slate-300 text-xs sm:text-sm" />
-            </div>
-
-            <div>
-              <label className="block text-xs font-semibold text-slate-700 mb-1">
-                Abrangência
-              </label>
-              <select
-                value=${exhaustiveness}
-                onChange=${(e) => setExhaustiveness(e.target.value)}
-                className="w-full px-3 py-2 rounded-xl border border-slate-300 text-xs sm:text-sm bg-white">
-                <option value="total">100% — Abranger tudo</option>
-                <option value="essencial">Apenas o mais incidente</option>
-              </select>
-            </div>
-          </div>
-
-          <div className="rounded-xl bg-slate-50 border border-slate-200 p-3.5 space-y-2">
-            <div className="text-xs font-semibold text-slate-700">
-              Recursos adicionais permitidos nos cartões:
-            </div>
-            <div className="grid grid-cols-1 sm:grid-cols-2 gap-2 text-xs">
-              <label className="flex items-center gap-2 bg-white px-3 py-2 rounded-lg border border-slate-200 cursor-pointer font-medium text-slate-800">
-                <input
-                  type="checkbox"
-                  checked=${includeMindMaps}
-                  onChange=${(e) => setIncludeMindMaps(e.target.checked)}
-                  className="w-4 h-4 accent-indigo-600" />
-                <span>Esquemas e mapas de conceitos</span>
-              </label>
-              <label className="flex items-center gap-2 bg-white px-3 py-2 rounded-lg border border-slate-200 cursor-pointer font-medium text-slate-800">
-                <input
-                  type="checkbox"
-                  checked=${includeCodeAndFormulas}
-                  onChange=${(e) => setIncludeCodeAndFormulas(e.target.checked)}
-                  className="w-4 h-4 accent-indigo-600" />
-                <span>Fórmulas e trechos de código</span>
-              </label>
-              <label className="flex items-center gap-2 bg-white px-3 py-2 rounded-lg border border-slate-200 cursor-pointer font-medium text-slate-800">
-                <input
-                  type="checkbox"
-                  checked=${includeImagesAndDiagrams}
-                  onChange=${(e) => setIncludeImagesAndDiagrams(e.target.checked)}
-                  className="w-4 h-4 accent-indigo-600" />
-                <span>Diagramas e ilustrações</span>
-              </label>
-              <label className="flex items-center gap-2 bg-white px-3 py-2 rounded-lg border border-slate-200 cursor-pointer font-medium text-slate-800">
-                <input
-                  type="checkbox"
-                  checked=${includeHtmlLabs}
-                  onChange=${(e) => setIncludeHtmlLabs(e.target.checked)}
-                  className="w-4 h-4 accent-indigo-600" />
-                <span>Tabelas e telas interativas</span>
-              </label>
-            </div>
+          <div>
+            <label className="block text-xs font-semibold text-slate-700 mb-1">
+              Assunto (opcional)
+            </label>
+            <input
+              type="text"
+              value=${subjectName}
+              onChange=${(e) => setSubjectName(e.target.value)}
+              placeholder="Ex.: Cinemática, Citologia..."
+              className="w-full px-3 py-2 rounded-xl border border-slate-300 text-xs sm:text-sm" />
           </div>
 
           <div>
@@ -26994,6 +26927,88 @@ ${content}`);
               placeholder="Cole aqui o texto da sua aula, resumo ou apostila..."
               className="w-full p-3 rounded-xl border border-slate-300 text-xs font-mono" />
           </div>
+
+          <details className="rounded-xl border border-slate-200 p-3 space-y-3">
+            <summary className="text-xs font-semibold text-slate-700 cursor-pointer">Ajustar área, abrangência e recursos</summary>
+            <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
+              <div>
+                <label className="block text-xs font-semibold text-slate-700 mb-1">Área</label>
+                <select
+                  value=${subjectArea}
+                  onChange=${(e) => {
+      const val = e.target.value;
+      setSubjectArea(val);
+      if (val === "humanas" || val === "biologia") {
+        setIncludeMindMaps(true);
+        setIncludeImagesAndDiagrams(true);
+      } else if (val === "quimica") {
+        setIncludeImagesAndDiagrams(true);
+        setIncludeCodeAndFormulas(true);
+      }
+    }}
+                  className="w-full px-3 py-2 rounded-xl border border-slate-300 text-xs sm:text-sm bg-white">
+                  <option value="auto">Automática</option>
+                  <option value="exatas">Exatas e cálculos</option>
+                  <option value="humanas">Humanas e textos</option>
+                  <option value="biologia">Biologia e saúde</option>
+                  <option value="quimica">Química</option>
+                </select>
+              </div>
+
+              <div>
+                <label className="block text-xs font-semibold text-slate-700 mb-1">
+                  Abrangência
+                </label>
+                <select
+                  value=${exhaustiveness}
+                  onChange=${(e) => setExhaustiveness(e.target.value)}
+                  className="w-full px-3 py-2 rounded-xl border border-slate-300 text-xs sm:text-sm bg-white">
+                  <option value="total">100% — Abranger tudo</option>
+                  <option value="essencial">Apenas o mais incidente</option>
+                </select>
+              </div>
+            </div>
+
+            <div className="rounded-xl bg-slate-50 border border-slate-200 p-3.5 space-y-2">
+              <div className="text-xs font-semibold text-slate-700">
+                Recursos adicionais permitidos nos cartões:
+              </div>
+              <div className="grid grid-cols-1 sm:grid-cols-2 gap-2 text-xs">
+                <label className="flex items-center gap-2 bg-white px-3 py-2 rounded-lg border border-slate-200 cursor-pointer font-medium text-slate-800">
+                  <input
+                    type="checkbox"
+                    checked=${includeMindMaps}
+                    onChange=${(e) => setIncludeMindMaps(e.target.checked)}
+                    className="w-4 h-4 accent-indigo-600" />
+                  <span>Esquemas e mapas de conceitos</span>
+                </label>
+                <label className="flex items-center gap-2 bg-white px-3 py-2 rounded-lg border border-slate-200 cursor-pointer font-medium text-slate-800">
+                  <input
+                    type="checkbox"
+                    checked=${includeCodeAndFormulas}
+                    onChange=${(e) => setIncludeCodeAndFormulas(e.target.checked)}
+                    className="w-4 h-4 accent-indigo-600" />
+                  <span>Fórmulas e trechos de código</span>
+                </label>
+                <label className="flex items-center gap-2 bg-white px-3 py-2 rounded-lg border border-slate-200 cursor-pointer font-medium text-slate-800">
+                  <input
+                    type="checkbox"
+                    checked=${includeImagesAndDiagrams}
+                    onChange=${(e) => setIncludeImagesAndDiagrams(e.target.checked)}
+                    className="w-4 h-4 accent-indigo-600" />
+                  <span>Diagramas e ilustrações</span>
+                </label>
+                <label className="flex items-center gap-2 bg-white px-3 py-2 rounded-lg border border-slate-200 cursor-pointer font-medium text-slate-800">
+                  <input
+                    type="checkbox"
+                    checked=${includeHtmlLabs}
+                    onChange=${(e) => setIncludeHtmlLabs(e.target.checked)}
+                    className="w-4 h-4 accent-indigo-600" />
+                  <span>Tabelas e telas interativas</span>
+                </label>
+              </div>
+            </div>
+          </details>
 
           <details className="rounded-xl bg-slate-50 border border-slate-200 p-3 text-xs">
             <summary className="font-semibold text-slate-700 cursor-pointer">
@@ -27022,7 +27037,7 @@ ${content}`);
           <div className="space-y-4">
             <div className="flex flex-wrap items-center justify-between gap-2">
               <span className="px-2.5 py-1 rounded-full bg-emerald-100 text-emerald-800 text-xs font-semibold">
-                Passo 2 de 2
+                2 · Importar cartões
               </span>
               <div className="flex flex-wrap items-center gap-1.5">
                 <button
@@ -27034,7 +27049,7 @@ ${content}`);
       setError("");
     }}
                   className="px-2.5 py-1 rounded-lg bg-slate-100 hover:bg-slate-200 text-slate-700 text-xs font-semibold cursor-pointer">
-                  Testar com exemplo
+                  Exemplo completo
                 </button>
                 <button
                   type="button"
@@ -27064,54 +27079,8 @@ ${content}`);
                 Colar a resposta da IA
               </h2>
               <p className="text-xs text-slate-600 mt-0.5 leading-relaxed">
-                Cole abaixo a resposta gerada pela IA. Você pode revisar os cartões e adicionar imagens antes de salvar.
+                Cole a resposta da IA. Se quiser, confira os cartões antes de salvar.
               </p>
-            </div>
-
-            <div className="grid grid-cols-1 sm:grid-cols-3 gap-3">
-              <div>
-                <label className="block text-xs font-semibold text-slate-700 mb-1">
-                  Onde salvar?
-                </label>
-                <select
-                  value=${targetDeckId}
-                  onChange=${(e) => setTargetDeckId(e.target.value)}
-                  className="w-full px-3 py-2 rounded-xl border border-slate-300 text-xs sm:text-sm bg-white">
-                  <option value="">Criar novo baralho</option>
-                  ${decks.map(
-      (d) => jsx`<option key=${d.id} value=${d.id}>
-                      Adicionar em: ${formatFolderBreadcrumb(d.title)}
-                    </option>`
-    )}
-                </select>
-              </div>
-
-              ${!targetDeckId && jsx`<div>
-                  <label className="block text-xs font-semibold text-slate-700 mb-1">
-                    Dentro de qual pasta?
-                  </label>
-                  <select
-                    value=${parentFolder}
-                    onChange=${(e) => setParentFolder(e.target.value)}
-                    className="w-full px-3 py-2 rounded-xl border border-slate-300 text-xs sm:text-sm bg-white">
-                    <option value="">Fora de pastas (raiz)</option>
-                    ${existingFolders.map(
-      (p) => jsx`<option key=${p} value=${p}>📁 ${formatFolderBreadcrumb(p)}</option>`
-    )}
-                  </select>
-                </div>`}
-
-              <div>
-                <label className="block text-xs font-semibold text-slate-700 mb-1">
-                  Nome do baralho (opcional)
-                </label>
-                <input
-                  type="text"
-                  value=${title}
-                  onChange=${(e) => setTitle(e.target.value)}
-                  placeholder="Ex.: Cinemática"
-                  className="w-full px-3 py-2 rounded-xl border border-slate-300 text-xs sm:text-sm" />
-              </div>
             </div>
 
             <textarea
@@ -27121,8 +27090,58 @@ ${content}`);
       setRawText(e.target.value);
       setCustomImagesModified(false);
     }}
-              placeholder="Cole aqui o texto devolvido pela IA..."
+              placeholder="Cole aqui a resposta em JSON…"
+              aria-label="Resposta da IA em JSON"
               className="w-full p-3.5 rounded-xl border border-slate-300 focus:border-emerald-500 focus:outline-none text-xs font-mono leading-relaxed bg-slate-50" />
+
+            <details className="rounded-xl border border-slate-200 p-3 space-y-3">
+              <summary className="text-xs font-semibold text-slate-700 cursor-pointer">Destino dos cartões</summary>
+              <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
+                <div>
+                  <label className="block text-xs font-semibold text-slate-700 mb-1">
+                    Onde salvar?
+                  </label>
+                  <select
+                    value=${targetDeckId}
+                    onChange=${(e) => setTargetDeckId(e.target.value)}
+                    className="w-full px-3 py-2 rounded-xl border border-slate-300 text-xs sm:text-sm bg-white">
+                    <option value="">Criar novo baralho</option>
+                    ${decks.map(
+      (d) => jsx`<option key=${d.id} value=${d.id}>
+                        Adicionar em: ${formatFolderBreadcrumb(d.title)}
+                      </option>`
+    )}
+                  </select>
+                </div>
+
+                ${!targetDeckId && jsx`<div>
+                    <label className="block text-xs font-semibold text-slate-700 mb-1">
+                      Dentro de qual pasta?
+                    </label>
+                    <select
+                      value=${parentFolder}
+                      onChange=${(e) => setParentFolder(e.target.value)}
+                      className="w-full px-3 py-2 rounded-xl border border-slate-300 text-xs sm:text-sm bg-white">
+                      <option value="">Fora de pastas (raiz)</option>
+                      ${existingFolders.map(
+      (p) => jsx`<option key=${p} value=${p}>📁 ${formatFolderBreadcrumb(p)}</option>`
+    )}
+                    </select>
+                  </div>`}
+
+                <div>
+                  <label className="block text-xs font-semibold text-slate-700 mb-1">
+                    Nome do baralho (opcional)
+                  </label>
+                  <input
+                    type="text"
+                    value=${title}
+                    onChange=${(e) => setTitle(e.target.value)}
+                    placeholder="Ex.: Cinemática"
+                    className="w-full px-3 py-2 rounded-xl border border-slate-300 text-xs sm:text-sm" />
+                </div>
+              </div>
+            </details>
 
             ${error && jsx`<div className="p-3 rounded-xl bg-rose-50 border border-rose-200 text-rose-800 text-xs font-semibold">
                 ${error}
@@ -27136,7 +27155,7 @@ ${content}`);
               onClick=${handlePreview}
               className="flex-1 py-3 px-4 rounded-xl btn-duo-neutral text-slate-800 font-bold text-xs sm:text-sm inline-flex items-center justify-center gap-1.5 cursor-pointer disabled:opacity-40">
               <${Sparkles5} className="w-4 h-4 text-indigo-600" />
-              Revisar cartões antes
+              Revisar cartões
             </button>
             <button
               type="button"
@@ -34334,11 +34353,9 @@ ${cropping && imageUrl && jsx`<${ImageCropperModal}
     Check: Check14,
     Download: Download4,
     Maximize2: Maximize24,
-    Minimize2: Minimize22,
     Pencil: Pencil7,
     Pin: Pin2,
     Smartphone: Smartphone3,
-    X: X20,
     ZoomIn: ZoomIn2,
     ZoomOut: ZoomOut2
   } = Icons;
@@ -34853,6 +34870,7 @@ ${cropping && imageUrl && jsx`<${ImageCropperModal}
               type="button"
               onClick=${handleCloseModal}
               title="Voltar para Meus Materiais"
+              aria-label="Voltar para Meus Materiais"
               className="p-1.5 rounded-lg hover:bg-slate-100 text-slate-600 cursor-pointer shrink-0">
               <${ArrowLeft4} className="w-4 h-4" />
             </button>
@@ -34939,13 +34957,6 @@ ${cropping && imageUrl && jsx`<${ImageCropperModal}
                 <span className="hidden sm:inline">Tela cheia</span>
               </button>
 
-              <button
-                type="button"
-                onClick=${handleCloseModal}
-                aria-label="Fechar"
-                className="p-1.5 rounded-lg hover:bg-slate-100 text-slate-500 cursor-pointer">
-                <${X20} className="w-4 h-4" />
-              </button>
             </div>`}
         </header>`}
 
@@ -34964,7 +34975,7 @@ ${cropping && imageUrl && jsx`<${ImageCropperModal}
                   </div>
                   <div className="flex-1 flex flex-col min-h-0">
                     <label className="block text-xs font-bold text-slate-700 mb-1">
-                      ${material.kind === "html" ? "Código HTML da anotação" : "Texto / Markdown / Fórmulas LaTeX"}
+                      ${material.kind === "html" ? "Código HTML (use $…$ para fórmulas inline)" : "Texto / Markdown / Fórmulas LaTeX"}
                     </label>
                     <textarea
                       value=${contentDraft}
@@ -35042,7 +35053,7 @@ ${cropping && imageUrl && jsx`<${ImageCropperModal}
     Search: Search5,
     Trash2: Trash213,
     Upload: Upload9,
-    X: X21
+    X: X20
   } = Icons;
   function arrayBufferToBase64(buffer) {
     const bytes = new Uint8Array(buffer);
@@ -35455,7 +35466,7 @@ ${cropping && imageUrl && jsx`<${ImageCropperModal}
           </span>
         </div>
         <p className="text-xs sm:text-sm text-slate-600">
-          Guarde seus HTMLs de anotação, PDFs, resumos e imagens em pastas e subpastas para abrir no celular ou no computador.
+          Abra e organize notas, HTMLs, PDFs e imagens em um só lugar.
         </p>
       </div>
 
@@ -35478,7 +35489,7 @@ ${cropping && imageUrl && jsx`<${ImageCropperModal}
     }}
           className="px-3.5 py-2.5 rounded-xl btn-duo-neutral text-slate-800 text-xs sm:text-sm font-semibold inline-flex items-center gap-1.5 cursor-pointer">
           <${PlusCircle5} className="w-4 h-4 text-indigo-600" />
-          Nova nota / HTML
+          Nova nota
         </button>
 
         <button
@@ -35515,13 +35526,13 @@ ${cropping && imageUrl && jsx`<${ImageCropperModal}
           type="button"
           onClick=${() => setNotice("")}
           className="text-emerald-700 hover:text-emerald-950 cursor-pointer">
-          <${X21} className="w-4 h-4" />
+          <${X20} className="w-4 h-4" />
         </button>
       </div>`}
 
     ${errorMessage && jsx`<div role="alert" className="p-3.5 rounded-xl bg-rose-50 border border-rose-200 text-rose-900 text-xs font-semibold flex items-center justify-between gap-3">
         <div className="flex items-center gap-2">
-          <${X21} className="w-4 h-4 text-rose-600 shrink-0" />
+          <${X20} className="w-4 h-4 text-rose-600 shrink-0" />
           <span>${errorMessage}</span>
         </div>
         <button
@@ -35529,7 +35540,7 @@ ${cropping && imageUrl && jsx`<${ImageCropperModal}
           onClick=${() => setErrorMessage("")}
           className="text-rose-700 cursor-pointer"
           aria-label="Fechar aviso de erro">
-          <${X21} className="w-4 h-4" />
+          <${X20} className="w-4 h-4" />
         </button>
       </div>`}
 
@@ -35551,7 +35562,7 @@ ${cropping && imageUrl && jsx`<${ImageCropperModal}
             onClick=${() => setSearchQuery("")}
             aria-label="Limpar busca"
             className="text-slate-400 hover:text-slate-600 cursor-pointer shrink-0">
-            <${X21} className="w-4 h-4" />
+            <${X20} className="w-4 h-4" />
           </button>`}
       </div>
 
@@ -35809,7 +35820,7 @@ ${cropping && imageUrl && jsx`<${ImageCropperModal}
               type="button"
               onClick=${() => setShowNewFolderModal(false)}
               className="p-1.5 rounded-lg hover:bg-slate-100 text-slate-500 cursor-pointer">
-              <${X21} className="w-4 h-4" />
+              <${X20} className="w-4 h-4" />
             </button>
           </div>
 
@@ -35854,7 +35865,7 @@ ${cropping && imageUrl && jsx`<${ImageCropperModal}
               type="button"
               onClick=${() => setShowCreateNoteModal(false)}
               className="p-1.5 rounded-lg hover:bg-slate-100 text-slate-500 cursor-pointer">
-              <${X21} className="w-4 h-4" />
+              <${X20} className="w-4 h-4" />
             </button>
           </div>
 
@@ -35939,7 +35950,7 @@ ${cropping && imageUrl && jsx`<${ImageCropperModal}
               type="button"
               onClick=${() => setMovingItem(null)}
               className="p-1.5 rounded-lg hover:bg-slate-100 text-slate-500 cursor-pointer">
-              <${X21} className="w-4 h-4" />
+              <${X20} className="w-4 h-4" />
             </button>
           </div>
 
@@ -36806,7 +36817,9 @@ ${cropping && imageUrl && jsx`<${ImageCropperModal}
     }));
   }
   function prepareMentalSpeedPool(cards = [], order = "random") {
-    const usable = extractMentalConcepts(cards);
+    return orderMentalSources(extractMentalConcepts(cards), order);
+  }
+  function orderMentalSources(usable, order) {
     if (usable.length === 0) return [];
     const shuffle = (arr) => {
       const copy = [...arr];
@@ -36843,6 +36856,200 @@ ${cropping && imageUrl && jsx`<${ImageCropperModal}
     }
     return merged;
   }
+  var practicalDrillCache = /* @__PURE__ */ new WeakMap();
+  var THEORY_PROMPT = /\b(?:o que (?:e|sao|significa)|qual (?:e|a) (?:a )?(?:definicao|ideia central|conceito|formula|propriedade)|defina|definicao de|explique|descreva|demonstre|compare|cite|justifique|resuma|conceito apresentado)\b/;
+  var DIRECT_CALCULATION = /\b(?:calcule|resolva|determine|encontre|converta|simplifique|fatore|quanto|quant[oa]s?|qual (?:e )?(?:o (?:valor|resultado|resto|sinal)|a (?:raiz|soma|diferenca)))\b/;
+  var CASE_TASK = /\b(?:classifique|identifique|qual|que|como|indique)\b/;
+  function looksLikeShortApplication(front, answer, authored) {
+    const text = cleanPlainAnswer(front);
+    const key = normalizeForExactCompare(text);
+    if (!key || text.length > 185 || answer.length > 38 || !answer || answer === "Confirmar" || THEORY_PROMPT.test(key)) return false;
+    if (/\{\{c\d+::|_{3,}|\{\{c\d+\}\}|\.{3,}|\[\.\.\.\]/i.test(String(front))) return false;
+    const concreteNumber = /\d/.test(text);
+    const bareArithmetic = /^\s*\$?[\d+−×÷*/()^ .,-]+[=?]?\$?\s*$/.test(text) && /[+−×÷*/^\-]/.test(text);
+    const authoredCase = authored && /[.;:—]\s+/.test(text) && CASE_TASK.test(key);
+    const numericAnswer = parsePracticalNumber(answer) !== null;
+    return (bareArithmetic || concreteNumber && DIRECT_CALCULATION.test(key) || authoredCase) && (numericAnswer || !promptRevealsAnswer(front, answer));
+  }
+  function parsePracticalNumber(value) {
+    const plain = stripLatexToPlainMath(stripHtmlKeepMath(String(value || ""))).trim().replace(/−/g, "-").replace(/(\d),(?=\d)/g, "$1.");
+    if (!/^[\d.\s()+*/^\-]+$/.test(plain) || !/\d/.test(plain)) return null;
+    const number = tryEvalSafeArithmetic(plain);
+    return Number.isFinite(number) ? number : null;
+  }
+  function makePracticalDrill(topic, specific, round) {
+    const a = 2 + round % 3;
+    const n = 2 + round % 7;
+    const m = 3 + round % 6;
+    const b = 1 + (round + 3) % 6;
+    const question = (front, answer, explanation) => ({ front, answer: String(answer), explanation });
+    if (/\bcongruencia linear\b/.test(topic) || /\bax\s*(?:≡|\\equiv)\s*b/.test(topic)) {
+      const modulus = a * m;
+      const x = 1 + round % (m - 1);
+      return question(
+        `Qual é o menor $x \\ge 0$ tal que $${a}x \\equiv ${a * x} \\pmod{${modulus}}$?`,
+        x,
+        `Divida a congruência por ${a}: $x \\equiv ${x} \\pmod{${m}}$.`
+      );
+    }
+    if (/\b(?:funcao afim|funcao (?:do )?(?:1o|primeiro) grau|coeficiente angular)\b/.test(topic)) {
+      if (/raiz|zero|eixo x/.test(specific)) {
+        return question(`Qual é a raiz de $f(x) = ${a}x - ${a * n}$?`, n, `Iguale a zero: $${a}x = ${a * n}$, então $x = ${n}$.`);
+      }
+      if (/\bsinal\b/.test(specific)) {
+        const positive = round % 2 === 0;
+        return {
+          ...question(`Se $f(x) = ${a}x ${positive ? "+" : "-"} ${b}$, qual é o sinal de $f(0)$?`, positive ? "positivo" : "negativo", `Em $x=0$, resta ${positive ? b : -b}.`),
+          distractors: [positive ? "negativo" : "positivo", "zero"]
+        };
+      }
+      if (/crescen|decrescen/.test(specific)) {
+        const slope = round % 2 ? -a : a;
+        return {
+          ...question(`A função $f(x) = ${slope}x + ${b}$ é crescente ou decrescente?`, slope > 0 ? "crescente" : "decrescente", `O coeficiente de $x$ é ${slope > 0 ? "positivo" : "negativo"}.`),
+          distractors: [slope > 0 ? "decrescente" : "crescente"]
+        };
+      }
+      if (/coeficiente angular|inclinacao/.test(specific)) {
+        return question(`Qual é o coeficiente angular de $f(x) = ${a}x + ${b}$?`, a, `É o número que multiplica $x$: ${a}.`);
+      }
+      if (/coeficiente linear|eixo y|ordenada na origem/.test(specific)) {
+        return question(`Em que valor de $y$ a reta $y = ${a}x + ${b}$ corta o eixo $y$?`, b, `No eixo $y$, $x = 0$, então $y = ${b}$.`);
+      }
+      return question(`Se $f(x) = ${a}x + ${b}$, quanto vale $f(${n})$?`, a * n + b, `$${a} \\cdot ${n} + ${b} = ${a * n + b}$.`);
+    }
+    if (/\b(?:diferenca de quadrados)\b/.test(topic)) {
+      const high = 10 + n;
+      const low = high - 2;
+      return question(`Calcule $${high}^2 - ${low}^2$.`, 2 * (high + low), `Use $(a-b)(a+b)$: $2 \\cdot ${high + low}$.`);
+    }
+    if (/\b(?:comutativa da adicao|comutatividade da adicao)\b/.test(topic)) {
+      return question(`Em $${a} + ${n} = ${n} + x$, qual é o valor de $x$?`, a, "Trocar a ordem das parcelas não muda a soma.");
+    }
+    if (/\b(?:mdc|maximo divisor comum)\b/.test(topic)) {
+      const odd = m % 2 === 0 ? m + 1 : m;
+      return question(`Qual é o MDC de ${a * 2} e ${a * odd}?`, a, `Ao dividir por ${a}, sobram 2 e ${odd}, que só têm 1 como divisor comum.`);
+    }
+    if (/\b(?:mmc|minimo multiplo comum)\b/.test(topic)) {
+      return question(`Qual é o MMC de ${n} e ${2 * n}?`, 2 * n, `${2 * n} já é múltiplo de ${n}.`);
+    }
+    if (/\b(?:porcentagem|percentual|desconto percentual)\b/.test(topic)) {
+      const price = 20 * n;
+      const discount = 2 * n;
+      if (/desconto/.test(specific)) {
+        return question(`Um item de R$ ${price} tem 10% de desconto. Quanto ele passa a custar, em reais?`, price - discount, `Tire R$ ${discount} (um décimo) de R$ ${price}.`);
+      }
+      return question(`Quanto é 10% de ${price}?`, discount, `Para calcular 10%, divida ${price} por 10.`);
+    }
+    if (/\b(?:equacao (?:linear|do primeiro grau)|equacao (?:de |do )?1[ºo] grau)\b/.test(topic)) {
+      return question(`Resolva $${a}x + ${b} = ${a * n + b}$.`, n, `Subtraia ${b} e divida o resultado por ${a}.`);
+    }
+    if (/\b(?:raiz quadrada|radiciacao)\b/.test(topic)) {
+      return question(`Quanto vale $\\sqrt{${n * n}}$?`, n, `$${n} \\cdot ${n} = ${n * n}$.`);
+    }
+    return null;
+  }
+  function buildPracticalDrills(card) {
+    if (card.card_type === "html_interactive" || card.suspended) return [];
+    let variants = card.variants;
+    if (typeof variants === "string") {
+      try {
+        variants = JSON.parse(variants);
+      } catch {
+        variants = [];
+      }
+    }
+    const drills = [];
+    const seen = /* @__PURE__ */ new Set();
+    const add = (drill) => {
+      const key = normalizeForExactCompare(drill?.front);
+      if (!key || seen.has(key)) return;
+      seen.add(key);
+      drills.push(drill);
+    };
+    const sources = [card, ...Array.isArray(variants) ? variants.slice(0, 12) : []];
+    for (const item of sources) {
+      if (!item || typeof item !== "object") continue;
+      const answer = extractShortMentalAnswer2(item);
+      if (getMentalSteps(item.mental_steps).length >= 2 || !looksLikeShortApplication(item.front, answer, card.is_mental_speed)) continue;
+      add({
+        front: stripHtmlKeepMath(item.front),
+        answer,
+        explanation: item.back || answer,
+        hint: item.hint || "",
+        distractors: normalizeStringList(item.distractors),
+        authored: true
+      });
+    }
+    const rotation = Array.from(String(card.uid ?? card.id ?? "")).reduce((acc, ch) => (31 * acc + ch.charCodeAt(0)) % 23, 0);
+    const specific = `${normalizeForExactCompare(card.title)} ${normalizeForExactCompare(card.front)}`;
+    const deckTopic = normalizeForExactCompare(String(card.deck_title || "").split("::").at(-1));
+    for (let round = rotation; round < rotation + 10; round++) {
+      add(makePracticalDrill(specific, specific, round) || makePracticalDrill(deckTopic, specific, round));
+    }
+    return drills;
+  }
+  function preparePracticalMentalPool(cards = [], order = "random") {
+    const usable = [];
+    for (const card of cards || []) {
+      if (card && typeof card === "object" && getPracticalDrills(card).length > 0) usable.push(card);
+    }
+    return orderMentalSources(usable, order);
+  }
+  function getPracticalDrills(card) {
+    if (!practicalDrillCache.has(card)) practicalDrillCache.set(card, buildPracticalDrills(card));
+    return practicalDrillCache.get(card);
+  }
+  function materializePracticalMentalQuestion(card, occurrence = 0, sequence = 1) {
+    const drills = card && typeof card === "object" ? getPracticalDrills(card) : [];
+    if (!drills.length) return null;
+    const drill = drills[occurrence % drills.length];
+    const number = parsePracticalNumber(drill.answer);
+    const wrong = [];
+    const seen = /* @__PURE__ */ new Set([normalizeForExactCompare(drill.answer)]);
+    const seenNumbers = /* @__PURE__ */ new Set([number]);
+    const proposed = number === null ? drill.distractors || [] : [
+      ...drill.distractors || [],
+      ...[1, -1, 2, -2, 3].map((offset) => String(number + offset))
+    ];
+    for (const value of proposed) {
+      const key = normalizeForExactCompare(value);
+      const n = parsePracticalNumber(value);
+      if (!key || seen.has(key) || String(value).length > 45 || number !== null && (seenNumbers.has(n) || n === null)) continue;
+      wrong.push({ text: value, isCorrect: false });
+      seen.add(key);
+      if (n !== null) seenNumbers.add(n);
+      if (wrong.length === 3) break;
+    }
+    const options = wrong.length ? [...wrong] : [];
+    if (options.length) options.splice((sequence + occurrence) % (options.length + 1), 0, { text: drill.answer, isCorrect: true });
+    return {
+      instanceId: `practical-${card.id}-${sequence}`,
+      cardId: card.id,
+      deckId: card.deck_id,
+      deckTitle: card.deck_title || "Baralho",
+      front: drill.front,
+      shortAnswer: drill.answer,
+      quizAnswer: drill.answer,
+      fullBack: drill.explanation,
+      hint: drill.hint || "",
+      imageUrl: drill.authored ? card.image_url || "" : "",
+      isPractical: true,
+      numericAnswer: number,
+      options
+    };
+  }
+  function checkPracticalMentalAnswer(raw, question, { instant = false } = {}) {
+    const typed = String(raw ?? "").trim();
+    if (!typed || !question) return false;
+    if (question.numericAnswer !== null) {
+      if (instant && !/^[-−+]?\d+(?:[.,]\d+)?$/.test(typed)) return false;
+      const value = parsePracticalNumber(typed);
+      return value !== null && Math.abs(value - question.numericAnswer) < 1e-8;
+    }
+    const normalizeShortText = (value) => stripLatexToPlainMath(String(value ?? "")).normalize("NFD").replace(/[\u0300-\u036f]/g, "").toLowerCase().replace(/[.!?]+$/, "").trim();
+    return normalizeShortText(typed) === normalizeShortText(question.shortAnswer);
+  }
   registerOnAG({
     buildMentalStepsForCard,
     buildNumericMentalDistractors,
@@ -36860,14 +37067,9 @@ ${cropping && imageUrl && jsx`<${ImageCropperModal}
   var {
     ArrowLeft: ArrowLeft5,
     ArrowRight: ArrowRight5,
-    Brain: Brain3,
-    Check: Check16,
-    CheckCircle2: CheckCircle218,
     Clock: Clock2,
     Eye: Eye8,
     Flame: Flame3,
-    Keyboard: Keyboard3,
-    Layers: Layers6,
     Lightbulb: Lightbulb2,
     Play: Play10,
     RotateCcw: RotateCcw12,
@@ -36889,7 +37091,7 @@ ${cropping && imageUrl && jsx`<${ImageCropperModal}
   ];
   function MentalSpeedView({ sessionData = {}, onExit }) {
     const rawPool = useMemo14(
-      () => prepareMentalSpeedPool(sessionData.mentalCards || [], sessionData.order || "random"),
+      () => preparePracticalMentalPool(sessionData.mentalCards || [], sessionData.order || "random"),
       [sessionData.mentalCards, sessionData.order]
     );
     const initialTarget = sessionData.infinite || !sessionData.targetCount || Number(sessionData.targetCount) <= 0 ? null : Number(sessionData.targetCount);
@@ -36898,7 +37100,8 @@ ${cropping && imageUrl && jsx`<${ImageCropperModal}
     const [customQtyDraft, setCustomQtyDraft] = useState31(initialTarget ? String(initialTarget) : "");
     const [timerDurationSec, setTimerDurationSec] = useState31(0);
     const [elapsedMs, setElapsedMs] = useState31(0);
-    const [inputMode, setInputMode] = useState31("hybrid");
+    const droppedCards = (sessionData.mentalCards || []).length - rawPool.length;
+    const [inputMode, setInputMode] = useState31("typing");
     const [instantAutoAdvance, setInstantAutoAdvance] = useState31(true);
     const cursorRef = useRef12(rawPool.length > 0 ? 1 : 0);
     const occurrencesRef = useRef12(
@@ -36910,10 +37113,8 @@ ${cropping && imageUrl && jsx`<${ImageCropperModal}
     const inputRef = useRef12(null);
     const [sequenceNum, setSequenceNum] = useState31(1);
     const [currentItem, setCurrentItem] = useState31(
-      () => rawPool.length > 0 ? materializeMentalQuestion(rawPool[0], 0, 1, rawPool.slice(1, 13)) : null
+      () => rawPool.length > 0 ? materializePracticalMentalQuestion(rawPool[0], 0, 1) : null
     );
-    const [activeStepIdx, setActiveStepIdx] = useState31(0);
-    const [completedSteps, setCompletedSteps] = useState31([]);
     const [typedValue, setTypedValue] = useState31("");
     const [flashSuccess, setFlashSuccess] = useState31(false);
     const [showHint, setShowHint] = useState31(false);
@@ -36946,11 +37147,14 @@ ${cropping && imageUrl && jsx`<${ImageCropperModal}
       }, 100);
       return () => clearInterval(id);
     }, [isClockPaused, timerDurationSec]);
+    const showAnswerInput = inputMode !== "options" || !currentItem?.options.length;
     useEffect23(() => {
-      if (!feedbackState && !finished && inputMode !== "options") {
-        setTimeout(() => inputRef.current?.focus?.(), 20);
+      if (!feedbackState && !finished && showAnswerInput) {
+        const focusId = setTimeout(() => inputRef.current?.focus?.(), 20);
+        return () => clearTimeout(focusId);
       }
-    }, [currentItem?.instanceId, activeStepIdx, feedbackState, finished, inputMode]);
+      return void 0;
+    }, [currentItem?.instanceId, feedbackState, finished, showAnswerInput]);
     const recordFirstReviewIfApplicable = useCallback7(
       (cardId, correct, responseMs) => {
         if (sessionData.freeReview) return;
@@ -36988,16 +37192,8 @@ ${cropping && imageUrl && jsx`<${ImageCropperModal}
         }
         const prevOcc = Number(occurrencesRef.current[chosenCard.id] || 0);
         occurrencesRef.current[chosenCard.id] = prevOcc + 1;
-        const nextQ = materializeMentalQuestion(
-          chosenCard,
-          prevOcc,
-          nextSeq,
-          activePool.filter((card) => card.id !== chosenCard.id).slice(0, 12)
-        );
         setSequenceNum(nextSeq);
-        setCurrentItem(nextQ);
-        setActiveStepIdx(0);
-        setCompletedSteps([]);
+        setCurrentItem(materializePracticalMentalQuestion(chosenCard, prevOcc, nextSeq));
         setTypedValue("");
         setShowHint(false);
         setFeedbackState(null);
@@ -37008,7 +37204,7 @@ ${cropping && imageUrl && jsx`<${ImageCropperModal}
     );
     const restartRun = useCallback7(
       (customPool = rawPool, nextTimerSec = timerDurationSec, nextTarget = targetCount) => {
-        const freshPool = prepareMentalSpeedPool(customPool, "random");
+        const freshPool = preparePracticalMentalPool(customPool, "random");
         setPool(freshPool);
         cursorRef.current = 1;
         occurrencesRef.current = freshPool[0] ? { [freshPool[0].id]: 1 } : {};
@@ -37027,36 +37223,20 @@ ${cropping && imageUrl && jsx`<${ImageCropperModal}
         setTimerDurationSec(nextTimerSec);
         setTargetCount(nextTarget);
         setSequenceNum(1);
-        setActiveStepIdx(0);
-        setCompletedSteps([]);
         setTypedValue("");
         questionStartMsRef.current = Date.now();
         setCurrentItem(
-          freshPool[0] ? materializeMentalQuestion(freshPool[0], 0, 1, freshPool.slice(1, 13)) : null
+          freshPool[0] ? materializePracticalMentalQuestion(freshPool[0], 0, 1) : null
         );
       },
       [rawPool, timerDurationSec, targetCount]
     );
-    const activeStep = currentItem?.isMultiStep && currentItem.steps[activeStepIdx] ? currentItem.steps[activeStepIdx] : null;
-    const activePrompt = activeStep ? activeStep.prompt : currentItem?.front || "";
-    const activeAnswer = activeStep ? activeStep.answer : currentItem?.shortAnswer || "";
-    const activeOptions = activeStep ? activeStep.options : currentItem?.options || [];
-    const activeHint = activeStep?.hint || currentItem?.hint || "";
-    const completeCorrectStepOrQuestion = useCallback7(() => {
+    const activePrompt = currentItem?.front || "";
+    const activeAnswer = currentItem?.shortAnswer || "";
+    const activeOptions = currentItem?.options || [];
+    const activeHint = currentItem?.hint || "";
+    const completeCorrectQuestion = useCallback7(() => {
       if (!currentItem) return;
-      if (currentItem.isMultiStep && activeStepIdx + 1 < currentItem.steps.length) {
-        const doneStep = currentItem.steps[activeStepIdx];
-        setCompletedSteps((prev) => [
-          ...prev,
-          { prompt: doneStep.prompt, answer: doneStep.answer }
-        ]);
-        setActiveStepIdx((i) => i + 1);
-        setTypedValue("");
-        setShowHint(false);
-        setFlashSuccess(true);
-        setTimeout(() => setFlashSuccess(false), 220);
-        return;
-      }
       const spentMs = Math.max(250, Date.now() - questionStartMsRef.current);
       const nextSolved = solvedCount + 1;
       const nextStreak = streak + 1;
@@ -37076,7 +37256,6 @@ ${cropping && imageUrl && jsx`<${ImageCropperModal}
       pullNextQuestion(sequenceNum + 1);
     }, [
       currentItem,
-      activeStepIdx,
       solvedCount,
       streak,
       targetCount,
@@ -37107,11 +37286,8 @@ ${cropping && imageUrl && jsx`<${ImageCropperModal}
       const val = e.target.value;
       setTypedValue(val);
       if (!currentItem || feedbackState) return;
-      if (instantAutoAdvance) {
-        const extraAccepted = activeStep ? [] : [currentItem.quizAnswer].filter((x) => x && x.length <= 32);
-        if (checkInstantZetamacMatch(val, activeAnswer, extraAccepted)) {
-          completeCorrectStepOrQuestion();
-        }
+      if (instantAutoAdvance && checkPracticalMentalAnswer(val, currentItem, { instant: true })) {
+        completeCorrectQuestion();
       }
     }
     function handleTypingSubmit(e) {
@@ -37122,14 +37298,8 @@ ${cropping && imageUrl && jsx`<${ImageCropperModal}
         return;
       }
       if (!typedValue.trim()) return;
-      const evalTarget = activeStep ? {
-        answer: activeStep.answer,
-        quizAnswer: activeStep.answer,
-        fullBack: activeStep.answer
-      } : currentItem;
-      const res = evaluateMentalSpeedAnswer(typedValue, evalTarget);
-      if (res.correct) {
-        completeCorrectStepOrQuestion();
+      if (checkPracticalMentalAnswer(typedValue, currentItem)) {
+        completeCorrectQuestion();
       } else {
         registerMistake(typedValue.trim());
       }
@@ -37137,7 +37307,7 @@ ${cropping && imageUrl && jsx`<${ImageCropperModal}
     function handleOptionPick(opt) {
       if (!currentItem || feedbackState) return;
       if (opt.isCorrect) {
-        completeCorrectStepOrQuestion();
+        completeCorrectQuestion();
       } else {
         registerMistake(opt.text);
       }
@@ -37156,7 +37326,7 @@ ${cropping && imageUrl && jsx`<${ImageCropperModal}
         }
         const tag = String(e.target?.tagName || "").toLowerCase();
         const isTypingInInput = tag === "input" || tag === "textarea";
-        if (!feedbackState && !isTypingInInput && ["1", "2", "3", "4"].includes(e.key)) {
+        if (inputMode !== "typing" && !feedbackState && !isTypingInInput && ["1", "2", "3", "4"].includes(e.key)) {
           const idx = Number(e.key) - 1;
           if (activeOptions[idx]) {
             e.preventDefault();
@@ -37176,9 +37346,9 @@ ${cropping && imageUrl && jsx`<${ImageCropperModal}
       return jsx`<div className="fixed inset-0 z-50 bg-slate-50 overflow-y-auto p-4 sm:p-6">
       <div className="ag-speed-shell py-8 space-y-4 animate-pop">
         <div className="rounded-2xl bg-white border border-slate-200 p-6 text-center space-y-3">
-          <h2 className="text-lg font-bold text-slate-900">Nenhum conceito disponível</h2>
+          <h2 className="text-lg font-bold text-slate-900">Nenhum exercício prático nesta seleção</h2>
           <p className="text-xs sm:text-sm text-slate-600">
-            Selecione ao menos um baralho ou pasta com cartões ativos na aba Praticar. O Speed Mental usa os conceitos de todos eles para gerar as questões.
+            Selecione outros baralhos ou adicione questões curtas de aplicação ao conteúdo. O Speed Mental não usa definições como substituto.
           </p>
           <button
             type="button"
@@ -37212,7 +37382,7 @@ ${cropping && imageUrl && jsx`<${ImageCropperModal}
               </h1>
             </div>
             <p className="text-xs text-slate-500">
-              ${sessionData.deckTitle || "Todos os conteúdos selecionados"} · ${pool.length} ${pool.length === 1 ? "conceito-base" : "conceitos-base"} · questões reformuladas
+              ${sessionData.deckTitle || "Conteúdos selecionados"} · ${rawPool.length} ${rawPool.length === 1 ? "cartão com exercício" : "cartões com exercícios"}
             </p>
           </div>
         </div>
@@ -37247,36 +37417,41 @@ ${cropping && imageUrl && jsx`<${ImageCropperModal}
         </div>
       </div>
 
-      <div className="pt-3 border-t border-slate-100 flex flex-wrap items-center justify-between gap-3">
-        <div className="flex flex-wrap items-center gap-1.5">
-          <span className="text-xs font-semibold text-slate-500 mr-1">Meta:</span>
-          <div className="ag-seg-group">
-            ${[null, 10, 25, 50, 100].map((preset) => {
+      ${droppedCards > 0 && jsx`<p className="text-xs text-slate-500">
+        ${droppedCards} ${droppedCards === 1 ? "cartão sem exercício prático ficou de fora" : "cartões sem exercício prático ficaram de fora"}.
+      </p>`}
+      <details className="pt-3 border-t border-slate-100 text-xs">
+        <summary className="cursor-pointer font-semibold text-slate-600">Configurar treino</summary>
+        <div className="mt-2 space-y-3">
+          <div className="flex flex-wrap items-center gap-1.5">
+            <span className="text-xs font-semibold text-slate-500 mr-1">Meta:</span>
+            <div className="ag-seg-group">
+              ${[null, 10, 25, 50, 100].map((preset) => {
       const active = targetCount === preset;
       return jsx`<button
-                key=${preset === null ? "inf" : preset}
-                type="button"
-                onClick=${() => {
+                  key=${preset === null ? "inf" : preset}
+                  type="button"
+                  onClick=${() => {
         setTargetCount(preset);
         setCustomQtyDraft(preset ? String(preset) : "");
         if (finished && (preset === null || solvedCount < preset)) {
           setFinished(false);
         }
       }}
-                className=${`ag-seg-btn ${active ? "ag-seg-btn-active" : ""}`}>
-                ${preset === null ? "∞ Infinito" : preset}
-              </button>`;
+                  className=${`ag-seg-btn ${active ? "ag-seg-btn-active" : ""}`}>
+                  ${preset === null ? "∞ Infinito" : preset}
+                </button>`;
     })}
-          </div>
-          <input
-            type="text"
-            inputMode="numeric"
-            pattern="[0-9]*"
-            placeholder="Qtd livre"
-            title="Digite qualquer quantidade positiva de questões, sem limite fixo"
-            aria-label="Quantidade personalizada de questões"
-            value=${customQtyDraft}
-            onChange=${(e) => {
+            </div>
+            <input
+              type="text"
+              inputMode="numeric"
+              pattern="[0-9]*"
+              placeholder="Qtd livre"
+              title="Digite qualquer quantidade positiva de questões, sem limite fixo"
+              aria-label="Quantidade personalizada de questões"
+              value=${customQtyDraft}
+              onChange=${(e) => {
       const digits = String(e.target.value || "").replace(/\D+/g, "");
       setCustomQtyDraft(digits);
       const n = Number(digits);
@@ -37285,45 +37460,50 @@ ${cropping && imageUrl && jsx`<${ImageCropperModal}
         if (finished && solvedCount < n) setFinished(false);
       }
     }}
-            className="ag-speed-qty-input" />
-        </div>
+              className="ag-speed-qty-input" />
+          </div>
 
-        <div className="flex flex-wrap items-center gap-2">
-          <div className="ag-seg-group">
-            ${TIMER_MODES.map((tm) => {
+          <div className="flex flex-wrap items-center gap-2">
+            <div className="ag-seg-group">
+              ${TIMER_MODES.map((tm) => {
       const active = timerDurationSec === tm.id;
       return jsx`<button
-                key=${tm.id}
-                type="button"
-                onClick=${() => restartRun(pool, tm.id, targetCount)}
-                className=${`ag-seg-btn ${active ? "ag-seg-btn-active" : ""}`}>
-                ${tm.label}
-              </button>`;
+                  key=${tm.id}
+                  type="button"
+                  onClick=${() => restartRun(pool, tm.id, targetCount)}
+                  className=${`ag-seg-btn ${active ? "ag-seg-btn-active" : ""}`}>
+                  ${tm.label}
+                </button>`;
     })}
-          </div>
+            </div>
 
-          <div className="ag-seg-group">
-            <button
-              type="button"
-              onClick=${() => setInputMode("typing")}
-              className=${`ag-seg-btn ${inputMode === "typing" ? "ag-seg-btn-active" : ""}`}>
-              Digitar
-            </button>
-            <button
-              type="button"
-              onClick=${() => setInputMode("hybrid")}
-              className=${`ag-seg-btn ${inputMode === "hybrid" ? "ag-seg-btn-active" : ""}`}>
-              Híbrido
-            </button>
-            <button
-              type="button"
-              onClick=${() => setInputMode("options")}
-              className=${`ag-seg-btn ${inputMode === "options" ? "ag-seg-btn-active" : ""}`}>
-              Opções (1–4)
-            </button>
+            <div className="ag-seg-group">
+              <button
+                type="button"
+                onClick=${() => setInputMode("typing")}
+                className=${`ag-seg-btn ${inputMode === "typing" ? "ag-seg-btn-active" : ""}`}>
+                Digitar
+              </button>
+              <button
+                type="button"
+                onClick=${() => setInputMode("hybrid")}
+                className=${`ag-seg-btn ${inputMode === "hybrid" ? "ag-seg-btn-active" : ""}`}>
+                Híbrido
+              </button>
+              <button
+                type="button"
+                onClick=${() => setInputMode("options")}
+                className=${`ag-seg-btn ${inputMode === "options" ? "ag-seg-btn-active" : ""}`}>
+                Opções (1–4)
+              </button>
+            </div>
           </div>
+          <label className="inline-flex items-center gap-2 text-slate-600">
+            <input type="checkbox" checked=${instantAutoAdvance} onChange=${(e) => setInstantAutoAdvance(e.target.checked)} />
+            Avançar ao digitar a resposta exata
+          </label>
         </div>
-      </div>
+      </details>
     </header>
 
     ${finished ? jsx`<section className="rounded-2xl bg-white border border-slate-200 p-6 sm:p-8 space-y-6 animate-pop">
@@ -37392,84 +37572,27 @@ ${cropping && imageUrl && jsx`<${ImageCropperModal}
               </div>
             </div>
           </section>` : currentItem && jsx`<section className="rounded-2xl bg-white border border-slate-200 p-5 sm:p-7 space-y-5">
-            <div className="flex flex-wrap items-center justify-between gap-2">
-              <div className="flex flex-wrap items-center gap-2">
-                <span className="px-2.5 py-1 rounded-lg bg-slate-100 text-slate-700 text-xs font-semibold">
-                  #${sequenceNum} · ${formatFolderBreadcrumb(currentItem.deckTitle)}
-                </span>
-                ${currentItem.isMultiStep && jsx`<span className="px-2.5 py-1 rounded-lg bg-indigo-100 text-indigo-800 text-xs font-bold inline-flex items-center gap-1">
-                    <${Layers6} className="w-3.5 h-3.5" />
-                    <span>Resolução em etapas · Etapa ${activeStepIdx + 1} de ${currentItem.steps.length}</span>
-                  </span>`}
-                ${currentItem.badgeMode && jsx`<span className="px-2.5 py-1 rounded-lg bg-amber-50 border border-amber-200 text-amber-800 text-xs font-bold">
-                    ${currentItem.badgeMode}
-                  </span>`}
-              </div>
-
-              <div className="flex items-center gap-2">
-                ${inputMode !== "options" && jsx`<button
-                    type="button"
-                    onClick=${() => setInstantAutoAdvance((v) => !v)}
-                    title="Quando ativo, avança no exato instante em que você digita a resposta certa (igual ao Zetamac)"
-                    className=${`px-2.5 py-1 rounded-lg border text-xs font-semibold inline-flex items-center gap-1 cursor-pointer ${instantAutoAdvance ? "border-emerald-300 bg-emerald-50 text-emerald-800" : "border-slate-200 bg-slate-50 text-slate-600"}`}>
-                    ${instantAutoAdvance && jsx`<${Check16} className="w-3 h-3" />`}
-                    <span>Auto-avanço Zetamac</span>
-                  </button>`}
-                ${activeHint && !feedbackState && jsx`<button
-                    type="button"
-                    onClick=${() => setShowHint((v) => !v)}
-                    className="px-2.5 py-1 rounded-lg border border-amber-200 bg-amber-50 hover:bg-amber-100 text-amber-800 text-xs font-semibold inline-flex items-center gap-1 cursor-pointer">
-                    <${Lightbulb2} className="w-3.5 h-3.5" />
-                    <span>Dica</span>
-                  </button>`}
-              </div>
+            <div className="flex flex-wrap items-center justify-between gap-2 text-xs text-slate-500">
+              <span title=${formatFolderBreadcrumb(currentItem.deckTitle)}>
+                Questão ${sequenceNum} · ${String(currentItem.deckTitle).split(/::| › /).at(-1)}
+              </span>
+              ${activeHint && !feedbackState && jsx`<button
+                type="button" onClick=${() => setShowHint((v) => !v)} aria-expanded=${showHint}
+                className="text-xs font-semibold text-indigo-700 inline-flex items-center gap-1 cursor-pointer">
+                <${Lightbulb2} className="w-4 h-4" /> Dica
+              </button>`}
             </div>
-
-            ${currentItem.isMultiStep ? jsx`<div className="space-y-3">
-                    <div className="p-3.5 rounded-xl bg-slate-50 border border-slate-200 space-y-1">
-                      <div className="text-xs font-bold uppercase tracking-wider text-slate-500">
-                        Problema principal
-                      </div>
-                      <div className="text-sm sm:text-base font-bold text-slate-900 leading-relaxed">
-                        <${RichMathText} text=${currentItem.front} />
-                      </div>
-                    </div>
-
-                    ${completedSteps.length > 0 && jsx`<div className="space-y-1.5">
-                        ${completedSteps.map(
-      (done, idx) => jsx`<div
-                            key=${idx}
-                            className="px-3.5 py-2 rounded-xl bg-emerald-50 border border-emerald-200 text-emerald-950 text-xs sm:text-sm font-semibold flex items-center justify-between gap-2">
-                            <span className="inline-flex items-center gap-1.5">
-                              <${CheckCircle218} className="w-4 h-4 text-emerald-600 shrink-0" />
-                              <${RichMathText} text=${done.prompt} inline />
-                            </span>
-                            <span className="font-extrabold text-emerald-800 shrink-0">
-                              <${RichMathText} text=${done.answer} inline />
-                            </span>
-                          </div>`
-    )}
-                      </div>`}
-
-                    <div className="p-4 rounded-2xl bg-indigo-50/70 border-2 border-indigo-200 space-y-1">
-                      <div className="text-xs font-extrabold text-indigo-700 uppercase tracking-wider">
-                        Faça de cabeça · Etapa ${activeStepIdx + 1} de ${currentItem.steps.length}
-                      </div>
-                      <div className="text-lg sm:text-xl font-extrabold text-slate-900 leading-relaxed">
-                        <${RichMathText} text=${activePrompt} />
-                      </div>
-                    </div>
-                  </div>` : jsx`<div className="py-2 space-y-3">
-                    <div className="text-lg sm:text-2xl font-extrabold text-slate-900 leading-relaxed">
-                      <${RichMathText} text=${activePrompt} />
-                    </div>
-                    ${currentItem.imageUrl && jsx`<div className="rounded-xl border border-slate-200 bg-slate-50 p-3 flex justify-center">
-                        <img
-                          src=${currentItem.imageUrl}
-                          alt=${currentItem.title || "Esquema da questão"}
-                          className="max-h-48 object-contain rounded-lg" />
-                      </div>`}
-                  </div>`}
+            <div className="py-2 space-y-3">
+              <div className="text-lg sm:text-2xl font-extrabold text-slate-900 leading-relaxed">
+                <${RichMathText} text=${activePrompt} />
+              </div>
+              ${currentItem.imageUrl && jsx`<div className="rounded-xl border border-slate-200 bg-slate-50 p-3 flex justify-center">
+                  <img
+                    src=${currentItem.imageUrl}
+                    alt="Esquema da questão"
+                    className="max-h-48 object-contain rounded-lg" />
+                </div>`}
+            </div>
 
             ${showHint && activeHint && !feedbackState && jsx`<div className="p-3 rounded-xl bg-amber-50 border border-amber-200 text-amber-900 text-xs sm:text-sm font-medium flex items-start gap-2">
                 <${Lightbulb2} className="w-4 h-4 text-amber-600 shrink-0 mt-0.5" />
@@ -37477,7 +37600,7 @@ ${cropping && imageUrl && jsx`<${ImageCropperModal}
               </div>`}
 
             ${!feedbackState ? jsx`<div className="space-y-4">
-                    ${inputMode !== "options" && jsx`<form onSubmit=${handleTypingSubmit} className="space-y-2.5">
+                    ${showAnswerInput && jsx`<form onSubmit=${handleTypingSubmit} className="space-y-2.5">
                         <div className="flex flex-col sm:flex-row gap-2.5">
                           <input
                             ref=${inputRef}
@@ -37487,7 +37610,8 @@ ${cropping && imageUrl && jsx`<${ImageCropperModal}
                             spellCheck=${false}
                             value=${typedValue}
                             onChange=${handleTypingChange}
-                            placeholder=${instantAutoAdvance ? "Digite a resposta de cabeça (avança na hora ao acertar ou aperte Enter)..." : "Digite a resposta de cabeça e pressione Enter..."}
+                            placeholder="Sua resposta"
+                            aria-label="Sua resposta"
                             className=${`ag-speed-input ${flashSuccess ? "ag-speed-flash-ok" : ""}`} />
                           <button
                             type="submit"
@@ -37518,10 +37642,10 @@ ${cropping && imageUrl && jsx`<${ImageCropperModal}
                     <div className="flex flex-wrap items-center justify-between gap-2 pt-1">
                       <button
                         type="button"
-                        onClick=${() => registerMistake("Pediu passo a passo")}
+                        onClick=${() => registerMistake("Pediu a solução")}
                         className="text-xs font-semibold text-slate-500 hover:text-indigo-700 inline-flex items-center gap-1 cursor-pointer">
                         <${Eye8} className="w-3.5 h-3.5" />
-                        <span>Não lembrei · Ver passo a passo</span>
+                        <span>Ver solução</span>
                       </button>
 
                       ${lastSolvedItem && jsx`<button
@@ -37556,7 +37680,7 @@ ${cropping && imageUrl && jsx`<${ImageCropperModal}
                     </div>
 
                     <div className="p-3.5 rounded-xl bg-white/90 border border-slate-200 space-y-2 text-xs sm:text-sm text-slate-800 leading-relaxed">
-                      <div className="font-bold text-slate-700">Passo a passo completo:</div>
+                      <div className="font-bold text-slate-700">Como resolver:</div>
                       <div>
                         <${RichMathText} text=${String(currentItem.fullBack || activeAnswer || "").replace(/---\s*passo\s*---/gi, "<br>• ")} />
                       </div>
@@ -37583,12 +37707,12 @@ ${cropping && imageUrl && jsx`<${ImageCropperModal}
   var {
     CalendarClock: CalendarClock3,
     CalendarDays: CalendarDays5,
-    CheckCircle2: CheckCircle219,
+    CheckCircle2: CheckCircle218,
     Clock: Clock3,
     Code2: Code24,
     Eye: Eye9,
     Flame: Flame4,
-    Layers: Layers7,
+    Layers: Layers6,
     Play: Play11,
     RefreshCw: RefreshCw7,
     Sparkles: Sparkles10,
@@ -37848,7 +37972,7 @@ ${cropping && imageUrl && jsx`<${ImageCropperModal}
       <section className="rounded-2xl bg-white border border-slate-200 p-5 sm:p-6 space-y-4">
         <div className="flex items-center justify-between gap-2">
           <div className="flex items-center gap-2">
-            <${Layers7} className="w-5 h-5 text-indigo-600" />
+            <${Layers6} className="w-5 h-5 text-indigo-600" />
             <h2 className="text-base font-bold text-slate-900">
               Maturidade da Coleção (${maturity.totalCards} cartões)
             </h2>
@@ -38004,7 +38128,7 @@ ${cropping && imageUrl && jsx`<${ImageCropperModal}
             Suporta <code>deckNames</code>, <code>createDeck</code>, <code>addNote</code>, <code>addNotes</code> (incluindo <em>Basic (and reversed card)</em> e <em>Cloze</em> múltiplo), <code>findCards</code> e <code>notesInfo</code>.
           </p>
           ${ankiConnectStatus && jsx`<div className="text-xs font-bold text-emerald-700 flex items-center gap-1.5">
-              <${CheckCircle219} className="w-3.5 h-3.5" />
+              <${CheckCircle218} className="w-3.5 h-3.5" />
               <span>${ankiConnectStatus}</span>
             </div>`}
         </div>
@@ -38019,7 +38143,7 @@ ${cropping && imageUrl && jsx`<${ImageCropperModal}
   var {
     ArrowLeft: ArrowLeft6,
     ArrowRight: ArrowRight6,
-    Check: Check17,
+    Check: Check16,
     ChevronDown: ChevronDown6,
     ChevronRight: ChevronRight7,
     Cloud: Cloud2,
@@ -38028,7 +38152,7 @@ ${cropping && imageUrl && jsx`<${ImageCropperModal}
     FolderInput: FolderInput5,
     FolderOpen: FolderOpen7,
     Gamepad2: Gamepad22,
-    Layers: Layers8,
+    Layers: Layers7,
     Library,
     Pencil: Pencil9,
     Play: Play12,
@@ -38041,7 +38165,7 @@ ${cropping && imageUrl && jsx`<${ImageCropperModal}
     Star,
     Stethoscope: Stethoscope2,
     Trash2: Trash214,
-    X: X22
+    X: X21
   } = Icons;
   var MONTH_LABELS = ["Jan", "Fev", "Mar", "Abr", "Mai", "Jun", "Jul", "Ago", "Set", "Out", "Nov", "Dez"];
   var DAY_ROW_LABELS = ["S", "T", "Q", "Q", "S", "S", "D"];
@@ -38572,7 +38696,7 @@ ${cropping && imageUrl && jsx`<${ImageCropperModal}
           onClick=${() => setSubView(subView === "stats" ? "home" : "stats")}
           className=${`oni-nav-item ${subView === "stats" ? "oni-nav-item-active" : ""}`}>
           <span className="flex items-center gap-2.5">
-            <${Layers8} className="w-3.5 h-3.5 opacity-75" />
+            <${Layers7} className="w-3.5 h-3.5 opacity-75" />
             <span>Estatísticas</span>
           </span>
         </button>
@@ -38796,7 +38920,7 @@ ${cropping && imageUrl && jsx`<${ImageCropperModal}
                   onClick=${() => setSelectedNode(null)}
                   aria-label="Fechar seleção"
                   className="p-1.5 rounded-lg opacity-60 hover:opacity-100 cursor-pointer">
-                  <${X22} className="w-4 h-4" />
+                  <${X21} className="w-4 h-4" />
                 </button>
               </div>
             </div>`}
@@ -38960,7 +39084,7 @@ ${cropping && imageUrl && jsx`<${ImageCropperModal}
                       <button
                         type="submit"
                         className="px-2.5 py-1 rounded-lg bg-slate-900 text-white text-[11px] font-bold inline-flex items-center gap-1 cursor-pointer">
-                        <${Check17} className="w-3 h-3" />
+                        <${Check16} className="w-3 h-3" />
                         Salvar
                       </button>
                       <button
@@ -39117,7 +39241,7 @@ ${cropping && imageUrl && jsx`<${ImageCropperModal}
   var { useCallback: useCallback8, useEffect: useEffect26, useState: useState34 } = React;
   var {
     AlertCircle: AlertCircle4,
-    Brain: Brain4,
+    Brain: Brain3,
     CalendarClock: CalendarClock4,
     CalendarDays: CalendarDays6,
     ChevronDown: ChevronDown7,
@@ -39912,7 +40036,7 @@ ${cropping && imageUrl && jsx`<${ImageCropperModal}
     <section className="rounded-2xl bg-white border border-slate-200 p-5 space-y-4">
       <div className="flex items-center gap-2.5">
         <div className="p-2 rounded-xl bg-emerald-100 text-emerald-700">
-          <${Brain4} className="w-5 h-5" />
+          <${Brain3} className="w-5 h-5" />
         </div>
         <div>
           <h3 className="font-bold text-slate-900 text-sm sm:text-base">Seu progresso</h3>

@@ -522,7 +522,7 @@ export function MaterialsView({
           </span>
         </div>
         <p className="text-xs sm:text-sm text-slate-600">
-          Guarde seus HTMLs de anotação, PDFs, resumos e imagens em pastas e subpastas para abrir no celular ou no computador.
+          Abra e organize notas, HTMLs, PDFs e imagens em um só lugar.
         </p>
       </div>
 
@@ -545,7 +545,7 @@ export function MaterialsView({
           }}
           className="px-3.5 py-2.5 rounded-xl btn-duo-neutral text-slate-800 text-xs sm:text-sm font-semibold inline-flex items-center gap-1.5 cursor-pointer">
           <${PlusCircle} className="w-4 h-4 text-indigo-600" />
-          Nova nota / HTML
+          Nova nota
         </button>
 
         <button

@@ -165,7 +165,6 @@ function ArenaView({ decks = [], folderMeta = {}, arenaMeta = {}, onStartArenaSe
         (c) =>
           c.card_type !== 'html_interactive' && c.has_mental_content !== false,
       ).length,
-      dedicatedMentalCount: list.filter((c) => Boolean(c.is_mental_speed)).length,
     };
   }, [cardSummaries, selectedCategory, selectedDeckIds]);
 
@@ -263,12 +262,8 @@ function ArenaView({ decks = [], folderMeta = {}, arenaMeta = {}, onStartArenaSe
     {
       mode: 'mental_speed',
       title: 'Speed Mental (De Cabeça)',
-      desc:
-        matchingStats.dedicatedMentalCount > 0
-          ? `Combina questões nativas e reformulações dos conceitos de todos os cartões da seleção (${matchingStats.dedicatedMentalCount} nativas + etapas).`
-          : 'Gera questões novas a partir dos conceitos de todos os cartões da seleção, sem depender de uma fila literal.',
-      features: ['Conceitos de todos os cartões', '∞ ou quantidade livre'],
-      cta: 'Gerar questões',
+      desc: 'Resolva um exercício curto por vez, com os conceitos dos baralhos selecionados. Sem perguntas de definição.',
+      cta: 'Começar treino rápido',
       icon: Flame,
       accent: 'text-amber-700 bg-amber-100',
       disabled: matchingStats.mentalBaseCount === 0,
@@ -367,7 +362,7 @@ function ArenaView({ decks = [], folderMeta = {}, arenaMeta = {}, onStartArenaSe
     <header className="rounded-2xl bg-white border border-slate-200 px-5 py-4 space-y-0.5">
       <h1 className="text-xl sm:text-2xl font-bold text-slate-900">Praticar</h1>
       <p className="text-xs sm:text-sm text-slate-600">
-        Filtre as pastas, baralhos ou assuntos que deseja treinar e escolha um formato de exercício.
+        Escolha o que treinar e depois selecione um modo.
       </p>
     </header>
 
@@ -376,7 +371,7 @@ function ArenaView({ decks = [], folderMeta = {}, arenaMeta = {}, onStartArenaSe
         <div className="flex items-center gap-2">
           <${Filter} className="w-4 h-4 text-indigo-600" />
           <span className="font-bold text-slate-900 text-sm sm:text-base">
-            Opções da prática
+            Conteúdo para praticar
           </span>
         </div>
 
@@ -394,106 +389,6 @@ function ArenaView({ decks = [], folderMeta = {}, arenaMeta = {}, onStartArenaSe
               Limpar filtros
             </button>`
           }
-        </div>
-      </div>
-
-      <div className="flex flex-wrap items-end justify-between gap-4">
-        <div className="space-y-1.5">
-          <div className="flex flex-wrap items-center gap-2">
-            <label className="text-xs font-semibold text-slate-600">
-              Ordem dos cartões
-            </label>
-            <span className="text-[11px] text-slate-400">
-              · ${(ORDER_OPTIONS.find((o) => o.id === orderMode) || ORDER_OPTIONS[0]).sub}
-            </span>
-          </div>
-          <div className="ag-seg-group">
-            ${ORDER_OPTIONS.map((opt) => {
-              const active = orderMode === opt.id;
-              return jsx`<button
-                key=${opt.id}
-                type="button"
-                title=${opt.sub}
-                onClick=${() => setOrderMode(opt.id)}
-                className=${`ag-seg-btn ${active ? 'ag-seg-btn-active' : ''}`}>
-                ${opt.label}
-              </button>`;
-            })}
-          </div>
-        </div>
-
-        <div className="space-y-1.5">
-          <label className="block text-xs font-semibold text-slate-600">
-            Quantidade de questões / cartões
-          </label>
-          <div className="flex flex-wrap items-center gap-1.5">
-            <div className="ag-seg-group">
-              ${ROUND_SIZES.map(
-                (num) => jsx`<button
-                  key=${num}
-                  type="button"
-                  onClick=${() => {
-                    setRoundLimit(num);
-                    setCustomLimitText('');
-                  }}
-                  className=${`ag-seg-btn ${roundLimit === num && !customLimitText ? 'ag-seg-btn-active' : ''}`}>
-                  ${num}
-                </button>`,
-              )}
-              <button
-                type="button"
-                title="Sem limite fixo: continue respondendo infinitamente até clicar em Concluir"
-                onClick=${() => {
-                  setRoundLimit('infinite');
-                  setCustomLimitText('');
-                }}
-                className=${`ag-seg-btn ${roundLimit === 'infinite' ? 'ag-seg-btn-active' : ''}`}>
-                ∞ Infinito
-              </button>
-            </div>
-            <input
-              type="text"
-              inputMode="numeric"
-              pattern="[0-9]*"
-              placeholder="Qtd livre"
-              title="Digite qualquer quantidade positiva de questões, sem limite fixo"
-              aria-label="Escolher quantidade personalizada de questões"
-              value=${customLimitText}
-              onChange=${(e) => {
-                const digits = String(e.target.value || '').replace(/\D+/g, '');
-                setCustomLimitText(digits);
-                const n = Number(digits);
-                if (Number.isSafeInteger(n) && n >= 1) {
-                  setRoundLimit(n);
-                }
-              }}
-              className="ag-speed-qty-input" />
-          </div>
-        </div>
-
-        <div className="space-y-1.5">
-          <label className="block text-xs font-semibold text-slate-600">
-            Agendamento FSRS
-          </label>
-          <button
-            type="button"
-            onClick=${() => setFreeReviewMode((v) => !v)}
-            title="Quando ativado, você pratica qualquer formato livremente sem alterar intervalos, lapsos ou datas do FSRS."
-            className=${`h-9 px-3 rounded-xl border text-xs font-semibold inline-flex items-center gap-2 cursor-pointer transition-all ${
-              freeReviewMode
-                ? 'border-emerald-300 bg-emerald-50 text-emerald-800'
-                : 'border-slate-200 bg-slate-50 text-slate-700 hover:bg-slate-100'
-            }`}>
-            <span
-              className=${`w-4 h-4 rounded flex items-center justify-center border ${
-                freeReviewMode
-                  ? 'bg-emerald-600 border-emerald-600 text-white'
-                  : 'bg-white border-slate-300'
-              }`}>
-              ${freeReviewMode ? jsx`<${Check} className="w-3 h-3" />` : null}
-            </span>
-            <span>Treino livre (não altera FSRS)</span>
-          </button>
         </div>
       </div>
 
@@ -533,8 +428,9 @@ function ArenaView({ decks = [], folderMeta = {}, arenaMeta = {}, onStartArenaSe
           <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-2">
             <div className="flex flex-wrap items-center gap-2">
               <label className="block text-xs font-semibold text-slate-600">
-                Baralhos e pastas (selecione um ou mais, ou deixe vazio para todos)
+                Baralhos e pastas
               </label>
+              ${selectedDeckIds.length === 0 && jsx`<span className="text-xs text-slate-500">Todos por padrão</span>`}
               ${
                 selectedDeckIds.length > 0 &&
                 jsx`<span className="px-2 py-0.5 rounded-full bg-indigo-100 text-indigo-700 text-[11px] font-bold">
@@ -744,6 +640,108 @@ function ArenaView({ decks = [], folderMeta = {}, arenaMeta = {}, onStartArenaSe
           }
         </div>`
       }
+      <details className="border-t border-slate-100 pt-3 text-sm">
+        <summary className="cursor-pointer font-semibold text-slate-700">Opções da prática</summary>
+        <div className="flex flex-wrap items-end justify-between gap-4 pt-3">
+          <div className="space-y-1.5">
+            <div className="flex flex-wrap items-center gap-2">
+              <label className="text-xs font-semibold text-slate-600">
+                Ordem dos cartões
+              </label>
+              <span className="text-[11px] text-slate-400">
+                · ${(ORDER_OPTIONS.find((o) => o.id === orderMode) || ORDER_OPTIONS[0]).sub}
+              </span>
+            </div>
+            <div className="ag-seg-group">
+              ${ORDER_OPTIONS.map((opt) => {
+                const active = orderMode === opt.id;
+                return jsx`<button
+                  key=${opt.id}
+                  type="button"
+                  title=${opt.sub}
+                  onClick=${() => setOrderMode(opt.id)}
+                  className=${`ag-seg-btn ${active ? 'ag-seg-btn-active' : ''}`}>
+                  ${opt.label}
+                </button>`;
+              })}
+            </div>
+          </div>
+
+          <div className="space-y-1.5">
+            <label className="block text-xs font-semibold text-slate-600">
+              Tamanho da rodada
+            </label>
+            <div className="flex flex-wrap items-center gap-1.5">
+              <div className="ag-seg-group">
+                ${ROUND_SIZES.map(
+                  (num) => jsx`<button
+                    key=${num}
+                    type="button"
+                    onClick=${() => {
+                      setRoundLimit(num);
+                      setCustomLimitText('');
+                    }}
+                    className=${`ag-seg-btn ${roundLimit === num && !customLimitText ? 'ag-seg-btn-active' : ''}`}>
+                    ${num}
+                  </button>`,
+                )}
+                <button
+                  type="button"
+                  title="Sem limite fixo: continue respondendo infinitamente até clicar em Concluir"
+                  onClick=${() => {
+                    setRoundLimit('infinite');
+                    setCustomLimitText('');
+                  }}
+                  className=${`ag-seg-btn ${roundLimit === 'infinite' ? 'ag-seg-btn-active' : ''}`}>
+                  ∞ Infinito
+                </button>
+              </div>
+              <input
+                type="text"
+                inputMode="numeric"
+                pattern="[0-9]*"
+                placeholder="Qtd livre"
+                title="Digite qualquer quantidade positiva de questões, sem limite fixo"
+                aria-label="Escolher quantidade personalizada de questões"
+                value=${customLimitText}
+                onChange=${(e) => {
+                  const digits = String(e.target.value || '').replace(/\D+/g, '');
+                  setCustomLimitText(digits);
+                  const n = Number(digits);
+                  if (Number.isSafeInteger(n) && n >= 1) {
+                    setRoundLimit(n);
+                  }
+                }}
+                className="ag-speed-qty-input" />
+            </div>
+          </div>
+
+          <div className="space-y-1.5">
+            <label className="block text-xs font-semibold text-slate-600">
+              Agendamento FSRS
+            </label>
+            <button
+              type="button"
+              onClick=${() => setFreeReviewMode((v) => !v)}
+              title="Quando ativado, você pratica qualquer formato livremente sem alterar intervalos, lapsos ou datas do FSRS."
+              className=${`h-9 px-3 rounded-xl border text-xs font-semibold inline-flex items-center gap-2 cursor-pointer transition-all ${
+                freeReviewMode
+                  ? 'border-emerald-300 bg-emerald-50 text-emerald-800'
+                  : 'border-slate-200 bg-slate-50 text-slate-700 hover:bg-slate-100'
+              }`}>
+              <span
+                className=${`w-4 h-4 rounded flex items-center justify-center border ${
+                  freeReviewMode
+                    ? 'bg-emerald-600 border-emerald-600 text-white'
+                    : 'bg-white border-slate-300'
+                }`}>
+                ${freeReviewMode ? jsx`<${Check} className="w-3 h-3" />` : null}
+              </span>
+              <span>Treino livre (não altera FSRS)</span>
+            </button>
+          </div>
+        </div>
+      </details>
     </section>
 
     <section className="grid grid-cols-1 md:grid-cols-2 lg:grid-cols-3 gap-4">
@@ -752,22 +750,14 @@ function ArenaView({ decks = [], folderMeta = {}, arenaMeta = {}, onStartArenaSe
         return jsx`<div
           key=${m.mode}
           className="rounded-2xl bg-white border border-slate-200 p-5 flex flex-col justify-between gap-4 hover:border-indigo-300 transition">
-          <div className="space-y-2.5">
-            <div className=${`w-10 h-10 rounded-xl flex items-center justify-center ${m.accent}`}>
-              <${Icon} className="w-5 h-5" />
+          <div className="flex items-start gap-3">
+            <div className=${`w-9 h-9 shrink-0 rounded-xl flex items-center justify-center ${m.accent}`}>
+              <${Icon} className="w-4 h-4" />
             </div>
-            <h3 className="text-base font-bold text-slate-900">${m.title}</h3>
-            <p className="text-xs sm:text-sm text-slate-600 leading-relaxed">${m.desc}</p>
-            ${
-              m.features &&
-              jsx`<div className="flex flex-wrap gap-1.5">
-                ${m.features.map((feature) => jsx`<span
-                  key=${feature}
-                  className="px-2.5 py-1 rounded-lg bg-amber-50 border border-amber-200 text-amber-800 text-xs font-bold">
-                  ${feature}
-                </span>`)}
-              </div>`
-            }
+            <div className="min-w-0">
+              <h3 className="text-base font-bold text-slate-900">${m.title}</h3>
+              <p className="mt-1 text-xs sm:text-sm text-slate-600 leading-relaxed">${m.desc}</p>
+            </div>
           </div>
 
           <button
@@ -777,7 +767,9 @@ function ArenaView({ decks = [], folderMeta = {}, arenaMeta = {}, onStartArenaSe
             className=${`w-full py-2.5 rounded-xl text-xs sm:text-sm font-bold inline-flex items-center justify-center gap-1.5 cursor-pointer ${
               m.disabled
                 ? 'bg-slate-100 text-slate-400 cursor-not-allowed'
-                : 'btn-duo-primary'
+                : m.mode === 'mental_speed'
+                  ? 'btn-duo-primary'
+                  : 'btn-duo-neutral text-slate-800'
             }`}>
             ${
               m.disabled

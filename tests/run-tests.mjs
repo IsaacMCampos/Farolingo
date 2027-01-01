@@ -6357,6 +6357,82 @@ await test('91. Exclusão pela interface remove material/pasta, persiste e prese
   assert.ok((await loadStateAsync()).materialFolders.includes(folder));
 });
 
+await test('92. Meus Materiais pré-renderiza LaTeX offline sem alterar código, gráficos ou sandbox', async () => {
+  const { buildResponsiveHtmlDocument } = await import('../js/core/materials-tree.js');
+  const { SANDBOX_CSP_META } = await import('../js/utils/html-sanitizer.js');
+  vm.runInThisContext(fs.readFileSync(path.join(ROOT, 'js/vendor/katex-css.js'), 'utf8'));
+  const graph = '<svg viewBox="0 0 100 100"><text>$x$</text><path d="M0 0L100 100"/></svg>';
+  const script = '<script>const sample = "$x$";</script>';
+  const code = String.raw`<pre>fórmula $x^2$</pre><code>\(x\)</code>`;
+  const source = String.raw`<!doctype html><html lang="pt-BR"><head><title>$x$</title>${script}</head><body>
+<p title="Exemplo > $a$">A raiz $x_0 = -\frac{b}{a}$ e $x &lt; 0$</p>
+<p>\[f(x) = ax + b\]</p><p>\( y=1 \) e $$t^2$$</p>
+<p>De R$ 20 a R$ 30.</p>${graph}${code}</body></html>`;
+  const html = buildResponsiveHtmlDocument(source, { fitMobile: true, zoomPct: 125 });
+  assert.ok(html.startsWith('<!doctype html>'));
+  assert.ok(html.indexOf(SANDBOX_CSP_META) < html.indexOf(script));
+  assert.ok(html.includes('id="farolingo-material-math"') && html.includes('data:font/woff2;'));
+  assert.equal((html.match(/class="katex"/g) || []).length, 5);
+  assert.equal((html.match(/class="katex-display"/g) || []).length, 2);
+  assert.ok(!html.includes('class="katex-error"'));
+  assert.ok(html.includes('title="Exemplo > $a$"') && html.includes('<title>$x$</title>'));
+  assert.ok(html.includes(graph) && html.includes(code) && html.includes(script));
+  assert.ok(html.includes('De R$ 20 a R$ 30.') && html.includes('zoom: 1.25'));
+  assert.ok(buildResponsiveHtmlDocument('<p>Valor de $a$.</p>').includes('class="katex"'));
+  assert.ok(!buildResponsiveHtmlDocument('<p>Sem fórmula.</p>').includes('id="farolingo-material-math"'));
+  const viewer = fs.readFileSync(path.join(ROOT, 'js/components/material-viewer-modal.js'), 'utf8');
+  assert.ok(viewer.includes('sandbox="allow-scripts"') && !viewer.includes('allow-same-origin'));
+});
+
+await test('93. Speed Mental aplica conceitos em um passo e nunca usa definições como fallback', async () => {
+  const { preparePracticalMentalPool, materializePracticalMentalQuestion, checkPracticalMentalAnswer } =
+    await import('../js/core/mental-speed-engine.js');
+  const unknown = { id: 104, front: 'Qual é a definição de um ecótono?', back: 'Zona de transição.' };
+  const fakePractical = { id: 105, is_mental_speed: true, front: 'O que é um século?', mental_answer: '100 anos' };
+  const congruence = { id: 101, deck_title: 'Matemática::06 - Congruência Linear', front: 'O que é uma congruência linear?', back: 'Uma congruência da forma ax ≡ b.' };
+  const affine = { id: 102, deck_title: 'Matemática::Função afim', title: 'Sinal da função', front: 'Qual a definição do sinal de uma função?', back: 'Sinal do valor de saída.' };
+  const authored = { id: 103, is_mental_speed: true,
+    front: 'Um jornal publica a notícia em papel e na internet. Identifique o formato acessível sem conexão.',
+    mental_answer: 'impresso', back: 'O exemplar em papel pode ser lido offline.', distractors: ['site'],
+    variants: [{ front: 'O que é mídia impressa?', mental_answer: 'papel' }],
+  };
+  const pool = preparePracticalMentalPool([unknown, congruence, affine, authored, fakePractical], 'fsrs');
+  assert.deepEqual(pool.map(({ id }) => id).sort(), [101, 102, 103]);
+  assert.equal(materializePracticalMentalQuestion(unknown), null);
+  assert.equal(materializePracticalMentalQuestion(fakePractical), null);
+  const fronts = new Set();
+  for (let index = 0; index < 18; index++) {
+    const q = materializePracticalMentalQuestion(congruence, index, index + 1);
+    assert.ok(q.front.length < 100);
+    const match = q.front.match(/(\d+)x \\equiv (\d+) \\pmod\{(\d+)\}/);
+    assert.ok(match);
+    const [, a, b, mod] = match.map(Number);
+    const expected = Array.from({ length: mod }, (_, x) => x).find((x) => (a * x - b) % mod === 0);
+    assert.equal(q.shortAnswer, String(expected));
+    assert.equal(q.options.filter((o) => o.isCorrect).length, 1);
+    assert.ok(q.options.every((o) => /^-?\d+$/.test(o.text)));
+    assert.ok(checkPracticalMentalAnswer(String(expected), q));
+    assert.ok(!checkPracticalMentalAnswer(String(expected + mod), q));
+    fronts.add(q.front);
+  }
+  assert.ok(fronts.size >= 6);
+  const sign = materializePracticalMentalQuestion(affine);
+  assert.match(sign.front, /sinal de \$f\(0\)\$/);
+  assert.ok(['positivo', 'negativo'].includes(sign.shortAnswer));
+  const scenario = materializePracticalMentalQuestion(authored, 1);
+  assert.equal(scenario.front, authored.front, 'variante teórica não entra na rotação');
+  assert.deepEqual(new Set(scenario.options.map(({ text }) => text)), new Set(['impresso', 'site']));
+  assert.ok(checkPracticalMentalAnswer('Impresso', scenario));
+  assert.ok(!checkPracticalMentalAnswer('site', scenario));
+  const negative = { shortAnswer: '-2', numericAnswer: -2 };
+  assert.ok(checkPracticalMentalAnswer('−2', negative, { instant: true }));
+  assert.ok(checkPracticalMentalAnswer('-4/2', negative));
+  assert.ok(!checkPracticalMentalAnswer('2', negative));
+  const decimal = { shortAnswer: '1,5', numericAnswer: 1.5 };
+  assert.ok(checkPracticalMentalAnswer('1.5', decimal, { instant: true }));
+  assert.ok(!checkPracticalMentalAnswer('15', decimal));
+});
+
 const elapsedMs = Math.round(performance.now() - t0);
 console.log(`\n✅ Todos os ${passed} testes passaram com sucesso em ${elapsedMs}ms!\n`);
 process.exit(0);

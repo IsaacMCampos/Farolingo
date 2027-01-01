@@ -213,9 +213,11 @@ const DELIMITED_MATH_REGEX =
 /**
  * Renderiza LaTeX num trecho de texto puro (sem tags HTML) retornando HTML com KaTeX.
  */
-function renderLatexInTextChunk(textChunk = '') {
+function renderLatexInTextChunk(textChunk = '', delimitedOnly = false) {
   if (!textChunk) return '';
-  const normalized = normalizeAndWrapMath(textChunk);
+  const normalized = delimitedOnly
+    ? escapeBareCurrenciesOutsideMath(repairCorruptedLatexControlChars(textChunk))
+    : normalizeAndWrapMath(textChunk);
   if (
     !normalized.includes('$') &&
     !normalized.includes('\\(') &&
@@ -339,6 +341,23 @@ function renderLatexInsideHtml(htmlString = '', { allowSandboxScripts = false } 
 
   const restored = processed.replace(/\uE002HTMLBLOCK(\d+)\uE003/g, (_, idx) => savedBlocks[Number(idx)]);
   return allowSandboxScripts ? restored : sanitizeRichHtml(restored);
+}
+
+/** Renderiza somente delimitadores explícitos no texto visível de materiais.
+ * Preserva o documento original (incluindo espaços, SVG, código e atributos) e
+ * é usado exclusivamente antes de montar o iframe com CSP e origem opaca.
+ */
+export function renderMaterialHtmlMath(html = '') {
+  const source = String(html || '');
+  if (!/[\\$]/.test(source)) return source;
+  const markup = /<!--[\s\S]*?(?:-->|$)|<![^>]*>|<(head|script|style|template|noscript|iframe|textarea|title|svg|math|pre|code)(?=[\s/>])(?:[^<>"']|"[^"]*"|'[^']*')*>(?:[\s\S]*?(?:<\/\1\s*>|$))|<\/?[a-z][\w:-]*(?=[\s/>])(?:[^<>"']|"[^"]*"|'[^']*')*>/gi;
+  let result = '';
+  let offset = 0;
+  for (const match of source.matchAll(markup)) {
+    result += renderLatexInTextChunk(source.slice(offset, match.index), true) + match[0];
+    offset = match.index + match[0].length;
+  }
+  return result + renderLatexInTextChunk(source.slice(offset), true);
 }
 
 registerOnAG({ DELIMITED_MATH_REGEX, RICH_HTML_WITHOUT_BR_REGEX, cleanLatexExpr, hasInteractiveHtmlControls, isFalsePositiveCurrencySpan, normalizeAndWrapMath, renderLatexInsideHtml, sanitizeSafeHtml, unescapePlainTextLatex });
