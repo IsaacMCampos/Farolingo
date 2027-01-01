@@ -11,6 +11,7 @@
 
 import { registerOnAG } from '../env.js';
 import { SANDBOX_CSP_META } from '../utils/html-sanitizer.js';
+import { renderMaterialHtmlMath } from '../utils/latex-render.js';
 
 /**
  * Normaliza caminhos de pastas aceitando tanto `::` (padrão Anki/Farolingo)
@@ -98,7 +99,9 @@ export function buildResponsiveHtmlDocument(
   rawHtml = '',
   { fitMobile = true, zoomPct = 100 } = {},
 ) {
-  const src = String(rawHtml || '');
+  const raw = String(rawHtml || '');
+  const src = renderMaterialHtmlMath(raw);
+  const mathStyles = src === raw ? '' : String(globalThis.KATEX_CSS || '').replace(/<\/style/gi, '<\\/style');
   const safeZoom = Math.max(50, Math.min(220, Number(zoomPct || 100)));
   const zoomStyle =
     safeZoom !== 100
@@ -129,6 +132,7 @@ export function buildResponsiveHtmlDocument(
 
   const responsiveHelperCss = `
 ${sandboxStorageShim}
+${mathStyles ? `<style id="farolingo-material-math">${mathStyles}</style>` : ''}
 <style id="farolingo-material-helper">
   *, *::before, *::after { box-sizing: border-box; }
   html { min-height: 100%; -webkit-text-size-adjust: 100%; ${zoomStyle} }
@@ -195,7 +199,7 @@ ${src}
   }
 
   if (/<\/head>/i.test(output)) {
-    output = output.replace(/<\/head>/i, `${responsiveHelperCss}\n</head>`);
+    output = output.replace(/<\/head>/i, () => `${responsiveHelperCss}\n</head>`);
   } else {
     output = `${responsiveHelperCss}\n${output}`;
   }

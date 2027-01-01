@@ -1154,7 +1154,10 @@ export function extractMentalConcepts(cards = []) {
  * mas mantendo 100% dos cartões selecionados disponíveis no gerador contínuo/infinito.
  */
 export function prepareMentalSpeedPool(cards = [], order = 'random') {
-  const usable = extractMentalConcepts(cards);
+  return orderMentalSources(extractMentalConcepts(cards), order);
+}
+
+function orderMentalSources(usable, order) {
   if (usable.length === 0) return [];
 
   const shuffle = (arr) => {
@@ -1197,6 +1200,206 @@ export function prepareMentalSpeedPool(cards = [], order = 'random') {
     if (gi < general.length) merged.push(general[gi++]);
   }
   return merged;
+}
+
+// O player usa exclusivamente estes exercícios: aplicação pronta no cartão ou
+// um modelo com gabarito calculado. As reformulações teóricas legadas não entram.
+const practicalDrillCache = new WeakMap();
+const THEORY_PROMPT = /\b(?:o que (?:e|sao|significa)|qual (?:e|a) (?:a )?(?:definicao|ideia central|conceito|formula|propriedade)|defina|definicao de|explique|descreva|demonstre|compare|cite|justifique|resuma|conceito apresentado)\b/;
+const DIRECT_CALCULATION = /\b(?:calcule|resolva|determine|encontre|converta|simplifique|fatore|quanto|quant[oa]s?|qual (?:e )?(?:o (?:valor|resultado|resto|sinal)|a (?:raiz|soma|diferenca)))\b/;
+const CASE_TASK = /\b(?:classifique|identifique|qual|que|como|indique)\b/;
+
+function looksLikeShortApplication(front, answer, authored) {
+  const text = cleanPlainAnswer(front);
+  const key = normalizeForExactCompare(text);
+  if (!key || text.length > 185 || answer.length > 38 || !answer || answer === 'Confirmar' || THEORY_PROMPT.test(key)) return false;
+  if (/\{\{c\d+::|_{3,}|\{\{c\d+\}\}|\.{3,}|\[\.\.\.\]/i.test(String(front))) return false;
+  const concreteNumber = /\d/.test(text);
+  const bareArithmetic = /^\s*\$?[\d+−×÷*/()^ .,-]+[=?]?\$?\s*$/.test(text) && /[+−×÷*/^\-]/.test(text);
+  // Um mini-caso de outra disciplina é aceito quando foi escrito e marcado para o modo.
+  const authoredCase = authored && /[.;:—]\s+/.test(text) && CASE_TASK.test(key);
+  const numericAnswer = parsePracticalNumber(answer) !== null;
+  return (bareArithmetic || (concreteNumber && DIRECT_CALCULATION.test(key)) || authoredCase) &&
+    (numericAnswer || !promptRevealsAnswer(front, answer));
+}
+
+function parsePracticalNumber(value) {
+  const plain = stripLatexToPlainMath(stripHtmlKeepMath(String(value || ''))).trim()
+    .replace(/−/g, '-').replace(/(\d),(?=\d)/g, '$1.');
+  if (!/^[\d.\s()+*/^\-]+$/.test(plain) || !/\d/.test(plain)) return null;
+  const number = tryEvalSafeArithmetic(plain);
+  return Number.isFinite(number) ? number : null;
+}
+
+function makePracticalDrill(topic, specific, round) {
+  const a = 2 + round % 3;
+  const n = 2 + round % 7;
+  const m = 3 + round % 6;
+  const b = 1 + (round + 3) % 6;
+  const question = (front, answer, explanation) => ({ front, answer: String(answer), explanation });
+  if (/\bcongruencia linear\b/.test(topic) || /\bax\s*(?:≡|\\equiv)\s*b/.test(topic)) {
+    const modulus = a * m;
+    const x = 1 + round % (m - 1);
+    return question(
+      `Qual é o menor $x \\ge 0$ tal que $${a}x \\equiv ${a * x} \\pmod{${modulus}}$?`,
+      x,
+      `Divida a congruência por ${a}: $x \\equiv ${x} \\pmod{${m}}$.`,
+    );
+  }
+  if (/\b(?:funcao afim|funcao (?:do )?(?:1o|primeiro) grau|coeficiente angular)\b/.test(topic)) {
+    if (/raiz|zero|eixo x/.test(specific)) {
+      return question(`Qual é a raiz de $f(x) = ${a}x - ${a * n}$?`, n, `Iguale a zero: $${a}x = ${a * n}$, então $x = ${n}$.`);
+    }
+    if (/\bsinal\b/.test(specific)) {
+      const positive = round % 2 === 0;
+      return { ...question(`Se $f(x) = ${a}x ${positive ? '+' : '-'} ${b}$, qual é o sinal de $f(0)$?`, positive ? 'positivo' : 'negativo', `Em $x=0$, resta ${positive ? b : -b}.`),
+        distractors: [positive ? 'negativo' : 'positivo', 'zero'] };
+    }
+    if (/crescen|decrescen/.test(specific)) {
+      const slope = round % 2 ? -a : a;
+      return { ...question(`A função $f(x) = ${slope}x + ${b}$ é crescente ou decrescente?`, slope > 0 ? 'crescente' : 'decrescente', `O coeficiente de $x$ é ${slope > 0 ? 'positivo' : 'negativo'}.`),
+        distractors: [slope > 0 ? 'decrescente' : 'crescente'] };
+    }
+    if (/coeficiente angular|inclinacao/.test(specific)) {
+      return question(`Qual é o coeficiente angular de $f(x) = ${a}x + ${b}$?`, a, `É o número que multiplica $x$: ${a}.`);
+    }
+    if (/coeficiente linear|eixo y|ordenada na origem/.test(specific)) {
+      return question(`Em que valor de $y$ a reta $y = ${a}x + ${b}$ corta o eixo $y$?`, b, `No eixo $y$, $x = 0$, então $y = ${b}$.`);
+    }
+    return question(`Se $f(x) = ${a}x + ${b}$, quanto vale $f(${n})$?`, a * n + b, `$${a} \\cdot ${n} + ${b} = ${a * n + b}$.`);
+  }
+  if (/\b(?:diferenca de quadrados)\b/.test(topic)) {
+    const high = 10 + n;
+    const low = high - 2;
+    return question(`Calcule $${high}^2 - ${low}^2$.`, 2 * (high + low), `Use $(a-b)(a+b)$: $2 \\cdot ${high + low}$.`);
+  }
+  if (/\b(?:comutativa da adicao|comutatividade da adicao)\b/.test(topic)) {
+    return question(`Em $${a} + ${n} = ${n} + x$, qual é o valor de $x$?`, a, 'Trocar a ordem das parcelas não muda a soma.');
+  }
+  if (/\b(?:mdc|maximo divisor comum)\b/.test(topic)) {
+    const odd = m % 2 === 0 ? m + 1 : m;
+    return question(`Qual é o MDC de ${a * 2} e ${a * odd}?`, a, `Ao dividir por ${a}, sobram 2 e ${odd}, que só têm 1 como divisor comum.`);
+  }
+  if (/\b(?:mmc|minimo multiplo comum)\b/.test(topic)) {
+    return question(`Qual é o MMC de ${n} e ${2 * n}?`, 2 * n, `${2 * n} já é múltiplo de ${n}.`);
+  }
+  if (/\b(?:porcentagem|percentual|desconto percentual)\b/.test(topic)) {
+    const price = 20 * n;
+    const discount = 2 * n;
+    if (/desconto/.test(specific)) {
+      return question(`Um item de R$ ${price} tem 10% de desconto. Quanto ele passa a custar, em reais?`, price - discount, `Tire R$ ${discount} (um décimo) de R$ ${price}.`);
+    }
+    return question(`Quanto é 10% de ${price}?`, discount, `Para calcular 10%, divida ${price} por 10.`);
+  }
+  if (/\b(?:equacao (?:linear|do primeiro grau)|equacao (?:de |do )?1[ºo] grau)\b/.test(topic)) {
+    return question(`Resolva $${a}x + ${b} = ${a * n + b}$.`, n, `Subtraia ${b} e divida o resultado por ${a}.`);
+  }
+  if (/\b(?:raiz quadrada|radiciacao)\b/.test(topic)) {
+    return question(`Quanto vale $\\sqrt{${n * n}}$?`, n, `$${n} \\cdot ${n} = ${n * n}$.`);
+  }
+  return null;
+}
+
+function buildPracticalDrills(card) {
+  if (card.card_type === 'html_interactive' || card.suspended) return [];
+  let variants = card.variants;
+  if (typeof variants === 'string') {
+    try { variants = JSON.parse(variants); } catch { variants = []; }
+  }
+  const drills = [];
+  const seen = new Set();
+  const add = (drill) => {
+    const key = normalizeForExactCompare(drill?.front);
+    if (!key || seen.has(key)) return;
+    seen.add(key);
+    drills.push(drill);
+  };
+  const sources = [card, ...(Array.isArray(variants) ? variants.slice(0, 12) : [])];
+  for (const item of sources) {
+    if (!item || typeof item !== 'object') continue;
+    const answer = extractShortMentalAnswer(item);
+    if (getCardMentalSteps(item.mental_steps).length >= 2 || !looksLikeShortApplication(item.front, answer, card.is_mental_speed)) continue;
+    add({
+      front: stripHtmlKeepMath(item.front),
+      answer,
+      explanation: item.back || answer,
+      hint: item.hint || '',
+      distractors: normalizeStringList(item.distractors),
+      authored: true,
+    });
+  }
+  const rotation = Array.from(String(card.uid ?? card.id ?? '')).reduce((acc, ch) => (31 * acc + ch.charCodeAt(0)) % 23, 0);
+  const specific = `${normalizeForExactCompare(card.title)} ${normalizeForExactCompare(card.front)}`;
+  const deckTopic = normalizeForExactCompare(String(card.deck_title || '').split('::').at(-1));
+  for (let round = rotation; round < rotation + 10; round++) {
+    add(makePracticalDrill(specific, specific, round) || makePracticalDrill(deckTopic, specific, round));
+  }
+  return drills;
+}
+
+export function preparePracticalMentalPool(cards = [], order = 'random') {
+  const usable = [];
+  for (const card of cards || []) {
+    if (card && typeof card === 'object' && getPracticalDrills(card).length > 0) usable.push(card);
+  }
+  return orderMentalSources(usable, order);
+}
+
+function getPracticalDrills(card) {
+  if (!practicalDrillCache.has(card)) practicalDrillCache.set(card, buildPracticalDrills(card));
+  return practicalDrillCache.get(card);
+}
+
+export function materializePracticalMentalQuestion(card, occurrence = 0, sequence = 1) {
+  const drills = card && typeof card === 'object' ? getPracticalDrills(card) : [];
+  if (!drills.length) return null;
+  const drill = drills[occurrence % drills.length];
+  const number = parsePracticalNumber(drill.answer);
+  const wrong = [];
+  const seen = new Set([normalizeForExactCompare(drill.answer)]);
+  const seenNumbers = new Set([number]);
+  const proposed = number === null ? (drill.distractors || []) : [
+    ...(drill.distractors || []), ...[1, -1, 2, -2, 3].map((offset) => String(number + offset)),
+  ];
+  for (const value of proposed) {
+    const key = normalizeForExactCompare(value);
+    const n = parsePracticalNumber(value);
+    if (!key || seen.has(key) || String(value).length > 45 || (number !== null && (seenNumbers.has(n) || n === null))) continue;
+    wrong.push({ text: value, isCorrect: false });
+    seen.add(key);
+    if (n !== null) seenNumbers.add(n);
+    if (wrong.length === 3) break;
+  }
+  const options = wrong.length ? [...wrong] : [];
+  if (options.length) options.splice((sequence + occurrence) % (options.length + 1), 0, { text: drill.answer, isCorrect: true });
+  return {
+    instanceId: `practical-${card.id}-${sequence}`,
+    cardId: card.id,
+    deckId: card.deck_id,
+    deckTitle: card.deck_title || 'Baralho',
+    front: drill.front,
+    shortAnswer: drill.answer,
+    quizAnswer: drill.answer,
+    fullBack: drill.explanation,
+    hint: drill.hint || '',
+    imageUrl: drill.authored ? card.image_url || '' : '',
+    isPractical: true,
+    numericAnswer: number,
+    options,
+  };
+}
+
+export function checkPracticalMentalAnswer(raw, question, { instant = false } = {}) {
+  const typed = String(raw ?? '').trim();
+  if (!typed || !question) return false;
+  if (question.numericAnswer !== null) {
+    if (instant && !/^[-−+]?\d+(?:[.,]\d+)?$/.test(typed)) return false;
+    const value = parsePracticalNumber(typed);
+    return value !== null && Math.abs(value - question.numericAnswer) < 1e-8;
+  }
+  const normalizeShortText = (value) => stripLatexToPlainMath(String(value ?? ''))
+    .normalize('NFD').replace(/[\u0300-\u036f]/g, '').toLowerCase().replace(/[.!?]+$/, '').trim();
+  return normalizeShortText(typed) === normalizeShortText(question.shortAnswer);
 }
 
 registerOnAG({

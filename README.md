@@ -78,7 +78,7 @@ Detalhes e formato do manifesto estão em [`updates/README.md`](updates/README.m
 - `desktop/windows/` — Código C/Win32 + WebView2 e script `build-exe.mjs`.
 - `mobile/android/` — Código Java Android (`MainActivity`, `LocalAssetServer`) e script `build-apk.mjs`.
 - `scripts/` — Gerador do bundle `file://` e verificador de integridade.
-- `tests/run-tests.mjs` — Suíte automatizada completa (**92 testes** cobrindo FSRS, CSS, sincronização, segurança, renderização ReactDOM e binários).
+- `tests/run-tests.mjs` — Suíte automatizada completa (**93 testes** cobrindo FSRS, CSS, sincronização, segurança, renderização ReactDOM e binários).
 
 ---
 
@@ -88,7 +88,7 @@ Detalhes e formato do manifesto estão em [`updates/README.md`](updates/README.m
 # Instalar dependências de build (esbuild)
 npm install
 
-# Rodar todos os 92 testes automatizados
+# Rodar todos os 93 testes automatizados
 npm test
 
 # Recompilar o bundle file:// e verificar integridade

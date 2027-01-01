@@ -5,11 +5,10 @@
  * ============================================================================
  *
  * Treino contínuo/infinito (ou na quantidade exata escolhida) de questões
- * rápidas passíveis de resolver de cabeça sobre qualquer conteúdo do aluno,
+ * práticas e curtas a partir dos conteúdos selecionados,
  * com suporte a:
  *   - Auto-avanço instantâneo ao digitar a resposta exata (estilo Zetamac)
- *   - Validação algébrica e semântica completa ao pressionar Enter
- *   - Divisão progressiva em etapas curtas nas questões complexas/longas
+ *   - Validação de respostas curtas ao pressionar Enter
  *   - Sprint cronometrado opcional (60s / 120s Zetamac / 300s) ou ritmo livre
  *   - Alternância 1-clique entre Digitação, Opções Rápidas (1–4) ou Híbrido
  */
@@ -17,10 +16,9 @@
 import { Icons, React, jsx, registerOnAG, triggerConfetti } from '../env.js';
 import { RichMathText } from '../components/rich-math-text.js';
 import {
-  checkInstantZetamacMatch,
-  evaluateMentalSpeedAnswer,
-  materializeMentalQuestion,
-  prepareMentalSpeedPool,
+  checkPracticalMentalAnswer,
+  materializePracticalMentalQuestion,
+  preparePracticalMentalPool,
 } from '../core/mental-speed-engine.js';
 import { formatFolderBreadcrumb } from '../utils/deck-tree.js';
 
@@ -29,14 +27,9 @@ const { useCallback, useEffect, useMemo, useRef, useState } = React;
 const {
   ArrowLeft,
   ArrowRight,
-  Brain,
-  Check,
-  CheckCircle2,
   Clock,
   Eye,
   Flame,
-  Keyboard,
-  Layers,
   Lightbulb,
   Play,
   RotateCcw,
@@ -61,7 +54,7 @@ const TIMER_MODES = [
 
 export function MentalSpeedView({ sessionData = {}, onExit }) {
   const rawPool = useMemo(
-    () => prepareMentalSpeedPool(sessionData.mentalCards || [], sessionData.order || 'random'),
+    () => preparePracticalMentalPool(sessionData.mentalCards || [], sessionData.order || 'random'),
     [sessionData.mentalCards, sessionData.order],
   );
 
@@ -75,7 +68,8 @@ export function MentalSpeedView({ sessionData = {}, onExit }) {
   const [customQtyDraft, setCustomQtyDraft] = useState(initialTarget ? String(initialTarget) : '');
   const [timerDurationSec, setTimerDurationSec] = useState(0); // 0 = livre progressivo
   const [elapsedMs, setElapsedMs] = useState(0);
-  const [inputMode, setInputMode] = useState('hybrid'); // 'typing' | 'options' | 'hybrid'
+  const droppedCards = (sessionData.mentalCards || []).length - rawPool.length;
+  const [inputMode, setInputMode] = useState('typing'); // 'typing' | 'options' | 'hybrid'
   const [instantAutoAdvance, setInstantAutoAdvance] = useState(true);
 
   // Estado da fila contínua / infinita
@@ -91,11 +85,9 @@ export function MentalSpeedView({ sessionData = {}, onExit }) {
   const [sequenceNum, setSequenceNum] = useState(1);
   const [currentItem, setCurrentItem] = useState(() =>
     rawPool.length > 0
-      ? materializeMentalQuestion(rawPool[0], 0, 1, rawPool.slice(1, 13))
+      ? materializePracticalMentalQuestion(rawPool[0], 0, 1)
       : null,
   );
-  const [activeStepIdx, setActiveStepIdx] = useState(0);
-  const [completedSteps, setCompletedSteps] = useState([]);
   const [typedValue, setTypedValue] = useState('');
   const [flashSuccess, setFlashSuccess] = useState(false);
   const [showHint, setShowHint] = useState(false);
@@ -134,11 +126,14 @@ export function MentalSpeedView({ sessionData = {}, onExit }) {
     return () => clearInterval(id);
   }, [isClockPaused, timerDurationSec]);
 
+  const showAnswerInput = inputMode !== 'options' || !currentItem?.options.length;
   useEffect(() => {
-    if (!feedbackState && !finished && inputMode !== 'options') {
-      setTimeout(() => inputRef.current?.focus?.(), 20);
+    if (!feedbackState && !finished && showAnswerInput) {
+      const focusId = setTimeout(() => inputRef.current?.focus?.(), 20);
+      return () => clearTimeout(focusId);
     }
-  }, [currentItem?.instanceId, activeStepIdx, feedbackState, finished, inputMode]);
+    return undefined;
+  }, [currentItem?.instanceId, feedbackState, finished, showAnswerInput]);
 
   const recordFirstReviewIfApplicable = useCallback(
     (cardId, correct, responseMs) => {
@@ -179,16 +174,8 @@ export function MentalSpeedView({ sessionData = {}, onExit }) {
       const prevOcc = Number(occurrencesRef.current[chosenCard.id] || 0);
       occurrencesRef.current[chosenCard.id] = prevOcc + 1;
 
-      const nextQ = materializeMentalQuestion(
-        chosenCard,
-        prevOcc,
-        nextSeq,
-        activePool.filter((card) => card.id !== chosenCard.id).slice(0, 12),
-      );
       setSequenceNum(nextSeq);
-      setCurrentItem(nextQ);
-      setActiveStepIdx(0);
-      setCompletedSteps([]);
+      setCurrentItem(materializePracticalMentalQuestion(chosenCard, prevOcc, nextSeq));
       setTypedValue('');
       setShowHint(false);
       setFeedbackState(null);
@@ -200,7 +187,7 @@ export function MentalSpeedView({ sessionData = {}, onExit }) {
 
   const restartRun = useCallback(
     (customPool = rawPool, nextTimerSec = timerDurationSec, nextTarget = targetCount) => {
-      const freshPool = prepareMentalSpeedPool(customPool, 'random');
+      const freshPool = preparePracticalMentalPool(customPool, 'random');
       setPool(freshPool);
       cursorRef.current = 1;
       occurrencesRef.current = freshPool[0] ? { [freshPool[0].id]: 1 } : {};
@@ -219,48 +206,25 @@ export function MentalSpeedView({ sessionData = {}, onExit }) {
       setTimerDurationSec(nextTimerSec);
       setTargetCount(nextTarget);
       setSequenceNum(1);
-      setActiveStepIdx(0);
-      setCompletedSteps([]);
       setTypedValue('');
       questionStartMsRef.current = Date.now();
       setCurrentItem(
         freshPool[0]
-          ? materializeMentalQuestion(freshPool[0], 0, 1, freshPool.slice(1, 13))
+          ? materializePracticalMentalQuestion(freshPool[0], 0, 1)
           : null,
       );
     },
     [rawPool, timerDurationSec, targetCount],
   );
 
-  const activeStep =
-    currentItem?.isMultiStep && currentItem.steps[activeStepIdx]
-      ? currentItem.steps[activeStepIdx]
-      : null;
+  const activePrompt = currentItem?.front || '';
+  const activeAnswer = currentItem?.shortAnswer || '';
+  const activeOptions = currentItem?.options || [];
+  const activeHint = currentItem?.hint || '';
 
-  const activePrompt = activeStep ? activeStep.prompt : currentItem?.front || '';
-  const activeAnswer = activeStep ? activeStep.answer : currentItem?.shortAnswer || '';
-  const activeOptions = activeStep ? activeStep.options : currentItem?.options || [];
-  const activeHint = activeStep?.hint || currentItem?.hint || '';
-
-  const completeCorrectStepOrQuestion = useCallback(() => {
+  const completeCorrectQuestion = useCallback(() => {
     if (!currentItem) return;
 
-    // Se ainda há etapas restantes nesta questão complexa, avança para a próxima etapa!
-    if (currentItem.isMultiStep && activeStepIdx + 1 < currentItem.steps.length) {
-      const doneStep = currentItem.steps[activeStepIdx];
-      setCompletedSteps((prev) => [
-        ...prev,
-        { prompt: doneStep.prompt, answer: doneStep.answer },
-      ]);
-      setActiveStepIdx((i) => i + 1);
-      setTypedValue('');
-      setShowHint(false);
-      setFlashSuccess(true);
-      setTimeout(() => setFlashSuccess(false), 220);
-      return;
-    }
-
-    // Concluiu a questão inteira de cabeça!
     const spentMs = Math.max(250, Date.now() - questionStartMsRef.current);
     const nextSolved = solvedCount + 1;
     const nextStreak = streak + 1;
@@ -283,7 +247,6 @@ export function MentalSpeedView({ sessionData = {}, onExit }) {
     pullNextQuestion(sequenceNum + 1);
   }, [
     currentItem,
-    activeStepIdx,
     solvedCount,
     streak,
     targetCount,
@@ -317,13 +280,8 @@ export function MentalSpeedView({ sessionData = {}, onExit }) {
     setTypedValue(val);
 
     if (!currentItem || feedbackState) return;
-    if (instantAutoAdvance) {
-      const extraAccepted = activeStep
-        ? []
-        : [currentItem.quizAnswer].filter((x) => x && x.length <= 32);
-      if (checkInstantZetamacMatch(val, activeAnswer, extraAccepted)) {
-        completeCorrectStepOrQuestion();
-      }
+    if (instantAutoAdvance && checkPracticalMentalAnswer(val, currentItem, { instant: true })) {
+      completeCorrectQuestion();
     }
   }
 
@@ -336,17 +294,8 @@ export function MentalSpeedView({ sessionData = {}, onExit }) {
     }
     if (!typedValue.trim()) return;
 
-    const evalTarget = activeStep
-      ? {
-          answer: activeStep.answer,
-          quizAnswer: activeStep.answer,
-          fullBack: activeStep.answer,
-        }
-      : currentItem;
-
-    const res = evaluateMentalSpeedAnswer(typedValue, evalTarget);
-    if (res.correct) {
-      completeCorrectStepOrQuestion();
+    if (checkPracticalMentalAnswer(typedValue, currentItem)) {
+      completeCorrectQuestion();
     } else {
       registerMistake(typedValue.trim());
     }
@@ -355,7 +304,7 @@ export function MentalSpeedView({ sessionData = {}, onExit }) {
   function handleOptionPick(opt) {
     if (!currentItem || feedbackState) return;
     if (opt.isCorrect) {
-      completeCorrectStepOrQuestion();
+      completeCorrectQuestion();
     } else {
       registerMistake(opt.text);
     }
@@ -376,7 +325,7 @@ export function MentalSpeedView({ sessionData = {}, onExit }) {
       }
       const tag = String(e.target?.tagName || '').toLowerCase();
       const isTypingInInput = tag === 'input' || tag === 'textarea';
-      if (!feedbackState && !isTypingInInput && ['1', '2', '3', '4'].includes(e.key)) {
+      if (inputMode !== 'typing' && !feedbackState && !isTypingInInput && ['1', '2', '3', '4'].includes(e.key)) {
         const idx = Number(e.key) - 1;
         if (activeOptions[idx]) {
           e.preventDefault();
@@ -409,9 +358,9 @@ export function MentalSpeedView({ sessionData = {}, onExit }) {
     return jsx`<div className="fixed inset-0 z-50 bg-slate-50 overflow-y-auto p-4 sm:p-6">
       <div className="ag-speed-shell py-8 space-y-4 animate-pop">
         <div className="rounded-2xl bg-white border border-slate-200 p-6 text-center space-y-3">
-          <h2 className="text-lg font-bold text-slate-900">Nenhum conceito disponível</h2>
+          <h2 className="text-lg font-bold text-slate-900">Nenhum exercício prático nesta seleção</h2>
           <p className="text-xs sm:text-sm text-slate-600">
-            Selecione ao menos um baralho ou pasta com cartões ativos na aba Praticar. O Speed Mental usa os conceitos de todos eles para gerar as questões.
+            Selecione outros baralhos ou adicione questões curtas de aplicação ao conteúdo. O Speed Mental não usa definições como substituto.
           </p>
           <button
             type="button"
@@ -446,7 +395,7 @@ export function MentalSpeedView({ sessionData = {}, onExit }) {
               </h1>
             </div>
             <p className="text-xs text-slate-500">
-              ${sessionData.deckTitle || 'Todos os conteúdos selecionados'} · ${pool.length} ${pool.length === 1 ? 'conceito-base' : 'conceitos-base'} · questões reformuladas
+              ${sessionData.deckTitle || 'Conteúdos selecionados'} · ${rawPool.length} ${rawPool.length === 1 ? 'cartão com exercício' : 'cartões com exercícios'}
             </p>
           </div>
         </div>
@@ -492,83 +441,93 @@ export function MentalSpeedView({ sessionData = {}, onExit }) {
         </div>
       </div>
 
-      <div className="pt-3 border-t border-slate-100 flex flex-wrap items-center justify-between gap-3">
-        <div className="flex flex-wrap items-center gap-1.5">
-          <span className="text-xs font-semibold text-slate-500 mr-1">Meta:</span>
-          <div className="ag-seg-group">
-            ${[null, 10, 25, 50, 100].map((preset) => {
-              const active = targetCount === preset;
-              return jsx`<button
-                key=${preset === null ? 'inf' : preset}
-                type="button"
-                onClick=${() => {
-                  setTargetCount(preset);
-                  setCustomQtyDraft(preset ? String(preset) : '');
-                  if (finished && (preset === null || solvedCount < preset)) {
-                    setFinished(false);
-                  }
-                }}
-                className=${`ag-seg-btn ${active ? 'ag-seg-btn-active' : ''}`}>
-                ${preset === null ? '∞ Infinito' : preset}
-              </button>`;
-            })}
-          </div>
-          <input
-            type="text"
-            inputMode="numeric"
-            pattern="[0-9]*"
-            placeholder="Qtd livre"
-            title="Digite qualquer quantidade positiva de questões, sem limite fixo"
-            aria-label="Quantidade personalizada de questões"
-            value=${customQtyDraft}
-            onChange=${(e) => {
-              const digits = String(e.target.value || '').replace(/\D+/g, '');
-              setCustomQtyDraft(digits);
-              const n = Number(digits);
-              if (Number.isSafeInteger(n) && n >= 1) {
-                setTargetCount(n);
-                if (finished && solvedCount < n) setFinished(false);
-              }
-            }}
-            className="ag-speed-qty-input" />
-        </div>
-
-        <div className="flex flex-wrap items-center gap-2">
-          <div className="ag-seg-group">
-            ${TIMER_MODES.map((tm) => {
-              const active = timerDurationSec === tm.id;
-              return jsx`<button
-                key=${tm.id}
-                type="button"
-                onClick=${() => restartRun(pool, tm.id, targetCount)}
-                className=${`ag-seg-btn ${active ? 'ag-seg-btn-active' : ''}`}>
-                ${tm.label}
-              </button>`;
-            })}
+      ${droppedCards > 0 && jsx`<p className="text-xs text-slate-500">
+        ${droppedCards} ${droppedCards === 1 ? 'cartão sem exercício prático ficou de fora' : 'cartões sem exercício prático ficaram de fora'}.
+      </p>`}
+      <details className="pt-3 border-t border-slate-100 text-xs">
+        <summary className="cursor-pointer font-semibold text-slate-600">Configurar treino</summary>
+        <div className="mt-2 space-y-3">
+          <div className="flex flex-wrap items-center gap-1.5">
+            <span className="text-xs font-semibold text-slate-500 mr-1">Meta:</span>
+            <div className="ag-seg-group">
+              ${[null, 10, 25, 50, 100].map((preset) => {
+                const active = targetCount === preset;
+                return jsx`<button
+                  key=${preset === null ? 'inf' : preset}
+                  type="button"
+                  onClick=${() => {
+                    setTargetCount(preset);
+                    setCustomQtyDraft(preset ? String(preset) : '');
+                    if (finished && (preset === null || solvedCount < preset)) {
+                      setFinished(false);
+                    }
+                  }}
+                  className=${`ag-seg-btn ${active ? 'ag-seg-btn-active' : ''}`}>
+                  ${preset === null ? '∞ Infinito' : preset}
+                </button>`;
+              })}
+            </div>
+            <input
+              type="text"
+              inputMode="numeric"
+              pattern="[0-9]*"
+              placeholder="Qtd livre"
+              title="Digite qualquer quantidade positiva de questões, sem limite fixo"
+              aria-label="Quantidade personalizada de questões"
+              value=${customQtyDraft}
+              onChange=${(e) => {
+                const digits = String(e.target.value || '').replace(/\D+/g, '');
+                setCustomQtyDraft(digits);
+                const n = Number(digits);
+                if (Number.isSafeInteger(n) && n >= 1) {
+                  setTargetCount(n);
+                  if (finished && solvedCount < n) setFinished(false);
+                }
+              }}
+              className="ag-speed-qty-input" />
           </div>
 
-          <div className="ag-seg-group">
-            <button
-              type="button"
-              onClick=${() => setInputMode('typing')}
-              className=${`ag-seg-btn ${inputMode === 'typing' ? 'ag-seg-btn-active' : ''}`}>
-              Digitar
-            </button>
-            <button
-              type="button"
-              onClick=${() => setInputMode('hybrid')}
-              className=${`ag-seg-btn ${inputMode === 'hybrid' ? 'ag-seg-btn-active' : ''}`}>
-              Híbrido
-            </button>
-            <button
-              type="button"
-              onClick=${() => setInputMode('options')}
-              className=${`ag-seg-btn ${inputMode === 'options' ? 'ag-seg-btn-active' : ''}`}>
-              Opções (1–4)
-            </button>
+          <div className="flex flex-wrap items-center gap-2">
+            <div className="ag-seg-group">
+              ${TIMER_MODES.map((tm) => {
+                const active = timerDurationSec === tm.id;
+                return jsx`<button
+                  key=${tm.id}
+                  type="button"
+                  onClick=${() => restartRun(pool, tm.id, targetCount)}
+                  className=${`ag-seg-btn ${active ? 'ag-seg-btn-active' : ''}`}>
+                  ${tm.label}
+                </button>`;
+              })}
+            </div>
+
+            <div className="ag-seg-group">
+              <button
+                type="button"
+                onClick=${() => setInputMode('typing')}
+                className=${`ag-seg-btn ${inputMode === 'typing' ? 'ag-seg-btn-active' : ''}`}>
+                Digitar
+              </button>
+              <button
+                type="button"
+                onClick=${() => setInputMode('hybrid')}
+                className=${`ag-seg-btn ${inputMode === 'hybrid' ? 'ag-seg-btn-active' : ''}`}>
+                Híbrido
+              </button>
+              <button
+                type="button"
+                onClick=${() => setInputMode('options')}
+                className=${`ag-seg-btn ${inputMode === 'options' ? 'ag-seg-btn-active' : ''}`}>
+                Opções (1–4)
+              </button>
+            </div>
           </div>
+          <label className="inline-flex items-center gap-2 text-slate-600">
+            <input type="checkbox" checked=${instantAutoAdvance} onChange=${(e) => setInstantAutoAdvance(e.target.checked)} />
+            Avançar ao digitar a resposta exata
+          </label>
         </div>
-      </div>
+      </details>
     </header>
 
     ${
@@ -648,111 +607,30 @@ export function MentalSpeedView({ sessionData = {}, onExit }) {
           </section>`
         : currentItem &&
           jsx`<section className="rounded-2xl bg-white border border-slate-200 p-5 sm:p-7 space-y-5">
-            <div className="flex flex-wrap items-center justify-between gap-2">
-              <div className="flex flex-wrap items-center gap-2">
-                <span className="px-2.5 py-1 rounded-lg bg-slate-100 text-slate-700 text-xs font-semibold">
-                  #${sequenceNum} · ${formatFolderBreadcrumb(currentItem.deckTitle)}
-                </span>
-                ${
-                  currentItem.isMultiStep &&
-                  jsx`<span className="px-2.5 py-1 rounded-lg bg-indigo-100 text-indigo-800 text-xs font-bold inline-flex items-center gap-1">
-                    <${Layers} className="w-3.5 h-3.5" />
-                    <span>Resolução em etapas · Etapa ${activeStepIdx + 1} de ${currentItem.steps.length}</span>
-                  </span>`
-                }
-                ${
-                  currentItem.badgeMode &&
-                  jsx`<span className="px-2.5 py-1 rounded-lg bg-amber-50 border border-amber-200 text-amber-800 text-xs font-bold">
-                    ${currentItem.badgeMode}
-                  </span>`
-                }
-              </div>
-
-              <div className="flex items-center gap-2">
-                ${
-                  inputMode !== 'options' &&
-                  jsx`<button
-                    type="button"
-                    onClick=${() => setInstantAutoAdvance((v) => !v)}
-                    title="Quando ativo, avança no exato instante em que você digita a resposta certa (igual ao Zetamac)"
-                    className=${`px-2.5 py-1 rounded-lg border text-xs font-semibold inline-flex items-center gap-1 cursor-pointer ${
-                      instantAutoAdvance
-                        ? 'border-emerald-300 bg-emerald-50 text-emerald-800'
-                        : 'border-slate-200 bg-slate-50 text-slate-600'
-                    }`}>
-                    ${instantAutoAdvance && jsx`<${Check} className="w-3 h-3" />`}
-                    <span>Auto-avanço Zetamac</span>
-                  </button>`
-                }
-                ${
-                  activeHint &&
-                  !feedbackState &&
-                  jsx`<button
-                    type="button"
-                    onClick=${() => setShowHint((v) => !v)}
-                    className="px-2.5 py-1 rounded-lg border border-amber-200 bg-amber-50 hover:bg-amber-100 text-amber-800 text-xs font-semibold inline-flex items-center gap-1 cursor-pointer">
-                    <${Lightbulb} className="w-3.5 h-3.5" />
-                    <span>Dica</span>
-                  </button>`
-                }
-              </div>
+            <div className="flex flex-wrap items-center justify-between gap-2 text-xs text-slate-500">
+              <span title=${formatFolderBreadcrumb(currentItem.deckTitle)}>
+                Questão ${sequenceNum} · ${String(currentItem.deckTitle).split(/::| › /).at(-1)}
+              </span>
+              ${activeHint && !feedbackState && jsx`<button
+                type="button" onClick=${() => setShowHint((v) => !v)} aria-expanded=${showHint}
+                className="text-xs font-semibold text-indigo-700 inline-flex items-center gap-1 cursor-pointer">
+                <${Lightbulb} className="w-4 h-4" /> Dica
+              </button>`}
             </div>
-
-            ${
-              currentItem.isMultiStep
-                ? jsx`<div className="space-y-3">
-                    <div className="p-3.5 rounded-xl bg-slate-50 border border-slate-200 space-y-1">
-                      <div className="text-xs font-bold uppercase tracking-wider text-slate-500">
-                        Problema principal
-                      </div>
-                      <div className="text-sm sm:text-base font-bold text-slate-900 leading-relaxed">
-                        <${RichMathText} text=${currentItem.front} />
-                      </div>
-                    </div>
-
-                    ${
-                      completedSteps.length > 0 &&
-                      jsx`<div className="space-y-1.5">
-                        ${completedSteps.map(
-                          (done, idx) => jsx`<div
-                            key=${idx}
-                            className="px-3.5 py-2 rounded-xl bg-emerald-50 border border-emerald-200 text-emerald-950 text-xs sm:text-sm font-semibold flex items-center justify-between gap-2">
-                            <span className="inline-flex items-center gap-1.5">
-                              <${CheckCircle2} className="w-4 h-4 text-emerald-600 shrink-0" />
-                              <${RichMathText} text=${done.prompt} inline />
-                            </span>
-                            <span className="font-extrabold text-emerald-800 shrink-0">
-                              <${RichMathText} text=${done.answer} inline />
-                            </span>
-                          </div>`,
-                        )}
-                      </div>`
-                    }
-
-                    <div className="p-4 rounded-2xl bg-indigo-50/70 border-2 border-indigo-200 space-y-1">
-                      <div className="text-xs font-extrabold text-indigo-700 uppercase tracking-wider">
-                        Faça de cabeça · Etapa ${activeStepIdx + 1} de ${currentItem.steps.length}
-                      </div>
-                      <div className="text-lg sm:text-xl font-extrabold text-slate-900 leading-relaxed">
-                        <${RichMathText} text=${activePrompt} />
-                      </div>
-                    </div>
-                  </div>`
-                : jsx`<div className="py-2 space-y-3">
-                    <div className="text-lg sm:text-2xl font-extrabold text-slate-900 leading-relaxed">
-                      <${RichMathText} text=${activePrompt} />
-                    </div>
-                    ${
-                      currentItem.imageUrl &&
-                      jsx`<div className="rounded-xl border border-slate-200 bg-slate-50 p-3 flex justify-center">
-                        <img
-                          src=${currentItem.imageUrl}
-                          alt=${currentItem.title || 'Esquema da questão'}
-                          className="max-h-48 object-contain rounded-lg" />
-                      </div>`
-                    }
-                  </div>`
-            }
+            <div className="py-2 space-y-3">
+              <div className="text-lg sm:text-2xl font-extrabold text-slate-900 leading-relaxed">
+                <${RichMathText} text=${activePrompt} />
+              </div>
+              ${
+                currentItem.imageUrl &&
+                jsx`<div className="rounded-xl border border-slate-200 bg-slate-50 p-3 flex justify-center">
+                  <img
+                    src=${currentItem.imageUrl}
+                    alt="Esquema da questão"
+                    className="max-h-48 object-contain rounded-lg" />
+                </div>`
+              }
+            </div>
 
             ${
               showHint &&
@@ -768,7 +646,7 @@ export function MentalSpeedView({ sessionData = {}, onExit }) {
               !feedbackState
                 ? jsx`<div className="space-y-4">
                     ${
-                      inputMode !== 'options' &&
+                      showAnswerInput &&
                       jsx`<form onSubmit=${handleTypingSubmit} className="space-y-2.5">
                         <div className="flex flex-col sm:flex-row gap-2.5">
                           <input
@@ -779,11 +657,8 @@ export function MentalSpeedView({ sessionData = {}, onExit }) {
                             spellCheck=${false}
                             value=${typedValue}
                             onChange=${handleTypingChange}
-                            placeholder=${
-                              instantAutoAdvance
-                                ? 'Digite a resposta de cabeça (avança na hora ao acertar ou aperte Enter)...'
-                                : 'Digite a resposta de cabeça e pressione Enter...'
-                            }
+                            placeholder="Sua resposta"
+                            aria-label="Sua resposta"
                             className=${`ag-speed-input ${flashSuccess ? 'ag-speed-flash-ok' : ''}`} />
                           <button
                             type="submit"
@@ -819,10 +694,10 @@ export function MentalSpeedView({ sessionData = {}, onExit }) {
                     <div className="flex flex-wrap items-center justify-between gap-2 pt-1">
                       <button
                         type="button"
-                        onClick=${() => registerMistake('Pediu passo a passo')}
+                        onClick=${() => registerMistake('Pediu a solução')}
                         className="text-xs font-semibold text-slate-500 hover:text-indigo-700 inline-flex items-center gap-1 cursor-pointer">
                         <${Eye} className="w-3.5 h-3.5" />
-                        <span>Não lembrei · Ver passo a passo</span>
+                        <span>Ver solução</span>
                       </button>
 
                       ${
@@ -865,7 +740,7 @@ export function MentalSpeedView({ sessionData = {}, onExit }) {
                     </div>
 
                     <div className="p-3.5 rounded-xl bg-white/90 border border-slate-200 space-y-2 text-xs sm:text-sm text-slate-800 leading-relaxed">
-                      <div className="font-bold text-slate-700">Passo a passo completo:</div>
+                      <div className="font-bold text-slate-700">Como resolver:</div>
                       <div>
                         <${RichMathText} text=${String(currentItem.fullBack || activeAnswer || '').replace(/---\s*passo\s*---/gi, '<br>• ')} />
                       </div>

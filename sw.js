@@ -5,8 +5,8 @@
  * ============================================================================
  *
  * Estratégia de precache versionado com fallback de rede:
- *   - Uma nova instalação do worker refaz o precache, incluindo a CSP
- *     atualizada de index.html e google-auth-bridge.html para o login Google.
+ *   - Uma nova instalação refaz o precache a partir da versão do servidor,
+ *     sem reutilizar respostas antigas do cache HTTP.
  *   - Para recursos fora do precache, a rede é tentada primeiro.
  *   - Sem internet: entrega imediatamente 100% dos módulos ES, CSS, ícones e
  *     motores locais (KaTeX, SQL.js, PDF.js) sem nunca devolver `text/html`
@@ -180,7 +180,7 @@ self.addEventListener('install', (event) => {
   event.waitUntil(
     (async () => {
       const cache = await caches.open(pendingCacheName);
-      const additions = PRECACHE_URLS.map((url) => cache.add(url));
+      const additions = PRECACHE_URLS.map((url) => cache.add(new Request(url, { cache: 'reload' })));
       try {
         // Falha na instalação se qualquer recurso essencial estiver ausente;
         // o cache pendente nunca é promovido com uma instalação parcial.

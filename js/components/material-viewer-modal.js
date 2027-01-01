@@ -31,11 +31,9 @@ const {
   Check,
   Download,
   Maximize2,
-  Minimize2,
   Pencil,
   Pin,
   Smartphone,
-  X,
   ZoomIn,
   ZoomOut,
 } = Icons;
@@ -638,6 +636,7 @@ export function MaterialViewerModal({ materialId, onClose, onUpdated }) {
               type="button"
               onClick=${handleCloseModal}
               title="Voltar para Meus Materiais"
+              aria-label="Voltar para Meus Materiais"
               className="p-1.5 rounded-lg hover:bg-slate-100 text-slate-600 cursor-pointer shrink-0">
               <${ArrowLeft} className="w-4 h-4" />
             </button>
@@ -747,13 +746,6 @@ export function MaterialViewerModal({ materialId, onClose, onUpdated }) {
                 <span className="hidden sm:inline">Tela cheia</span>
               </button>
 
-              <button
-                type="button"
-                onClick=${handleCloseModal}
-                aria-label="Fechar"
-                className="p-1.5 rounded-lg hover:bg-slate-100 text-slate-500 cursor-pointer">
-                <${X} className="w-4 h-4" />
-              </button>
             </div>`
           }
         </header>`
@@ -780,7 +772,7 @@ export function MaterialViewerModal({ materialId, onClose, onUpdated }) {
                   </div>
                   <div className="flex-1 flex flex-col min-h-0">
                     <label className="block text-xs font-bold text-slate-700 mb-1">
-                      ${material.kind === 'html' ? 'Código HTML da anotação' : 'Texto / Markdown / Fórmulas LaTeX'}
+                      ${material.kind === 'html' ? 'Código HTML (use $…$ para fórmulas inline)' : 'Texto / Markdown / Fórmulas LaTeX'}
                     </label>
                     <textarea
                       value=${contentDraft}
