@@ -82,6 +82,20 @@ Detalhes e formato do manifesto estão em [`updates/README.md`](updates/README.m
 
 ---
 
+## Como preparar uma atualização Android
+
+Use um ambiente de build confiável, com JDK 11, Android SDK (plataforma `android-34` e Build Tools `34.0.0`), `rsvg-convert` e `zip`. Configure `ANDROID_SDK_ROOT` e as variáveis `FAROLINGO_ANDROID_KEYSTORE`, `FAROLINGO_ANDROID_KS_PASS` e, se o alias for diferente de `farolingo`, `FAROLINGO_ANDROID_KEY_ALIAS`. Use a **mesma keystore que assinou o APK público**. Não envie a senha ou a keystore pelo chat nem as inclua no Git.
+
+```bash
+npm ci
+npm run build:apk
+npm run verify
+```
+
+O build mantém o APK anterior se a compilação, a assinatura, a comparação de certificados ou a verificação de alinhamento falhar. Depois do build, confirme a atualização em um aparelho com `adb install -r Farolingo-Android.apk` sem desinstalar o app. Só então publique o APK e aponte o **Download Rápido** para o commit que contém o novo binário.
+
+---
+
 ## Comandos de desenvolvimento
 
 ```bash
